@@ -252,7 +252,7 @@ fn make_bin(left: HirExpr, op: BinaryOp, right: HirExpr, stmt: &Stmt) -> HirExpr
     }
 }
 
-fn lower_expr(expr: &Expr) -> HirExpr {
+pub fn lower_expr(expr: &Expr) -> HirExpr {
     let kind = match &expr.kind {
         ExprKind::IntLit(v) => HirExprKind::IntLit(*v),
         ExprKind::FloatLit(v) => HirExprKind::FloatLit(*v),

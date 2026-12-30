@@ -1,11 +1,13 @@
 //! Interfaz de línea de comandos del compilador `blodusc`.
 
 use std::io::{self, Write};
+use std::path::Path;
 
-use blodus_ast::Diagnostic;
+use blodus_ast::{write_json_string, Diagnostic};
 use blodus_hir::{lower_and_check, NodeId};
 use blodus_parser::parse;
 use blodus_smg::{estimate_tokens, SemanticGraph, SemanticMemoryGraph};
+use blodus_verifier::{NodeStatus, Verifier};
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 enum OutputFormat {
@@ -39,7 +41,7 @@ fn write_diagnostics(
 fn write_usage(err: &mut dyn Write) {
     let _ = writeln!(
         err,
-        "Uso:\n  blodusc [--version]\n  blodusc slice <archivo.bld> <node_id> [--format=json|--format=text]"
+        "Uso:\n  blodusc [--version]\n  blodusc slice <archivo.bld> <node_id> [--format=json|--format=text]\n  blodusc verify <archivo.bld> [--format=json|--format=text] [--cache=<ruta.redb>]"
     );
 }
 
@@ -106,6 +108,90 @@ fn run_slice(
     0
 }
 
+fn run_verify(
+    file: &str,
+    format: OutputFormat,
+    cache_path: Option<&str>,
+    out: &mut dyn Write,
+    err: &mut dyn Write,
+) -> i32 {
+    let src = match std::fs::read_to_string(file) {
+        Ok(content) => content,
+        Err(e) => {
+            let _ = writeln!(err, "Error al leer '{file}': {e}");
+            return 1;
+        }
+    };
+
+    let parsed = parse(file, &src);
+    if !parsed.is_ok() {
+        let _ = write_diagnostics(&parsed.diagnostics, format, err);
+        return 1;
+    }
+
+    let hir = lower_and_check(&parsed.program);
+    if !hir.is_ok() {
+        let _ = write_diagnostics(&hir.diagnostics, format, err);
+        return 1;
+    }
+
+    let mut smg = match cache_path {
+        Some(path) => match SemanticGraph::open(Path::new(path)) {
+            Ok(g) => g,
+            Err(e) => {
+                let diag = e.to_diagnostic(file);
+                let _ = write_diagnostics(&[diag], format, err);
+                return 1;
+            }
+        },
+        None => SemanticGraph::in_memory(),
+    };
+    smg.register_source(file, &src);
+
+    let report = Verifier::with_auto_backend().verify_module(&hir.module, &mut smg);
+
+    if cache_path.is_some() {
+        if let Err(e) = smg.save() {
+            let diag = e.to_diagnostic(file);
+            let _ = write_diagnostics(&[diag], format, err);
+            return 1;
+        }
+    }
+
+    let _ = write_diagnostics(&report.diagnostics, format, err);
+
+    let verified = report.count(NodeStatus::Verified);
+    let cached = report.count(NodeStatus::Cached);
+    let failed = report.count(NodeStatus::Failed);
+    let unsupported = report.count(NodeStatus::Unsupported);
+    let skipped = report.count(NodeStatus::Skipped);
+    let status = if report.is_ok() { "ok" } else { "error" };
+
+    match format {
+        OutputFormat::Text => {
+            let _ = writeln!(
+                out,
+                "verificados: {verified}, desde caché: {cached}, fallidos: {failed}, no soportados: {unsupported}, omitidos: {skipped} (backend: {})",
+                report.backend
+            );
+        }
+        OutputFormat::Json => {
+            let mut backend_json = String::new();
+            write_json_string(report.backend, &mut backend_json);
+            let _ = writeln!(
+                out,
+                "{{\"status\":\"{status}\",\"verified\":{verified},\"cached\":{cached},\"failed\":{failed},\"unsupported\":{unsupported},\"skipped\":{skipped},\"backend\":{backend_json}}}"
+            );
+        }
+    }
+
+    if report.is_ok() {
+        0
+    } else {
+        1
+    }
+}
+
 fn run(args: &[String], out: &mut dyn Write, err: &mut dyn Write) -> i32 {
     if args.is_empty() || (args.len() == 1 && args[0] == "--version") {
         let _ = writeln!(out, "{}", version_banner());
@@ -131,6 +217,29 @@ fn run(args: &[String], out: &mut dyn Write, err: &mut dyn Write) -> i32 {
         return run_slice(&args[1], &args[2], format, out, err);
     }
 
+    if args[0] == "verify" {
+        if args.len() < 2 {
+            write_usage(err);
+            return 2;
+        }
+        let file = &args[1];
+        let mut format = OutputFormat::Text;
+        let mut cache_path: Option<&str> = None;
+        for flag in &args[2..] {
+            if flag == "--format=json" {
+                format = OutputFormat::Json;
+            } else if flag == "--format=text" {
+                format = OutputFormat::Text;
+            } else if let Some(path) = flag.strip_prefix("--cache=") {
+                cache_path = Some(path);
+            } else {
+                write_usage(err);
+                return 2;
+            }
+        }
+        return run_verify(file, format, cache_path, out, err);
+    }
+
     write_usage(err);
     2
 }
@@ -150,8 +259,8 @@ mod tests {
 
     use super::{run, version_banner};
 
-    fn temp_bld_path(label: &str) -> PathBuf {
-        std::env::temp_dir().join(format!("blodus_cli_{}_{}.bld", std::process::id(), label))
+    fn temp_path(label: &str, ext: &str) -> PathBuf {
+        std::env::temp_dir().join(format!("blodus_cli_{}_{}.{ext}", std::process::id(), label))
     }
 
     fn sample_source() -> &'static str {
@@ -175,7 +284,7 @@ fn objetivo(x: i32) -> i32 uses(none) requires x > 0 {
 
     #[test]
     fn slice_text_outputs_target_body_and_dependency_stub_only() {
-        let path = temp_bld_path("text");
+        let path = temp_path("text", "bld");
         fs::write(&path, sample_source()).unwrap();
 
         let args = vec![
@@ -198,7 +307,7 @@ fn objetivo(x: i32) -> i32 uses(none) requires x > 0 {
 
     #[test]
     fn slice_json_outputs_structured_object() {
-        let path = temp_bld_path("json");
+        let path = temp_path("json", "bld");
         fs::write(&path, sample_source()).unwrap();
 
         let args = vec![
@@ -219,7 +328,7 @@ fn objetivo(x: i32) -> i32 uses(none) requires x > 0 {
 
     #[test]
     fn slice_unknown_node_returns_1_with_e5001() {
-        let path = temp_bld_path("missing");
+        let path = temp_path("missing", "bld");
         fs::write(&path, sample_source()).unwrap();
 
         let args = vec![
@@ -236,6 +345,88 @@ fn objetivo(x: i32) -> i32 uses(none) requires x > 0 {
         assert_eq!(code, 1);
         let stderr = String::from_utf8(err).unwrap();
         assert!(stderr.contains("E5001"), "stderr: {stderr}");
+    }
+
+    #[test]
+    fn verify_valid_file_returns_0() {
+        let path = temp_path("verify_ok", "bld");
+        fs::write(
+            &path,
+            "fn inc(x: i32) -> i32 uses(none) requires x >= 0 && x < 1000 ensures result > x { return x + 1; }",
+        )
+        .unwrap();
+
+        let args = vec![
+            "verify".to_string(),
+            path.to_string_lossy().into_owned(),
+            "--format=json".to_string(),
+        ];
+        let mut out = Vec::new();
+        let mut err = Vec::new();
+        let code = run(&args, &mut out, &mut err);
+        let _ = fs::remove_file(&path);
+
+        assert_eq!(code, 0, "stderr: {}", String::from_utf8_lossy(&err));
+        let stdout = String::from_utf8(out).unwrap();
+        assert!(stdout.contains("\"verified\":1"), "stdout: {stdout}");
+    }
+
+    #[test]
+    fn verify_broken_contract_emits_e4001_json_counterexample() {
+        let path = temp_path("verify_bad", "bld");
+        fs::write(
+            &path,
+            "fn dec(x: i32) -> i32 uses(none) requires x > -1000 && x < 1000 ensures result > x { return x - 1; }",
+        )
+        .unwrap();
+
+        let args = vec![
+            "verify".to_string(),
+            path.to_string_lossy().into_owned(),
+            "--format=json".to_string(),
+        ];
+        let mut out = Vec::new();
+        let mut err = Vec::new();
+        let code = run(&args, &mut out, &mut err);
+        let _ = fs::remove_file(&path);
+
+        assert_eq!(code, 1);
+        let stderr = String::from_utf8(err).unwrap();
+        assert!(stderr.contains("\"code\":\"E4001\""), "stderr: {stderr}");
+        assert!(stderr.contains("\"counterexample\":{"), "stderr: {stderr}");
+    }
+
+    #[test]
+    fn verify_uses_redb_cache_on_second_run() {
+        let bld = temp_path("verify_cache", "bld");
+        let db = temp_path("verify_cache", "redb");
+        let _ = fs::remove_file(&db);
+        fs::write(
+            &bld,
+            "fn inc(x: i32) -> i32 uses(none) requires x >= 0 && x < 1000 ensures result > x { return x + 1; }",
+        )
+        .unwrap();
+
+        let cache_flag = format!("--cache={}", db.to_string_lossy());
+        let args = vec![
+            "verify".to_string(),
+            bld.to_string_lossy().into_owned(),
+            "--format=json".to_string(),
+            cache_flag,
+        ];
+
+        let mut out1 = Vec::new();
+        let mut err1 = Vec::new();
+        assert_eq!(run(&args, &mut out1, &mut err1), 0);
+        assert!(String::from_utf8(out1).unwrap().contains("\"verified\":1"));
+
+        let mut out2 = Vec::new();
+        let mut err2 = Vec::new();
+        assert_eq!(run(&args, &mut out2, &mut err2), 0);
+        assert!(String::from_utf8(out2).unwrap().contains("\"cached\":1"));
+
+        let _ = fs::remove_file(&bld);
+        let _ = fs::remove_file(&db);
     }
 
     #[test]

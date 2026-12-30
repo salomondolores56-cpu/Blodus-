@@ -33,6 +33,7 @@ dependencies = [
  "blodus-hir",
  "blodus-parser",
  "blodus-smg",
+ "blodus-verifier",
 ]
 
 [[package]]
@@ -84,6 +85,13 @@ dependencies = [
 [[package]]
 name = "blodus-verifier"
 version = "0.1.0"
+dependencies = [
+ "blake3",
+ "blodus-ast",
+ "blodus-hir",
+ "blodus-parser",
+ "blodus-smg",
+]
 
 [[package]]
 name = "cc"

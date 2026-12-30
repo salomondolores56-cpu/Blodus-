@@ -3,6 +3,7 @@ name: CI
 on:
   push:
     branches: [main, master]
+    tags: ["v*"]
   pull_request:
 
 jobs:
@@ -38,7 +39,20 @@ jobs:
       - name: Enforce PAL isolation (no target_os outside blodus-pal)
         shell: bash
         run: |
-          if grep -rn --include="*.rs" --exclude-dir="blodus-pal" "target_os" crates/; then
+          MATCHES=$(find crates -path "crates/blodus-pal" -prune -o -name "*.rs" -exec grep -Hn "target_os" {} +)
+          if [ -n "$MATCHES" ]; then
+            echo "$MATCHES"
             echo "ERROR: Platform-specific 'target_os' checks are only allowed inside crates/blodus-pal."
+            exit 1
+          fi
+
+      - name: CLI smoke test (check & run hello_verified.bld)
+        shell: bash
+        run: |
+          cargo run --bin blodusc -- check examples/hello_verified.bld
+          OUTPUT=$(cargo run --bin blodusc -- run examples/hello_verified.bld)
+          echo "Program output: $OUTPUT"
+          if [ "$OUTPUT" != "42" ]; then
+            echo "ERROR: Expected '42' from examples/hello_verified.bld, got '$OUTPUT'."
             exit 1
           fi

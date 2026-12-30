@@ -1,0 +1,305 @@
+// Repositorio multi-función para demostrar Context Slicing y caché SMG (redb).
+// - `procesar_orden` depende de `calcular_subtotal` y `calcular_impuesto`.
+// - `ejecutar_cierre_orden` invoca a `procesar_orden`.
+// - 10 funciones auxiliares independientes completan 14 funciones verificadas.
+
+fn calcular_subtotal(precio_unitario: i32, unidades: i32) -> i32
+    uses(none)
+    requires precio_unitario >= 0 && precio_unitario <= 10000 && unidades >= 0 && unidades <= 100
+    ensures result >= 0 && result <= 10000
+{
+    let base = precio_unitario;
+    let recargo = 0;
+    let subtotal = base + recargo;
+    if unidades == 0 {
+        return 0;
+    }
+    if subtotal > 10000 {
+        return 10000;
+    }
+    return subtotal;
+}
+
+fn calcular_impuesto(subtotal: i32) -> i32
+    uses(none)
+    requires subtotal >= 0 && subtotal <= 10000
+    ensures result >= 0 && result <= 2000
+{
+    let mut tasa_fija = 0;
+    if subtotal >= 5000 {
+        tasa_fija = 1000;
+    } else {
+        if subtotal >= 1000 {
+            tasa_fija = 200;
+        } else {
+            tasa_fija = 50;
+        }
+    }
+    if subtotal == 0 {
+        return 0;
+    }
+    return tasa_fija;
+}
+
+fn procesar_orden(precio_unitario: i32, unidades: i32, descuento: i32) -> i32
+    uses(none)
+    requires precio_unitario >= 0 && precio_unitario <= 10000 && unidades >= 0 && unidades <= 100 && descuento >= 0 && descuento <= 500
+    ensures result >= 0 && result <= 12000
+{
+    let subtotal = calcular_subtotal(precio_unitario, unidades);
+    let impuesto = calcular_impuesto(subtotal);
+    let bruto = subtotal + impuesto;
+    let mut total = bruto - descuento;
+    if total < 0 {
+        total = 0;
+    }
+    return total;
+}
+
+fn ejecutar_cierre_orden(precio_unitario: i32, unidades: i32, descuento: i32) -> i32
+    uses(none)
+    requires precio_unitario >= 0 && precio_unitario <= 10000 && unidades >= 0 && unidades <= 100 && descuento >= 0 && descuento <= 500
+    ensures result >= 0 && result <= 12500
+{
+    let total_orden = procesar_orden(precio_unitario, unidades, descuento);
+    let comision_gestion = 25;
+    let mut monto_final = total_orden + comision_gestion;
+    if total_orden == 0 {
+        monto_final = 0;
+    }
+    if monto_final > 12500 {
+        return 12500;
+    }
+    return monto_final;
+}
+
+fn calcular_tarifa_envio(peso_gramos: i32, distancia_km: i32) -> i32
+    uses(none)
+    requires peso_gramos >= 0 && peso_gramos <= 50000 && distancia_km >= 0 && distancia_km <= 5000
+    ensures result >= 0 && result <= 2500
+{
+    let mut cargo_peso = 150;
+    if peso_gramos > 10000 {
+        cargo_peso = 900;
+    } else {
+        if peso_gramos > 2000 {
+            cargo_peso = 450;
+        }
+    }
+    let mut cargo_distancia = 100;
+    if distancia_km > 1000 {
+        cargo_distancia = 1200;
+    } else {
+        if distancia_km > 200 {
+            cargo_distancia = 500;
+        }
+    }
+    let envio = cargo_peso + cargo_distancia;
+    if envio > 2500 {
+        return 2500;
+    }
+    return envio;
+}
+
+fn evaluar_riesgo_fraude(monto: i32, intentos_previos: i32, cuenta_verificada: i32) -> i32
+    uses(none)
+    requires monto >= 0 && monto <= 100000 && intentos_previos >= 0 && intentos_previos <= 20 && cuenta_verificada >= 0 && cuenta_verificada <= 1
+    ensures result >= 0 && result <= 100
+{
+    let mut puntaje = 0;
+    if monto > 25000 {
+        puntaje += 40;
+    } else {
+        if monto > 5000 {
+            puntaje += 15;
+        }
+    }
+    if intentos_previos > 5 {
+        puntaje += 35;
+    } else {
+        if intentos_previos > 2 {
+            puntaje += 15;
+        }
+    }
+    if cuenta_verificada == 0 {
+        puntaje += 20;
+    }
+    if puntaje > 100 {
+        return 100;
+    }
+    return puntaje;
+}
+
+fn proyectar_inventario(stock_actual: i32, reservado: i32, reposicion: i32) -> i32
+    uses(none)
+    requires stock_actual >= 0 && stock_actual <= 50000 && reservado >= 0 && reservado <= 50000 && reposicion >= 0 && reposicion <= 10000
+    ensures result >= 0 && result <= 60000
+{
+    let mut disponible = stock_actual - reservado;
+    if disponible < 0 {
+        disponible = 0;
+    }
+    let proyectado = disponible + reposicion;
+    if proyectado > 60000 {
+        return 60000;
+    }
+    return proyectado;
+}
+
+fn ajustar_cuota_almacenamiento(uso_mb: i32, limite_mb: i32, margen_mb: i32) -> i32
+    uses(none)
+    requires uso_mb >= 0 && uso_mb <= 100000 && limite_mb >= 100 && limite_mb <= 100000 && margen_mb >= 0 && margen_mb <= 5000
+    ensures result >= 100 && result <= 105000
+{
+    let mut objetivo = limite_mb;
+    let umbral = limite_mb - margen_mb;
+    if uso_mb >= umbral {
+        objetivo = limite_mb + margen_mb;
+    }
+    if objetivo < 100 {
+        return 100;
+    }
+    if objetivo > 105000 {
+        return 105000;
+    }
+    return objetivo;
+}
+
+fn calcular_bono_fidelidad(compras_anio: i32, antiguedad_meses: i32, nivel: i32) -> i32
+    uses(none)
+    requires compras_anio >= 0 && compras_anio <= 1000 && antiguedad_meses >= 0 && antiguedad_meses <= 240 && nivel >= 0 && nivel <= 5
+    ensures result >= 0 && result <= 1500
+{
+    let mut bono = 0;
+    if compras_anio >= 50 {
+        bono += 500;
+    } else {
+        if compras_anio >= 10 {
+            bono += 150;
+        }
+    }
+    if antiguedad_meses >= 36 {
+        bono += 400;
+    } else {
+        if antiguedad_meses >= 12 {
+            bono += 100;
+        }
+    }
+    if nivel >= 4 {
+        bono += 600;
+    } else {
+        if nivel >= 2 {
+            bono += 200;
+        }
+    }
+    if bono > 1500 {
+        return 1500;
+    }
+    return bono;
+}
+
+fn normalizar_prioridad_cola(antiguedad_seg: i32, severidad: i32, penalizacion: i32) -> i32
+    uses(none)
+    requires antiguedad_seg >= 0 && antiguedad_seg <= 3600 && severidad >= 1 && severidad <= 5 && penalizacion >= 0 && penalizacion <= 50
+    ensures result >= 1 && result <= 100
+{
+    let mut prioridad = 10;
+    if severidad == 5 {
+        prioridad = 80;
+    } else {
+        if severidad >= 3 {
+            prioridad = 45;
+        }
+    }
+    if antiguedad_seg > 600 {
+        prioridad += 20;
+    }
+    let mut ajustada = prioridad - penalizacion;
+    if ajustada < 1 {
+        ajustada = 1;
+    }
+    if ajustada > 100 {
+        ajustada = 100;
+    }
+    return ajustada;
+}
+
+fn validar_ventana_telemetria(inicio_ms: i32, fin_ms: i32, limite_ms: i32) -> i32
+    uses(none)
+    requires inicio_ms >= 0 && inicio_ms <= 100000 && fin_ms >= 0 && fin_ms <= 100000 && limite_ms >= 10 && limite_ms <= 10000
+    ensures result >= 0 && result <= 10000
+{
+    if fin_ms <= inicio_ms {
+        return 0;
+    }
+    let duracion = fin_ms - inicio_ms;
+    if duracion > limite_ms {
+        return limite_ms;
+    }
+    return duracion;
+}
+
+fn estimar_reintentos_backoff(fallos_consecutivos: i32, tope_seg: i32) -> i32
+    uses(none)
+    requires fallos_consecutivos >= 0 && fallos_consecutivos <= 10 && tope_seg >= 5 && tope_seg <= 300
+    ensures result >= 0 && result <= 300
+{
+    let mut espera = 0;
+    if fallos_consecutivos >= 6 {
+        espera = 120;
+    } else {
+        if fallos_consecutivos >= 3 {
+            espera = 30;
+        } else {
+            if fallos_consecutivos >= 1 {
+                espera = 5;
+            }
+        }
+    }
+    if espera > tope_seg {
+        return tope_seg;
+    }
+    return espera;
+}
+
+fn calcular_capacidad_lote(memoria_libre_mb: i32, concurrencia: i32) -> i32
+    uses(none)
+    requires memoria_libre_mb >= 0 && memoria_libre_mb <= 65536 && concurrencia >= 1 && concurrencia <= 64
+    ensures result >= 1 && result <= 1024
+{
+    let mut lote = 16;
+    if memoria_libre_mb >= 16384 {
+        lote = 512;
+    } else {
+        if memoria_libre_mb >= 4096 {
+            lote = 128;
+        } else {
+            if memoria_libre_mb >= 1024 {
+                lote = 64;
+            }
+        }
+    }
+    if concurrencia > 32 && lote > 256 {
+        lote = 256;
+    }
+    if lote < 1 {
+        return 1;
+    }
+    return lote;
+}
+
+fn verificar_margen_termico(temp_actual_c: i32, temp_max_c: i32, histeresis_c: i32) -> i32
+    uses(none)
+    requires temp_actual_c >= 0 && temp_actual_c <= 150 && temp_max_c >= 40 && temp_max_c <= 150 && histeresis_c >= 0 && histeresis_c <= 20
+    ensures result >= 0 && result <= 150
+{
+    let limite_efectivo = temp_max_c - histeresis_c;
+    if temp_actual_c >= limite_efectivo {
+        return 0;
+    }
+    let margen = limite_efectivo - temp_actual_c;
+    if margen > 150 {
+        return 150;
+    }
+    return margen;
+}

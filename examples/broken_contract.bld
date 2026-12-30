@@ -1,0 +1,22 @@
+// Ejemplo de contrato violado detectado por el verificador formal WP/SMT.
+// El cuerpo usa un umbral de 20000 en lugar de 10000, violando `ensures`.
+// Ejecutar: blodusc verify examples/broken_contract.bld --format=json
+
+hot_module filtro_trafico {
+    type Paquete = struct {
+        origen_ip: u128,
+        entropia: f32 where self >= 0.0 && self <= 8.0,
+        tamanio: u16
+    };
+
+    fn evaluar_amenaza(p: read Paquete, tasa_rafaga: u32) -> Accion
+        uses(none)
+        requires p.tamanio <= 1500
+        ensures (tasa_rafaga > 10000 && p.entropia > 7.5) ==> result == Accion::Aislar
+    {
+        if tasa_rafaga > 20000 && p.entropia > 7.5 {
+            return Accion::Aislar;
+        }
+        return Accion::Permitir;
+    }
+}

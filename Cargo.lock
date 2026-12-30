@@ -30,6 +30,7 @@ name = "blodus-cli"
 version = "0.1.0"
 dependencies = [
  "blodus-ast",
+ "blodus-codegen-rust",
  "blodus-hir",
  "blodus-parser",
  "blodus-smg",
@@ -80,6 +81,9 @@ dependencies = [
 [[package]]
 name = "blodus-runtime"
 version = "0.1.0"
+dependencies = [
+ "blodus-pal",
+]
 
 [[package]]
 name = "blodus-smg"

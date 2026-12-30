@@ -39,6 +39,13 @@ dependencies = [
 [[package]]
 name = "blodus-codegen-rust"
 version = "0.1.0"
+dependencies = [
+ "blodus-ast",
+ "blodus-hir",
+ "blodus-parser",
+ "blodus-smg",
+ "blodus-verifier",
+]
 
 [[package]]
 name = "blodus-hir"
@@ -58,6 +65,9 @@ dependencies = [
 [[package]]
 name = "blodus-pal"
 version = "0.1.0"
+dependencies = [
+ "libc",
+]
 
 [[package]]
 name = "blodus-parser"

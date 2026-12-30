@@ -4,3 +4,12 @@ version.workspace = true
 edition.workspace = true
 license-file.workspace = true
 publish.workspace = true
+
+[dependencies]
+blodus-ast = { path = "../blodus-ast" }
+blodus-hir = { path = "../blodus-hir" }
+
+[dev-dependencies]
+blodus-parser = { path = "../blodus-parser" }
+blodus-smg = { path = "../blodus-smg" }
+blodus-verifier = { path = "../blodus-verifier" }

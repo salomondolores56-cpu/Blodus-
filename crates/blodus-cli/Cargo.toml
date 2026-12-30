@@ -8,3 +8,9 @@ publish.workspace = true
 [[bin]]
 name = "blodusc"
 path = "src/main.rs"
+
+[dependencies]
+blodus-ast = { path = "../blodus-ast" }
+blodus-parser = { path = "../blodus-parser" }
+blodus-hir = { path = "../blodus-hir" }
+blodus-smg = { path = "../blodus-smg" }

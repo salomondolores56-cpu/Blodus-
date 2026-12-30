@@ -217,8 +217,33 @@ impl HirNode {
                     }
                 }
             }
-            HirNodeKind::Function(f) => write_contracts(&f.contracts, &mut out),
-            HirNodeKind::System(s) => write_contracts(&s.contracts, &mut out),
+            HirNodeKind::Function(f) => {
+                for p in &f.params {
+                    if let Some(r) = &p.ty.refinement {
+                        let _ = write!(out, "param:{}:where(", p.name);
+                        write_ast_expr(r, &mut out);
+                        out.push_str(");");
+                    }
+                }
+                if let Some(ret) = &f.return_type {
+                    if let Some(r) = &ret.refinement {
+                        out.push_str("ret:where(");
+                        write_ast_expr(r, &mut out);
+                        out.push_str(");");
+                    }
+                }
+                write_contracts(&f.contracts, &mut out);
+            }
+            HirNodeKind::System(s) => {
+                for p in &s.params {
+                    if let Some(r) = &p.ty.refinement {
+                        let _ = write!(out, "param:{}:where(", p.name);
+                        write_ast_expr(r, &mut out);
+                        out.push_str(");");
+                    }
+                }
+                write_contracts(&s.contracts, &mut out);
+            }
         }
         out
     }

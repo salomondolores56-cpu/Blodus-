@@ -1,0 +1,458 @@
+use std::fs;
+use std::path::PathBuf;
+
+use blodus_hir::{lower_and_check, HirModule, NodeId};
+use blodus_parser::parse;
+
+use crate::{
+    estimate_tokens, interface_hash, SemanticGraph, SemanticMemoryGraph, SmgError, CRATE_NAME,
+};
+
+fn build_hir(file: &str, src: &str) -> HirModule {
+    let parsed = parse(file, src);
+    assert!(
+        parsed.is_ok(),
+        "errores de parseo: {:?}",
+        parsed.diagnostics
+    );
+    let checked = lower_and_check(&parsed.program);
+    assert!(
+        checked.is_ok(),
+        "errores de HIR/efectos: {:?}",
+        checked.diagnostics
+    );
+    checked.module
+}
+
+fn temp_redb_path(label: &str) -> PathBuf {
+    std::env::temp_dir().join(format!("blodus_smg_{}_{}.redb", std::process::id(), label))
+}
+
+#[test]
+fn identifies_crate() {
+    assert_eq!(CRATE_NAME, "blodus-smg");
+}
+
+#[test]
+fn hashes_are_deterministic_and_ignore_comments_and_whitespace() {
+    let src_a = r#"
+        fn sumar(a: i32, b: i32) -> i32
+            uses(none)
+            requires a >= 0
+        {
+            return a + b;
+        }
+    "#;
+    let src_b = r#"
+        fn sumar(a: i32, b: i32) -> i32
+            uses(none)
+            requires   a   >=   0
+        {
+            // comentario agregado
+            return    a   +   b;
+        }
+    "#;
+
+    let hir_a = build_hir("a.bld", src_a);
+    let hir_b = build_hir("b.bld", src_b);
+
+    let mut smg = SemanticGraph::in_memory();
+    let added = smg.compute_diff(&hir_a);
+    assert_eq!(added, vec![NodeId::from("sumar")]);
+
+    let h1 = smg.current_hash(&NodeId::from("sumar")).unwrap();
+    assert_eq!(h1.to_hex().len(), 64);
+
+    let diff_b = smg.compute_diff(&hir_b);
+    assert!(diff_b.is_empty(), "cambios inesperados: {diff_b:?}");
+    let h2 = smg.current_hash(&NodeId::from("sumar")).unwrap();
+    assert_eq!(h1, h2);
+}
+
+#[test]
+fn isolation_property_body_change_does_not_invalidate_caller() {
+    let v1 = r#"
+        fn hoja(x: i32) -> i32
+            uses(none)
+            requires x >= 0
+        {
+            return x + 1;
+        }
+        fn raiz(x: i32) -> i32
+            uses(none)
+        {
+            return hoja(x);
+        }
+    "#;
+    let v2 = r#"
+        fn hoja(x: i32) -> i32
+            uses(none)
+            requires x >= 0
+        {
+            let tmp = x * 2;
+            return tmp + 1;
+        }
+        fn raiz(x: i32) -> i32
+            uses(none)
+        {
+            return hoja(x);
+        }
+    "#;
+
+    let mut smg = SemanticGraph::in_memory();
+    let _ = smg.compute_diff(&build_hir("m.bld", v1));
+
+    let report = smg.compute_diff_report(&build_hir("m.bld", v2));
+    assert_eq!(report.body_changed, vec![NodeId::from("hoja")]);
+    assert!(report.interface_changed.is_empty());
+    assert!(report.invalidated_by_dependency.is_empty());
+    assert_eq!(report.changed(), vec![NodeId::from("hoja")]);
+}
+
+#[test]
+fn contract_change_propagates_one_level_only() {
+    let v1 = r#"
+        fn hoja(x: i32) -> i32
+            uses(none)
+            requires x >= 0
+        {
+            return x + 1;
+        }
+        fn raiz(x: i32) -> i32 uses(none) {
+            return hoja(x);
+        }
+        fn tronco(x: i32) -> i32 uses(none) {
+            return raiz(x);
+        }
+    "#;
+    let v2 = r#"
+        fn hoja(x: i32) -> i32
+            uses(none)
+            requires x >= 10
+        {
+            return x + 1;
+        }
+        fn raiz(x: i32) -> i32 uses(none) {
+            return hoja(x);
+        }
+        fn tronco(x: i32) -> i32 uses(none) {
+            return raiz(x);
+        }
+    "#;
+
+    let mut smg = SemanticGraph::in_memory();
+    let _ = smg.compute_diff(&build_hir("m.bld", v1));
+
+    let report = smg.compute_diff_report(&build_hir("m.bld", v2));
+    assert_eq!(report.interface_changed, vec![NodeId::from("hoja")]);
+    assert_eq!(report.invalidated_by_dependency, vec![NodeId::from("raiz")]);
+    let changed = report.changed();
+    assert!(!changed.contains(&NodeId::from("tronco")));
+}
+
+#[test]
+fn param_refinement_change_updates_interface_hash() {
+    let v1 = "fn validar(x: i32 where x > 0) -> i32 uses(none) { return x; }";
+    let v2 = "fn validar(x: i32 where x > 1) -> i32 uses(none) { return x; }";
+
+    let hir1 = build_hir("p.bld", v1);
+    let hir2 = build_hir("p.bld", v2);
+    let id = NodeId::from("validar");
+    assert_ne!(
+        interface_hash(hir1.get(&id).unwrap()),
+        interface_hash(hir2.get(&id).unwrap())
+    );
+}
+
+#[test]
+fn type_refinement_change_invalidates_referencing_fn() {
+    let v1 = r#"
+        type Porcentaje = u8 where self <= 100;
+        fn ajustar(p: Porcentaje) -> u8 uses(none) {
+            return p;
+        }
+    "#;
+    let v2 = r#"
+        type Porcentaje = u8 where self <= 99;
+        fn ajustar(p: Porcentaje) -> u8 uses(none) {
+            return p;
+        }
+    "#;
+
+    let mut smg = SemanticGraph::in_memory();
+    let _ = smg.compute_diff(&build_hir("t.bld", v1));
+
+    let report = smg.compute_diff_report(&build_hir("t.bld", v2));
+    assert_eq!(report.interface_changed, vec![NodeId::from("Porcentaje")]);
+    assert_eq!(
+        report.invalidated_by_dependency,
+        vec![NodeId::from("ajustar")]
+    );
+}
+
+#[test]
+fn detects_added_and_removed_nodes_and_clears_verified_entry() {
+    let v1 = r#"
+        fn mantener() uses(none) {}
+        fn borrar() uses(none) {}
+    "#;
+    let v2 = r#"
+        fn mantener() uses(none) {}
+        fn nueva() uses(none) {}
+    "#;
+
+    let mut smg = SemanticGraph::in_memory();
+    let _ = smg.compute_diff(&build_hir("m.bld", v1));
+    let borrar_id = NodeId::from("borrar");
+    let borrar_hash = smg.current_hash(&borrar_id).unwrap();
+    smg.mark_verified(borrar_id.clone(), borrar_hash);
+    assert!(smg.is_verified_cached(&borrar_id, &borrar_hash));
+
+    let report = smg.compute_diff_report(&build_hir("m.bld", v2));
+    assert_eq!(report.added, vec![NodeId::from("nueva")]);
+    assert_eq!(report.removed, vec![borrar_id.clone()]);
+    assert!(!smg.is_verified_cached(&borrar_id, &borrar_hash));
+}
+
+#[test]
+fn verified_cache_tracks_hash_updates() {
+    let v1 = "fn calc(x: i32) -> i32 uses(none) { return x + 1; }";
+    let v2 = "fn calc(x: i32) -> i32 uses(none) { return x + 2; }";
+
+    let mut smg = SemanticGraph::in_memory();
+    let id = NodeId::from("calc");
+    let _ = smg.compute_diff(&build_hir("c.bld", v1));
+    let h1 = smg.current_hash(&id).unwrap();
+    assert!(!smg.is_verified_cached(&id, &h1));
+
+    smg.mark_verified(id.clone(), h1);
+    assert!(smg.is_verified_cached(&id, &h1));
+
+    let changed = smg.compute_diff(&build_hir("c.bld", v2));
+    assert_eq!(changed, vec![id.clone()]);
+    let h2 = smg.current_hash(&id).unwrap();
+    assert_ne!(h1, h2);
+    assert!(!smg.is_verified_cached(&id, &h2));
+}
+
+#[test]
+fn mutual_recursion_hashes_cleanly_without_cycles() {
+    let src = r#"
+        fn par(n: i32) -> bool uses(none) {
+            if n == 0 {
+                return true;
+            }
+            return impar(n - 1);
+        }
+        fn impar(n: i32) -> bool uses(none) {
+            if n == 0 {
+                return false;
+            }
+            return par(n - 1);
+        }
+    "#;
+
+    let mut smg = SemanticGraph::in_memory();
+    let hir = build_hir("rec.bld", src);
+    let added = smg.compute_diff(&hir);
+    assert_eq!(added.len(), 2);
+
+    let par = NodeId::from("par");
+    let impar = NodeId::from("impar");
+    assert!(smg.semantic_deps().deps_of(&par).contains(&impar));
+    assert!(smg.semantic_deps().users_of(&par).contains(&impar));
+    assert!(smg.semantic_deps().deps_of(&impar).contains(&par));
+    assert!(smg.semantic_deps().users_of(&impar).contains(&par));
+}
+
+#[test]
+fn export_slice_includes_target_body_and_neighbor_contracts_only() {
+    let src = r#"
+        fn dep(x: i32) -> i32
+            uses(none)
+            requires x > 0
+        {
+            let secreto_dep = 9999;
+            return x + secreto_dep;
+        }
+        fn objetivo(x: i32) -> i32
+            uses(none)
+            requires x > 0
+        {
+            let cuerpo_objetivo = dep(x);
+            return cuerpo_objetivo;
+        }
+        fn caller(x: i32) -> i32
+            uses(none)
+            requires x > 0
+        {
+            let cuerpo_caller = 7777;
+            return objetivo(x + cuerpo_caller);
+        }
+        fn no_relacionada() -> i32 uses(none) {
+            let ajeno = 12345;
+            return ajeno;
+        }
+    "#;
+
+    let mut smg = SemanticGraph::in_memory();
+    smg.register_source("s.bld", src);
+    let _ = smg.compute_diff(&build_hir("s.bld", src));
+
+    let slice = smg.export_slice(&NodeId::from("objetivo")).unwrap();
+    assert!(slice.target_source.contains("cuerpo_objetivo"));
+    let joined = slice.dependency_contracts.join("\n");
+    assert!(joined.contains("fn dep("));
+    assert!(joined.contains("requires x > 0"));
+    assert!(!joined.contains("secreto_dep"));
+    assert!(joined.contains("fn caller("));
+    assert!(!joined.contains("cuerpo_caller"));
+    assert!(!joined.contains("no_relacionada"));
+
+    // Ejemplo B: debe incluir la declaración de `type Paquete`
+    let ex_b = r#"
+        hot_module filtro_trafico {
+            type Paquete = struct {
+                origen_ip: u128,
+                entropia: f32 where self >= 0.0 && self <= 8.0,
+                tamanio: u16
+            };
+
+            fn evaluar_amenaza(p: read Paquete, tasa_rafaga: u32) -> Accion
+                uses(none)
+                requires p.tamanio <= 1500
+                ensures (tasa_rafaga > 10000 && p.entropia > 7.5) ==> result == Accion::Aislar
+            {
+                if tasa_rafaga > 10000 && p.entropia > 7.5 {
+                    return Accion::Aislar;
+                }
+                return Accion::Permitir;
+            }
+        }
+    "#;
+    let mut smg_b = SemanticGraph::in_memory();
+    smg_b.register_source("defensa.bld", ex_b);
+    let _ = smg_b.compute_diff(&build_hir("defensa.bld", ex_b));
+    let slice_b = smg_b
+        .export_slice(&NodeId::from("filtro_trafico::evaluar_amenaza"))
+        .unwrap();
+    assert!(slice_b
+        .dependency_contracts
+        .iter()
+        .any(|c| c.contains("type Paquete")));
+}
+
+#[test]
+fn slice_reduces_context_by_at_least_70_percent_on_large_repo() {
+    let mut src = String::new();
+    src.push_str(
+        "fn dep_a(x: i32) -> i32 uses(none) requires x >= 0 {\n\
+         \tlet a1 = x + 1;\n\
+         \tlet a2 = a1 * 2;\n\
+         \tlet a3 = a2 + 3;\n\
+         \tlet a4 = a3 - 1;\n\
+         \tlet a5 = a4 + a1;\n\
+         \treturn a5;\n\
+         }\n",
+    );
+    src.push_str(
+        "fn dep_b(x: i32) -> i32 uses(none) requires x >= 0 {\n\
+         \tlet b1 = x + 4;\n\
+         \tlet b2 = b1 * 3;\n\
+         \tlet b3 = b2 + 5;\n\
+         \tlet b4 = b3 - 2;\n\
+         \tlet b5 = b4 + b1;\n\
+         \treturn b5;\n\
+         }\n",
+    );
+    src.push_str(
+        "fn target(x: i32) -> i32 uses(none) requires x >= 0 {\n\
+         \tlet t1 = dep_a(x);\n\
+         \tlet t2 = dep_b(x);\n\
+         \tlet t3 = t1 + t2;\n\
+         \tlet t4 = t3 * 2;\n\
+         \tlet t5 = t4 + 1;\n\
+         \treturn t5;\n\
+         }\n",
+    );
+    src.push_str(
+        "fn caller_fn(x: i32) -> i32 uses(none) requires x >= 0 {\n\
+         \tlet c1 = target(x);\n\
+         \tlet c2 = c1 + 1;\n\
+         \tlet c3 = c2 * 2;\n\
+         \tlet c4 = c3 + 3;\n\
+         \tlet c5 = c4 - 1;\n\
+         \treturn c5;\n\
+         }\n",
+    );
+    for i in 0..10 {
+        src.push_str(&format!(
+            "fn helper_{i}(x: i32) -> i32 uses(none) requires x >= 0 {{\n\
+             \tlet v1 = x + {i};\n\
+             \tlet v2 = v1 * 2;\n\
+             \tlet v3 = v2 + 7;\n\
+             \tlet v4 = v3 - 3;\n\
+             \tlet v5 = v4 + v1;\n\
+             \tlet v6 = v5 * 3;\n\
+             \treturn v6;\n\
+             }}\n"
+        ));
+    }
+
+    let mut smg = SemanticGraph::in_memory();
+    smg.register_source("repo.bld", &src);
+    let _ = smg.compute_diff(&build_hir("repo.bld", &src));
+
+    let slice = smg.export_slice(&NodeId::from("target")).unwrap();
+    let full_tokens = estimate_tokens(&src);
+    assert!(
+        slice.estimated_tokens * 10 <= full_tokens * 3,
+        "slice={} tokens vs full={} tokens (esperado <= 30%)",
+        slice.estimated_tokens,
+        full_tokens
+    );
+}
+
+#[test]
+fn unknown_node_returns_e5001_json_diagnostic() {
+    let smg = SemanticGraph::in_memory();
+    let err = smg.export_slice(&NodeId::from("no_existe")).unwrap_err();
+    assert!(matches!(err, SmgError::NodeNotFound(_)));
+    let json = err.to_diagnostic("repo.bld").to_json();
+    assert!(json.contains("\"phase\":\"smg\""), "json: {json}");
+    assert!(json.contains("\"code\":\"E5001\""), "json: {json}");
+    assert!(json.contains("\"node_id\":\"no_existe\""), "json: {json}");
+}
+
+#[test]
+fn redb_persistence_round_trip_preserves_hashes_and_verified_cache() {
+    let path = temp_redb_path("roundtrip");
+    let _ = fs::remove_file(&path);
+
+    let src = r#"
+        fn pura(x: i32) -> i32 uses(none) requires x >= 0 {
+            return x + 42;
+        }
+    "#;
+    let hir = build_hir("persist.bld", src);
+    let id = NodeId::from("pura");
+
+    let hash = {
+        let mut smg = SemanticGraph::open(&path).unwrap();
+        let diff = smg.compute_diff(&hir);
+        assert_eq!(diff, vec![id.clone()]);
+        let h = smg.current_hash(&id).unwrap();
+        smg.mark_verified(id.clone(), h);
+        smg.save().unwrap();
+        h
+    };
+
+    {
+        let mut reopened = SemanticGraph::open(&path).unwrap();
+        assert!(reopened.is_verified_cached(&id, &hash));
+        let diff = reopened.compute_diff(&hir);
+        assert!(diff.is_empty(), "diff inesperado tras reabrir: {diff:?}");
+    }
+
+    let _ = fs::remove_file(&path);
+}

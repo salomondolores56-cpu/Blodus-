@@ -1,0 +1,6 @@
+[package]
+name = "blodus-runtime"
+version.workspace = true
+edition.workspace = true
+license-file.workspace = true
+publish.workspace = true

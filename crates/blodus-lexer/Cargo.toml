@@ -1,0 +1,9 @@
+[package]
+name = "blodus-lexer"
+version.workspace = true
+edition.workspace = true
+license-file.workspace = true
+publish.workspace = true
+
+[dependencies]
+blodus-ast = { path = "../blodus-ast" }

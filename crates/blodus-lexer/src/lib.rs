@@ -1,0 +1,117 @@
+//! Tokenizador determinista de Blodus.
+
+pub mod lexer;
+pub mod token;
+
+pub use lexer::{tokenize, LexResult, Lexer};
+pub use token::{Token, TokenKind};
+
+/// Identificador canónico de este crate dentro del workspace.
+pub const CRATE_NAME: &str = "blodus-lexer";
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn identifies_crate() {
+        assert_eq!(CRATE_NAME, "blodus-lexer");
+    }
+
+    #[test]
+    fn distinguishes_implies_fat_arrow_eq_and_assign() {
+        let res = tokenize("ops.bld", "==> => == =");
+        assert!(res.is_ok());
+        let kinds: Vec<_> = res.tokens.iter().map(|t| &t.kind).collect();
+        assert_eq!(
+            kinds,
+            vec![
+                &TokenKind::Implies,
+                &TokenKind::FatArrow,
+                &TokenKind::EqEq,
+                &TokenKind::Eq,
+                &TokenKind::Eof,
+            ]
+        );
+    }
+
+    #[test]
+    fn scans_keywords_and_contextual_query_identifier() {
+        let src = "fn component system hot_module uses none requires ensures invariant decreases read write parallel for in forall exists query self result";
+        let res = tokenize("kw.bld", src);
+        assert!(res.is_ok());
+        let kinds: Vec<_> = res.tokens.iter().map(|t| &t.kind).collect();
+        assert_eq!(
+            kinds,
+            vec![
+                &TokenKind::Fn,
+                &TokenKind::Component,
+                &TokenKind::System,
+                &TokenKind::HotModule,
+                &TokenKind::Uses,
+                &TokenKind::None,
+                &TokenKind::Requires,
+                &TokenKind::Ensures,
+                &TokenKind::Invariant,
+                &TokenKind::Decreases,
+                &TokenKind::Read,
+                &TokenKind::Write,
+                &TokenKind::Parallel,
+                &TokenKind::For,
+                &TokenKind::In,
+                &TokenKind::ForAll,
+                &TokenKind::Exists,
+                &TokenKind::Ident("query".to_string()),
+                &TokenKind::Ident("self".to_string()),
+                &TokenKind::Ident("result".to_string()),
+                &TokenKind::Eof,
+            ]
+        );
+    }
+
+    #[test]
+    fn scans_numbers_and_field_access_without_confusion() {
+        let res = tokenize("num.bld", "42 7.5 10000 0.0 u.x");
+        assert!(res.is_ok());
+        let kinds: Vec<_> = res.tokens.iter().map(|t| &t.kind).collect();
+        assert_eq!(
+            kinds,
+            vec![
+                &TokenKind::IntLit(42),
+                &TokenKind::FloatLit(7.5),
+                &TokenKind::IntLit(10000),
+                &TokenKind::FloatLit(0.0),
+                &TokenKind::Ident("u".to_string()),
+                &TokenKind::Dot,
+                &TokenKind::Ident("x".to_string()),
+                &TokenKind::Eof,
+            ]
+        );
+    }
+
+    #[test]
+    fn tracks_spans_across_crlf_and_comments() {
+        let src = "// line 1\r\n/* block\n   comment */ let x = 1;";
+        let res = tokenize("win.bld", src);
+        assert!(res.is_ok());
+        let let_tok = &res.tokens[0];
+        assert_eq!(let_tok.kind, TokenKind::Let);
+        assert_eq!(let_tok.span.line, 3);
+        assert_eq!(let_tok.span.col, 15);
+    }
+
+    #[test]
+    fn reports_unexpected_char_and_unterminated_literals() {
+        let bad_char = tokenize("bad.bld", "let @ = 1;");
+        assert!(!bad_char.is_ok());
+        assert_eq!(bad_char.diagnostics[0].code, "E1001");
+
+        let bad_str = tokenize("str.bld", "let s = \"unterminated");
+        assert!(!bad_str.is_ok());
+        assert_eq!(bad_str.diagnostics[0].code, "E1002");
+
+        let bad_comment = tokenize("cmt.bld", "/* never closed");
+        assert!(!bad_comment.is_ok());
+        assert_eq!(bad_comment.diagnostics[0].code, "E1003");
+    }
+}

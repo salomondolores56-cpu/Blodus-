@@ -1,0 +1,10 @@
+[package]
+name = "blodus-cli"
+version.workspace = true
+edition.workspace = true
+license-file.workspace = true
+publish.workspace = true
+
+[[bin]]
+name = "blodusc"
+path = "src/main.rs"

@@ -1,0 +1,20 @@
+[workspace]
+resolver = "2"
+members = [
+    "crates/blodus-ast",
+    "crates/blodus-lexer",
+    "crates/blodus-parser",
+    "crates/blodus-hir",
+    "crates/blodus-smg",
+    "crates/blodus-verifier",
+    "crates/blodus-pal",
+    "crates/blodus-runtime",
+    "crates/blodus-codegen-rust",
+    "crates/blodus-cli",
+]
+
+[workspace.package]
+version = "0.1.0"
+edition = "2021"
+license-file = "LICENSE"
+publish = false

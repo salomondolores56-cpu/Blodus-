@@ -1,0 +1,279 @@
+//! Nodos del Árbol de Sintaxis Abstracta (AST) del núcleo mínimo de Blodus.
+
+use crate::span::Span;
+
+/// Raíz de un programa Blodus.
+#[derive(Debug, Clone, PartialEq)]
+pub struct Program {
+    pub items: Vec<Item>,
+}
+
+/// Declaración de nivel superior o dentro de un `hot_module`.
+#[derive(Debug, Clone, PartialEq)]
+pub enum Item {
+    Fn(FnDecl),
+    Type(TypeDecl),
+    Component(ComponentDecl),
+    System(SystemDecl),
+    HotModule(HotModuleDecl),
+}
+
+/// Declaración de tipo alias o struct con refinamiento opcional.
+#[derive(Debug, Clone, PartialEq)]
+pub struct TypeDecl {
+    pub name: String,
+    pub base_type: BaseType,
+    pub refinement: Option<Expr>,
+    pub span: Span,
+}
+
+/// Cuerpo base de una declaración `type`.
+#[derive(Debug, Clone, PartialEq)]
+pub enum BaseType {
+    Named(String),
+    Struct(Vec<Field>),
+}
+
+/// Campo dentro de un `struct` o `component`.
+#[derive(Debug, Clone, PartialEq)]
+pub struct Field {
+    pub name: String,
+    pub ty: TypeExpr,
+    pub span: Span,
+}
+
+/// Modo de acceso sobre un componente o parámetro.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum AccessMode {
+    Read,
+    Write,
+}
+
+/// Expresión de tipo con modo de acceso y predicado de refinamiento opcionales.
+#[derive(Debug, Clone, PartialEq)]
+pub struct TypeExpr {
+    pub access: Option<AccessMode>,
+    pub name: String,
+    pub refinement: Option<Box<Expr>>,
+    pub span: Span,
+}
+
+/// Declaración de componente ECS en memoria contigua (SoA).
+#[derive(Debug, Clone, PartialEq)]
+pub struct ComponentDecl {
+    pub name: String,
+    pub fields: Vec<Field>,
+    pub span: Span,
+}
+
+/// Módulo actualizable en caliente mediante RCU.
+#[derive(Debug, Clone, PartialEq)]
+pub struct HotModuleDecl {
+    pub name: String,
+    pub items: Vec<Item>,
+    pub span: Span,
+}
+
+/// Parámetro formal de una función o sistema.
+#[derive(Debug, Clone, PartialEq)]
+pub struct Param {
+    pub name: String,
+    pub ty: TypeExpr,
+    pub span: Span,
+}
+
+/// Capacidades declaradas en `uses(...)`.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum Effects {
+    None,
+    List(Vec<String>),
+}
+
+/// Cláusula obligatoria de efectos `uses(...)`.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct EffectsClause {
+    pub effects: Effects,
+    pub span: Span,
+}
+
+/// Tipo de cláusula de contrato formal (motor Rattle).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum ContractKind {
+    Requires,
+    Ensures,
+    Invariant,
+    Decreases,
+}
+
+/// Cláusula individual de contrato formal.
+#[derive(Debug, Clone, PartialEq)]
+pub struct ContractClause {
+    pub kind: ContractKind,
+    pub expr: Expr,
+    pub span: Span,
+}
+
+/// Declaración de función.
+#[derive(Debug, Clone, PartialEq)]
+pub struct FnDecl {
+    pub name: String,
+    pub params: Vec<Param>,
+    pub return_type: Option<TypeExpr>,
+    pub effects: EffectsClause,
+    pub contracts: Vec<ContractClause>,
+    pub body: Block,
+    pub span: Span,
+}
+
+/// Elemento dentro de la cláusula `query: [...]` de un sistema.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct QueryItem {
+    pub access: AccessMode,
+    pub component: String,
+    pub span: Span,
+}
+
+/// Declaración de sistema ECS.
+#[derive(Debug, Clone, PartialEq)]
+pub struct SystemDecl {
+    pub name: String,
+    pub params: Vec<Param>,
+    pub query: Vec<QueryItem>,
+    pub effects: EffectsClause,
+    pub contracts: Vec<ContractClause>,
+    pub body: Block,
+    pub span: Span,
+}
+
+/// Bloque de sentencias delimitado por llaves `{ ... }`.
+#[derive(Debug, Clone, PartialEq)]
+pub struct Block {
+    pub stmts: Vec<Stmt>,
+    pub span: Span,
+}
+
+/// Sentencia con su ubicación en el código fuente.
+#[derive(Debug, Clone, PartialEq)]
+pub struct Stmt {
+    pub kind: StmtKind,
+    pub span: Span,
+}
+
+/// Operador de asignación.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum AssignOp {
+    Assign,
+    AddAssign,
+    SubAssign,
+    MulAssign,
+    DivAssign,
+}
+
+/// Rama `else` de una sentencia condicional.
+#[derive(Debug, Clone, PartialEq)]
+pub enum ElseBranch {
+    Block(Block),
+    If(Box<Stmt>),
+}
+
+/// Formas de sentencia del núcleo mínimo.
+#[derive(Debug, Clone, PartialEq)]
+pub enum StmtKind {
+    Let {
+        mutable: bool,
+        name: String,
+        ty: Option<TypeExpr>,
+        value: Expr,
+    },
+    Assign {
+        target: Expr,
+        op: AssignOp,
+        value: Expr,
+    },
+    If {
+        condition: Expr,
+        then_branch: Block,
+        else_branch: Option<ElseBranch>,
+    },
+    ParallelFor {
+        binding: String,
+        iterable: String,
+        body: Block,
+    },
+    Return(Option<Expr>),
+    Expr(Expr),
+}
+
+/// Operador unario.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum UnaryOp {
+    Not,
+    Neg,
+}
+
+/// Operador binario.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum BinaryOp {
+    Implies,
+    Or,
+    And,
+    Eq,
+    Ne,
+    Lt,
+    Le,
+    Gt,
+    Ge,
+    Add,
+    Sub,
+    Mul,
+    Div,
+    Mod,
+}
+
+/// Tipo de cuantificador lógico en contratos.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum QuantifierKind {
+    ForAll,
+    Exists,
+}
+
+/// Expresión con su ubicación en el código fuente.
+#[derive(Debug, Clone, PartialEq)]
+pub struct Expr {
+    pub kind: ExprKind,
+    pub span: Span,
+}
+
+/// Formas de expresión soportadas por el AST.
+#[derive(Debug, Clone, PartialEq)]
+pub enum ExprKind {
+    IntLit(i64),
+    FloatLit(f64),
+    BoolLit(bool),
+    StringLit(String),
+    Ident(String),
+    Path(Vec<String>),
+    Unary {
+        op: UnaryOp,
+        expr: Box<Expr>,
+    },
+    Binary {
+        left: Box<Expr>,
+        op: BinaryOp,
+        right: Box<Expr>,
+    },
+    Call {
+        callee: Box<Expr>,
+        args: Vec<Expr>,
+    },
+    FieldAccess {
+        object: Box<Expr>,
+        field: String,
+    },
+    Quantifier {
+        kind: QuantifierKind,
+        binding: String,
+        domain: Box<Expr>,
+        body: Box<Expr>,
+    },
+}

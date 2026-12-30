@@ -1,0 +1,288 @@
+use blodus_ast::{BinaryOp, DiagnosticPhase};
+use blodus_parser::parse;
+
+use crate::{lower_and_check, HirNodeKind, HirStmtKind, NodeId, CRATE_NAME};
+
+fn parse_and_check(file: &str, src: &str) -> crate::HirCheckResult {
+    let parsed = parse(file, src);
+    assert!(
+        parsed.is_ok(),
+        "errores de parseo: {:?}",
+        parsed.diagnostics
+    );
+    lower_and_check(&parsed.program)
+}
+
+#[test]
+fn identifies_crate() {
+    assert_eq!(CRATE_NAME, "blodus-hir");
+}
+
+#[test]
+fn pure_fn_cannot_call_net_fn() {
+    let src = r#"
+        fn enviar_paquete() uses(net) {
+        }
+
+        fn calcular_ruta() uses(none) {
+            enviar_paquete();
+        }
+    "#;
+    let res = parse_and_check("red.bld", src);
+    assert!(!res.is_ok());
+    assert_eq!(res.diagnostics.len(), 1);
+    let diag = &res.diagnostics[0];
+    assert_eq!(diag.phase, DiagnosticPhase::Hir);
+    assert_eq!(diag.code, "E3001");
+    assert_eq!(diag.node_id.as_deref(), Some("calcular_ruta"));
+    assert!(diag.message.contains("'net'"), "msg: {}", diag.message);
+
+    let json = diag.to_json();
+    assert!(json.contains("\"status\":\"error\""), "json: {json}");
+    assert!(json.contains("\"phase\":\"hir\""), "json: {json}");
+    assert!(json.contains("\"code\":\"E3001\""), "json: {json}");
+}
+
+#[test]
+fn fn_with_net_can_call_net_and_pure_fns() {
+    let src = r#"
+        fn helper_puro() uses(none) {}
+        fn enviar() uses(net) {}
+        fn servicio() uses(net) {
+            helper_puro();
+            enviar();
+        }
+    "#;
+    let res = parse_and_check("ok.bld", src);
+    assert!(res.is_ok(), "diagnósticos: {:?}", res.diagnostics);
+}
+
+#[test]
+fn fn_with_subset_effects_fails_on_missing_effect() {
+    let src = r#"
+        fn sincronizar() uses(disk, net) {}
+        fn guardar_local() uses(disk) {
+            sincronizar();
+        }
+    "#;
+    let res = parse_and_check("subset.bld", src);
+    assert!(!res.is_ok());
+    assert_eq!(res.diagnostics[0].code, "E3001");
+    assert!(res.diagnostics[0].message.contains("'net'"));
+    assert!(!res.diagnostics[0].message.contains("'disk'"));
+}
+
+#[test]
+fn fn_with_superset_effects_succeeds() {
+    let src = r#"
+        fn leer_socket() uses(net) {}
+        fn gateway() uses(disk, net, mem_alloc) {
+            leer_socket();
+        }
+    "#;
+    let res = parse_and_check("superset.bld", src);
+    assert!(res.is_ok(), "diagnósticos: {:?}", res.diagnostics);
+}
+
+#[test]
+fn hot_module_local_and_qualified_calls_checked() {
+    let src = r#"
+        hot_module red {
+            fn emitir_alerta() uses(net) {}
+            fn procesar() uses(none) {
+                emitir_alerta();
+                red::emitir_alerta();
+            }
+        }
+    "#;
+    let res = parse_and_check("hm.bld", src);
+    assert!(!res.is_ok());
+    assert_eq!(res.diagnostics.len(), 2);
+    for d in &res.diagnostics {
+        assert_eq!(d.code, "E3001");
+        assert_eq!(d.node_id.as_deref(), Some("red::procesar"));
+    }
+}
+
+#[test]
+fn system_pure_cannot_call_impure_fn_inside_parallel_for() {
+    let src = r#"
+        component Posicion { x: f32 }
+        fn log_red() uses(net) {}
+
+        system mover(query: [write Posicion]) uses(none) {
+            parallel for u in query {
+                log_red();
+            }
+        }
+    "#;
+    let res = parse_and_check("sys.bld", src);
+    assert!(!res.is_ok());
+    assert_eq!(res.diagnostics[0].code, "E3001");
+    assert_eq!(res.diagnostics[0].node_id.as_deref(), Some("mover"));
+}
+
+#[test]
+fn system_cannot_use_clock_effect() {
+    let src = r#"
+        component Posicion { x: f32 }
+        system reloj_prohibido(query: [read Posicion]) uses(clock) {}
+    "#;
+    let res = parse_and_check("clock.bld", src);
+    assert!(!res.is_ok());
+    assert_eq!(res.diagnostics[0].code, "E3003");
+    assert_eq!(
+        res.diagnostics[0].node_id.as_deref(),
+        Some("reloj_prohibido")
+    );
+}
+
+#[test]
+fn desugars_compound_assignments_and_else_if() {
+    let src = r#"
+        fn desugar(x: i32) uses(none) {
+            let mut a = x;
+            a += 1;
+            if a > 10 {
+                a -= 2;
+            } else if a == 5 {
+                a *= 3;
+            } else {
+                a /= 2;
+            }
+        }
+    "#;
+    let res = parse_and_check("desugar.bld", src);
+    assert!(res.is_ok(), "diagnósticos: {:?}", res.diagnostics);
+    let node = res.module.get(&NodeId::from("desugar")).unwrap();
+    let HirNodeKind::Function(func) = &node.kind else {
+        panic!("se esperaba Function");
+    };
+
+    // a += 1 -> a = a + 1
+    match &func.body.stmts[1].kind {
+        HirStmtKind::Assign { value, .. } => {
+            assert!(matches!(
+                value.kind,
+                crate::HirExprKind::Binary {
+                    op: BinaryOp::Add,
+                    ..
+                }
+            ));
+        }
+        other => panic!("se esperaba Assign desazucarado, se obtuvo {other:?}"),
+    }
+
+    // else if -> else { if ... }
+    match &func.body.stmts[2].kind {
+        HirStmtKind::If {
+            else_branch: Some(els),
+            ..
+        } => {
+            assert_eq!(els.stmts.len(), 1);
+            assert!(matches!(els.stmts[0].kind, HirStmtKind::If { .. }));
+        }
+        other => panic!("se esperaba If con else desazucarado, se obtuvo {other:?}"),
+    }
+}
+
+#[test]
+fn lowers_reference_examples_a_and_b_cleanly() {
+    let src_a = r#"
+        component Posicion { x: f32, y: f32 }
+        component Velocidad { vx: f32, vy: f32 }
+        component Energia { valor: f32 where self >= 0.0 }
+
+        system actualizar_unidades(
+            dt: f32 where dt > 0.0 && dt <= 1.0,
+            query: [write Posicion, read Velocidad, write Energia]
+        )
+            uses(none)
+            ensures forall u in query => u.Energia.valor >= 0.0
+        {
+            parallel for u in query {
+                if u.Energia.valor > 0.0 {
+                    u.Posicion.x += u.Velocidad.vx * dt;
+                    u.Posicion.y += u.Velocidad.vy * dt;
+                    u.Energia.valor = max(0.0, u.Energia.valor - (0.1 * dt));
+                }
+            }
+        }
+    "#;
+    let res_a = parse_and_check("sim.bld", src_a);
+    assert!(res_a.is_ok(), "Ejemplo A falló: {:?}", res_a.diagnostics);
+
+    let src_b = r#"
+        hot_module filtro_trafico {
+            type Paquete = struct {
+                origen_ip: u128,
+                entropia: f32 where self >= 0.0 && self <= 8.0,
+                tamanio: u16
+            };
+
+            fn evaluar_amenaza(p: read Paquete, tasa_rafaga: u32) -> Accion
+                uses(none)
+                requires p.tamanio <= 1500
+                ensures (tasa_rafaga > 10000 && p.entropia > 7.5) ==> result == Accion::Aislar
+            {
+                if tasa_rafaga > 10000 && p.entropia > 7.5 {
+                    return Accion::Aislar;
+                }
+                return Accion::Permitir;
+            }
+        }
+    "#;
+    let res_b = parse_and_check("defensa.bld", src_b);
+    assert!(res_b.is_ok(), "Ejemplo B falló: {:?}", res_b.diagnostics);
+    assert!(res_b
+        .module
+        .get(&NodeId::from("filtro_trafico::evaluar_amenaza"))
+        .is_some());
+}
+
+#[test]
+fn builds_dependency_and_caller_graph_and_normalizes_body() {
+    let src_v1 = r#"
+        fn hoja(x: i32) -> i32 uses(none) {
+            return x + 1;
+        }
+        fn raiz(x: i32) -> i32 uses(none) {
+            return hoja(x);
+        }
+    "#;
+    let src_v2 = r#"
+        fn hoja(x: i32) -> i32 uses(none) {
+            // comentario agregado
+            return   x   +   1;
+        }
+        fn raiz(x: i32) -> i32 uses(none) {
+            return hoja(x);
+        }
+    "#;
+
+    let r1 = parse_and_check("v1.bld", src_v1);
+    let r2 = parse_and_check("v2.bld", src_v2);
+    assert!(r1.is_ok() && r2.is_ok());
+
+    let raiz_id = NodeId::from("raiz");
+    let hoja_id = NodeId::from("hoja");
+
+    assert!(r1.module.dependencies_of(&raiz_id).contains(&hoja_id));
+    assert!(r1.module.callers_of(&hoja_id).contains(&raiz_id));
+
+    let body1 = r1.module.get(&hoja_id).unwrap().normalized_body();
+    let body2 = r2.module.get(&hoja_id).unwrap().normalized_body();
+    assert_eq!(body1, body2);
+}
+
+#[test]
+fn reports_duplicate_node_id() {
+    let src = r#"
+        fn dup() uses(none) {}
+        fn dup() uses(none) {}
+    "#;
+    let res = parse_and_check("dup.bld", src);
+    assert!(!res.is_ok());
+    assert_eq!(res.diagnostics[0].code, "E3002");
+    assert_eq!(res.diagnostics[0].node_id.as_deref(), Some("dup"));
+}

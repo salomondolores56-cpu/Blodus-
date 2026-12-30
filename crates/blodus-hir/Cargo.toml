@@ -1,0 +1,12 @@
+[package]
+name = "blodus-hir"
+version.workspace = true
+edition.workspace = true
+license-file.workspace = true
+publish.workspace = true
+
+[dependencies]
+blodus-ast = { path = "../blodus-ast" }
+
+[dev-dependencies]
+blodus-parser = { path = "../blodus-parser" }

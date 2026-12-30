@@ -1,0 +1,528 @@
+use blodus_ast::*;
+
+use crate::{parse, CRATE_NAME};
+
+#[test]
+fn identifies_crate() {
+    assert_eq!(CRATE_NAME, "blodus-parser");
+}
+
+// -----------------------------------------------------------------------------
+// Pruebas de parseo válido (11)
+// -----------------------------------------------------------------------------
+
+#[test]
+fn parses_minimal_fn_with_uses_none_and_return() {
+    let src = r#"
+        fn sumar(a: i32, b: i32) -> i32
+            uses(none)
+        {
+            return a + b;
+        }
+    "#;
+    let res = parse("sumar.bld", src);
+    assert!(res.is_ok(), "diagnósticos: {:?}", res.diagnostics);
+    assert_eq!(res.program.items.len(), 1);
+    match &res.program.items[0] {
+        Item::Fn(f) => {
+            assert_eq!(f.name, "sumar");
+            assert_eq!(f.params.len(), 2);
+            assert_eq!(f.return_type.as_ref().unwrap().name, "i32");
+            assert_eq!(f.effects.effects, Effects::None);
+            assert!(f.contracts.is_empty());
+            assert_eq!(f.body.stmts.len(), 1);
+        }
+        other => panic!("se esperaba Fn, se obtuvo {other:?}"),
+    }
+}
+
+#[test]
+fn parses_fn_with_multiple_effects_and_all_contract_clauses() {
+    let src = r#"
+        fn transferir(monto: u64, n: u32) -> bool
+            uses(net, mem_alloc, disk)
+            requires monto > 0
+            ensures result == true
+            invariant n >= 0
+            decreases n
+        {
+            return true;
+        }
+    "#;
+    let res = parse("contratos.bld", src);
+    assert!(res.is_ok(), "diagnósticos: {:?}", res.diagnostics);
+    match &res.program.items[0] {
+        Item::Fn(f) => {
+            assert_eq!(
+                f.effects.effects,
+                Effects::List(vec![
+                    "net".to_string(),
+                    "mem_alloc".to_string(),
+                    "disk".to_string(),
+                ])
+            );
+            let kinds: Vec<_> = f.contracts.iter().map(|c| c.kind).collect();
+            assert_eq!(
+                kinds,
+                vec![
+                    ContractKind::Requires,
+                    ContractKind::Ensures,
+                    ContractKind::Invariant,
+                    ContractKind::Decreases,
+                ]
+            );
+        }
+        other => panic!("se esperaba Fn, se obtuvo {other:?}"),
+    }
+}
+
+#[test]
+fn parses_refined_type_alias() {
+    let src = "type Porcentaje = u8 where self <= 100;";
+    let res = parse("tipos.bld", src);
+    assert!(res.is_ok(), "diagnósticos: {:?}", res.diagnostics);
+    match &res.program.items[0] {
+        Item::Type(t) => {
+            assert_eq!(t.name, "Porcentaje");
+            assert_eq!(t.base_type, BaseType::Named("u8".to_string()));
+            assert!(t.refinement.is_some());
+        }
+        other => panic!("se esperaba Type, se obtuvo {other:?}"),
+    }
+}
+
+#[test]
+fn parses_struct_type_with_refined_fields() {
+    let src = r#"
+        type Paquete = struct {
+            origen_ip: u128,
+            entropia: f32 where self >= 0.0 && self <= 8.0,
+            tamanio: u16
+        };
+    "#;
+    let res = parse("paquete.bld", src);
+    assert!(res.is_ok(), "diagnósticos: {:?}", res.diagnostics);
+    match &res.program.items[0] {
+        Item::Type(t) => {
+            assert_eq!(t.name, "Paquete");
+            match &t.base_type {
+                BaseType::Struct(fields) => {
+                    assert_eq!(fields.len(), 3);
+                    assert!(fields[1].ty.refinement.is_some());
+                    assert!(fields[0].ty.refinement.is_none());
+                }
+                other => panic!("se esperaba BaseType::Struct, se obtuvo {other:?}"),
+            }
+        }
+        other => panic!("se esperaba Type, se obtuvo {other:?}"),
+    }
+}
+
+#[test]
+fn parses_components_with_plain_and_refined_fields() {
+    let src = r#"
+        component Posicion { x: f32, y: f32 }
+        component Energia { valor: f32 where self >= 0.0 }
+    "#;
+    let res = parse("comp.bld", src);
+    assert!(res.is_ok(), "diagnósticos: {:?}", res.diagnostics);
+    assert_eq!(res.program.items.len(), 2);
+    match &res.program.items[1] {
+        Item::Component(c) => {
+            assert_eq!(c.name, "Energia");
+            assert_eq!(c.fields.len(), 1);
+            assert!(c.fields[0].ty.refinement.is_some());
+        }
+        other => panic!("se esperaba Component, se obtuvo {other:?}"),
+    }
+}
+
+#[test]
+fn parses_reference_example_a_simulation_system() {
+    let src = r#"
+        // Definición de componentes en memoria contigua (SoA automático)
+        component Posicion { x: f32, y: f32 }
+        component Velocidad { vx: f32, vy: f32 }
+        component Energia { valor: f32 where self >= 0.0 }
+
+        // Sistema puro, determinista y paralelizable por el compilador
+        system actualizar_unidades(
+            dt: f32 where dt > 0.0 && dt <= 1.0,
+            query: [write Posicion, read Velocidad, write Energia]
+        )
+            uses(none)
+            ensures forall u in query => u.Energia.valor >= 0.0
+        {
+            parallel for u in query {
+                if u.Energia.valor > 0.0 {
+                    u.Posicion.x += u.Velocidad.vx * dt;
+                    u.Posicion.y += u.Velocidad.vy * dt;
+                    u.Energia.valor = max(0.0, u.Energia.valor - (0.1 * dt));
+                }
+            }
+        }
+    "#;
+    let res = parse("sim.bld", src);
+    assert!(res.is_ok(), "diagnósticos: {:?}", res.diagnostics);
+    assert_eq!(res.program.items.len(), 4);
+    match &res.program.items[3] {
+        Item::System(s) => {
+            assert_eq!(s.name, "actualizar_unidades");
+            assert_eq!(s.params.len(), 1);
+            assert_eq!(s.query.len(), 3);
+            assert_eq!(s.query[0].access, AccessMode::Write);
+            assert_eq!(s.query[1].access, AccessMode::Read);
+            assert_eq!(s.query[2].component, "Energia");
+            assert_eq!(s.effects.effects, Effects::None);
+            assert_eq!(s.contracts.len(), 1);
+            assert!(matches!(
+                s.contracts[0].expr.kind,
+                ExprKind::Quantifier {
+                    kind: QuantifierKind::ForAll,
+                    ..
+                }
+            ));
+            assert!(matches!(s.body.stmts[0].kind, StmtKind::ParallelFor { .. }));
+        }
+        other => panic!("se esperaba System, se obtuvo {other:?}"),
+    }
+}
+
+#[test]
+fn parses_system_with_zero_regular_params() {
+    let src = r#"
+        system tick(query: [read Posicion])
+            uses(none)
+        {
+        }
+    "#;
+    let res = parse("tick.bld", src);
+    assert!(res.is_ok(), "diagnósticos: {:?}", res.diagnostics);
+    match &res.program.items[0] {
+        Item::System(s) => {
+            assert_eq!(s.name, "tick");
+            assert!(s.params.is_empty());
+            assert_eq!(s.query.len(), 1);
+        }
+        other => panic!("se esperaba System, se obtuvo {other:?}"),
+    }
+}
+
+#[test]
+fn parses_reference_example_b_hot_module() {
+    let src = r#"
+        // Módulo marcado como actualizable en caliente (RCU)
+        hot_module filtro_trafico {
+            type Paquete = struct {
+                origen_ip: u128,
+                entropia: f32 where self >= 0.0 && self <= 8.0,
+                tamanio: u16
+            };
+
+            fn evaluar_amenaza(p: read Paquete, tasa_rafaga: u32) -> Accion
+                uses(none)
+                requires p.tamanio <= 1500
+                ensures (tasa_rafaga > 10000 && p.entropia > 7.5) ==> result == Accion::Aislar
+            {
+                if tasa_rafaga > 10000 && p.entropia > 7.5 {
+                    return Accion::Aislar;
+                }
+                return Accion::Permitir;
+            }
+        }
+    "#;
+    let res = parse("defensa.bld", src);
+    assert!(res.is_ok(), "diagnósticos: {:?}", res.diagnostics);
+    match &res.program.items[0] {
+        Item::HotModule(m) => {
+            assert_eq!(m.name, "filtro_trafico");
+            assert_eq!(m.items.len(), 2);
+            match &m.items[1] {
+                Item::Fn(f) => {
+                    assert_eq!(f.name, "evaluar_amenaza");
+                    assert_eq!(f.params[0].ty.access, Some(AccessMode::Read));
+                    assert_eq!(f.contracts.len(), 2);
+                    assert!(matches!(
+                        f.contracts[1].expr.kind,
+                        ExprKind::Binary {
+                            op: BinaryOp::Implies,
+                            ..
+                        }
+                    ));
+                }
+                other => panic!("se esperaba Fn en hot_module, se obtuvo {other:?}"),
+            }
+        }
+        other => panic!("se esperaba HotModule, se obtuvo {other:?}"),
+    }
+}
+
+#[test]
+fn parses_all_statement_forms() {
+    let src = r#"
+        fn demo() uses(none) {
+            let a = 1;
+            let mut b: i32 = 2;
+            b = a + 3;
+            b += 1;
+            b -= 1;
+            b *= 2;
+            b /= 2;
+            if b > 5 {
+                foo(b);
+            } else if b == 5 {
+                return;
+            } else {
+                bar();
+            }
+        }
+    "#;
+    let res = parse("stmts.bld", src);
+    assert!(res.is_ok(), "diagnósticos: {:?}", res.diagnostics);
+    match &res.program.items[0] {
+        Item::Fn(f) => {
+            assert_eq!(f.body.stmts.len(), 8);
+            assert!(matches!(
+                f.body.stmts[0].kind,
+                StmtKind::Let { mutable: false, .. }
+            ));
+            assert!(matches!(
+                f.body.stmts[1].kind,
+                StmtKind::Let {
+                    mutable: true,
+                    ty: Some(_),
+                    ..
+                }
+            ));
+            assert!(matches!(
+                f.body.stmts[2].kind,
+                StmtKind::Assign {
+                    op: AssignOp::Assign,
+                    ..
+                }
+            ));
+            assert!(matches!(
+                f.body.stmts[3].kind,
+                StmtKind::Assign {
+                    op: AssignOp::AddAssign,
+                    ..
+                }
+            ));
+            assert!(matches!(
+                f.body.stmts[4].kind,
+                StmtKind::Assign {
+                    op: AssignOp::SubAssign,
+                    ..
+                }
+            ));
+            assert!(matches!(
+                f.body.stmts[5].kind,
+                StmtKind::Assign {
+                    op: AssignOp::MulAssign,
+                    ..
+                }
+            ));
+            assert!(matches!(
+                f.body.stmts[6].kind,
+                StmtKind::Assign {
+                    op: AssignOp::DivAssign,
+                    ..
+                }
+            ));
+            assert!(matches!(
+                f.body.stmts[7].kind,
+                StmtKind::If {
+                    else_branch: Some(ElseBranch::If(_)),
+                    ..
+                }
+            ));
+        }
+        other => panic!("se esperaba Fn, se obtuvo {other:?}"),
+    }
+}
+
+#[test]
+fn respects_operator_precedence_and_right_associative_implies() {
+    let src = r#"
+        fn prec(a: bool, b: bool, c: bool)
+            uses(none)
+            requires a ==> b ==> c
+            ensures 1 + 2 * 3 == 7 && !false
+        {
+        }
+    "#;
+    let res = parse("prec.bld", src);
+    assert!(res.is_ok(), "diagnósticos: {:?}", res.diagnostics);
+    let Item::Fn(f) = &res.program.items[0] else {
+        panic!("se esperaba Fn");
+    };
+
+    // a ==> (b ==> c)
+    match &f.contracts[0].expr.kind {
+        ExprKind::Binary {
+            op: BinaryOp::Implies,
+            right,
+            ..
+        } => {
+            assert!(matches!(
+                right.kind,
+                ExprKind::Binary {
+                    op: BinaryOp::Implies,
+                    ..
+                }
+            ));
+        }
+        other => panic!("se esperaba Implies asociativo por derecha, se obtuvo {other:?}"),
+    }
+
+    // (1 + (2 * 3)) == 7 && (!false)
+    match &f.contracts[1].expr.kind {
+        ExprKind::Binary {
+            op: BinaryOp::And,
+            left,
+            right,
+        } => {
+            assert!(matches!(
+                left.kind,
+                ExprKind::Binary {
+                    op: BinaryOp::Eq,
+                    ..
+                }
+            ));
+            assert!(matches!(
+                right.kind,
+                ExprKind::Unary {
+                    op: UnaryOp::Not,
+                    ..
+                }
+            ));
+        }
+        other => panic!("se esperaba And en raíz, se obtuvo {other:?}"),
+    }
+}
+
+#[test]
+fn parses_interleaved_line_and_block_comments() {
+    let src = r#"
+        /* encabezado */
+        component A { x: /* campo */ f32 }
+        // separación
+        fn f() /* efectos */ uses(none) {
+            /* vacío */
+        }
+    "#;
+    let res = parse("comments.bld", src);
+    assert!(res.is_ok(), "diagnósticos: {:?}", res.diagnostics);
+    assert_eq!(res.program.items.len(), 2);
+}
+
+// -----------------------------------------------------------------------------
+// Pruebas de parseo inválido y recuperación de errores (9)
+// -----------------------------------------------------------------------------
+
+#[test]
+fn reports_missing_uses_clause() {
+    let src = "fn sin_efectos() { return; }";
+    let res = parse("no_uses.bld", src);
+    assert!(!res.is_ok());
+    assert!(res.diagnostics.iter().any(|d| d.code == "E2002"));
+}
+
+#[test]
+fn reports_none_combined_with_other_effect() {
+    let src = "fn invalido() uses(none, net) {}";
+    let res = parse("uses_mix.bld", src);
+    assert!(!res.is_ok());
+    assert!(res.diagnostics.iter().any(|d| d.code == "E2003"));
+}
+
+#[test]
+fn reports_missing_semicolon_in_type_decl() {
+    let src = "type Edad = u8 where self <= 150";
+    let res = parse("no_semi.bld", src);
+    assert!(!res.is_ok());
+    assert!(res
+        .diagnostics
+        .iter()
+        .any(|d| d.phase == DiagnosticPhase::Parser));
+}
+
+#[test]
+fn reports_missing_query_in_system() {
+    let src = "system sin_query(dt: f32) uses(none) {}";
+    let res = parse("no_query.bld", src);
+    assert!(!res.is_ok());
+    assert!(res.diagnostics.iter().any(|d| d.code == "E2005"));
+}
+
+#[test]
+fn reports_invalid_query_access_mode() {
+    let src = "system mal(query: [mut Posicion]) uses(none) {}";
+    let res = parse("bad_query.bld", src);
+    assert!(!res.is_ok());
+    assert!(res
+        .diagnostics
+        .iter()
+        .any(|d| d.phase == DiagnosticPhase::Parser && d.message.contains("read")));
+}
+
+#[test]
+fn reports_unclosed_block_without_hanging() {
+    let src = "fn abierta() uses(none) { let x = 1;";
+    let res = parse("unclosed.bld", src);
+    assert!(!res.is_ok());
+    assert!(res
+        .diagnostics
+        .iter()
+        .any(|d| d.phase == DiagnosticPhase::Parser && d.message.contains("'}'")));
+}
+
+#[test]
+fn reports_invalid_assignment_target() {
+    let src = "fn bad_assign() uses(none) { 1 + 2 = 3; }";
+    let res = parse("bad_assign.bld", src);
+    assert!(!res.is_ok());
+    assert!(res.diagnostics.iter().any(|d| d.code == "E2004"));
+}
+
+#[test]
+fn recovers_and_parses_subsequent_valid_item() {
+    let src = r#"
+        fn rota( uses(none) { @ }
+        component Recuperado { v: i32 }
+    "#;
+    let res = parse("recover.bld", src);
+    assert!(!res.is_ok());
+    assert!(res
+        .program
+        .items
+        .iter()
+        .any(|item| matches!(item, Item::Component(c) if c.name == "Recuperado")));
+}
+
+#[test]
+fn emits_structured_json_diagnostic_with_qualified_node_id() {
+    let src = r#"
+        hot_module filtro_trafico {
+            fn evaluar_amenaza()
+                uses(none)
+            {
+                let x = ;
+            }
+        }
+    "#;
+    let res = parse("src/defensa.bld", src);
+    assert!(!res.is_ok());
+    let json = res.diagnostics[0].to_json();
+    assert!(json.contains("\"status\":\"error\""), "json: {json}");
+    assert!(json.contains("\"phase\":\"parser\""), "json: {json}");
+    assert!(
+        json.contains("\"node_id\":\"filtro_trafico::evaluar_amenaza\""),
+        "json: {json}"
+    );
+    assert!(
+        json.contains("\"span\":{\"file\":\"src/defensa.bld\""),
+        "json: {json}"
+    );
+    assert!(json.contains("\"message\":"), "json: {json}");
+}

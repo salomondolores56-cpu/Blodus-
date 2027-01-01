@@ -36,9 +36,9 @@ Blodus está diseñado desde el día uno bajo la filosofía **"un solo código b
 
 ### 1.4. Licencia y Propiedad Intelectual
 
-* **Estado inicial:** Código cerrado (*All Rights Reserved*).
+* **Licencia:** Código abierto bajo licencia dual **MIT** (`LICENSE-MIT`) o **Apache-2.0** (`LICENSE-APACHE`), a elección del usuario (estándar del ecosistema Rust).
 
-* **Alojamiento:** Repositorio privado en GitHub (o público sin licencia Open Source, con archivo `LICENSE` explícito de derechos reservados) hasta alcanzar madurez de producción y definir un modelo de licenciamiento futuro.
+* **Alojamiento:** Repositorio público en GitHub abierto a clones, forks, issues y contribuciones según `CONTRIBUTING.md`.
 
 ## 2. Arquitectura del Compilador y Memoria Semántica Reservada
 
@@ -209,7 +209,7 @@ Blodus utiliza **Rust como andamiaje inicial** para acelerar el desarrollo y val
 
 ### Fase 0: Cimientos, Multiplataforma y Gramática Formal
 
-* Configurar repositorio privado en GitHub con archivo `LICENSE` (*All Rights Reserved*) y matriz de pruebas CI/CD para **Windows, Linux y macOS**.
+* Configurar repositorio público en GitHub con licencia dual **MIT / Apache-2.0** (`LICENSE`, `LICENSE-MIT`, `LICENSE-APACHE`) y matriz de pruebas CI/CD para **Windows, Linux y macOS**.
 * Definir la gramática formal en EBNF para el núcleo mínimo de Blodus (tipos básicos, `fn`, `component`, `system`, `uses`, `requires`, `ensures`).
 * Iniciar `blodusc` (Etapa 0) escrito en **Rust** aprovechando `z3`, `blake3` y soporte multiplataforma nativo.
 

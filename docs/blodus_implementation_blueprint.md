@@ -11,7 +11,7 @@ El proyecto debe inicializarse como un **Cargo Workspace** modular. Ningún crat
 ```text
 blodus/
 ├── Cargo.toml                           # Workspace root
-├── LICENSE                              # All Rights Reserved
+├── LICENSE                              # Dual MIT / Apache-2.0
 ├── docs/
 │   ├── blodus_architecture_spec.md
 │   └── blodus_implementation_blueprint.md

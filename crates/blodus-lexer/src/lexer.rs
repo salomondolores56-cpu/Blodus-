@@ -246,6 +246,7 @@ impl<'a> Lexer<'a> {
         // Nota: `query` se mantiene como identificador contextual para permitir `in query`
         // en sistemas ECS (Ejemplo A del RFC-0001). `self` y `result` también son identificadores.
         let kind = match lexeme {
+            "import" => TokenKind::Import,
             "fn" => TokenKind::Fn,
             "type" => TokenKind::Type,
             "struct" => TokenKind::Struct,
@@ -355,6 +356,7 @@ impl<'a> Lexer<'a> {
                         Some('n') => '\n',
                         Some('r') => '\r',
                         Some('t') => '\t',
+                        Some('0') => '\0',
                         Some(other) => {
                             let err_span =
                                 Span::new(&self.file, start, self.pos, self.line, self.col);

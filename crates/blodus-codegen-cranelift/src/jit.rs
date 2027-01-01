@@ -1,7 +1,9 @@
 //! Ejecución nativa en memoria mediante Cranelift JIT (`cranelift-jit`).
 
+use std::cell::RefCell;
 use std::collections::BTreeMap;
 use std::fmt;
+use std::fmt::Write as _;
 
 use blodus_hir::HirModule;
 use cranelift_codegen::ir::types as clif_types;
@@ -13,7 +15,57 @@ use cranelift_module::{default_libcall_names, Linkage, Module};
 use crate::error::CraneliftError;
 use crate::lower::{declare_and_define, CompileMode, DeclaredFn};
 use crate::runtime::{register_runtime_symbols, RuntimeRegistry};
-use crate::types::ScalarTy;
+use crate::types::{IrTy, ScalarTy};
+
+thread_local! {
+    static JIT_STDOUT: RefCell<String> = const { RefCell::new(String::new()) };
+}
+
+struct StdoutResetGuard;
+
+impl Drop for StdoutResetGuard {
+    fn drop(&mut self) {
+        JIT_STDOUT.with(|buf| buf.borrow_mut().clear());
+    }
+}
+
+pub(crate) extern "C" fn blodus_rt_print_int(val: i64) {
+    JIT_STDOUT.with(|buf| {
+        let _ = write!(buf.borrow_mut(), "{val}");
+    });
+}
+
+pub(crate) extern "C" fn blodus_rt_println_int(val: i64) {
+    JIT_STDOUT.with(|buf| {
+        let _ = writeln!(buf.borrow_mut(), "{val}");
+    });
+}
+
+pub(crate) extern "C" fn blodus_rt_print_str(ptr: *const u8, len: i64) {
+    append_str_from_raw(ptr, len, false);
+}
+
+pub(crate) extern "C" fn blodus_rt_println(ptr: *const u8, len: i64) {
+    append_str_from_raw(ptr, len, true);
+}
+
+fn append_str_from_raw(ptr: *const u8, len: i64, newline: bool) {
+    JIT_STDOUT.with(|buf| {
+        let mut out = buf.borrow_mut();
+        if len > 0 && !ptr.is_null() {
+            // SAFETY: El código compilado por Cranelift pasa punteros válidos de datos
+            // estáticos en módulo o slices válidos con longitud `len` en bytes.
+            let bytes = unsafe { std::slice::from_raw_parts(ptr, len as usize) };
+            match std::str::from_utf8(bytes) {
+                Ok(s) => out.push_str(s),
+                Err(_) => out.push_str(&String::from_utf8_lossy(bytes)),
+            }
+        }
+        if newline {
+            out.push('\n');
+        }
+    });
+}
 
 /// Valor escalar devuelto por una función ejecutada en `JitProgram`.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -63,16 +115,29 @@ impl JitProgram {
         register_runtime_symbols(&mut builder, registry);
         let mut module = JITModule::new(builder);
 
-        let declared = declare_and_define(&mut module, hir, mode, registry, Linkage::Local)?;
+        let lowered = declare_and_define(
+            &mut module,
+            hir,
+            mode,
+            registry,
+            Linkage::Local,
+            Linkage::Import,
+        )?;
 
         // Generar trampolines `extern "C" fn(*const i64) -> i64` para invocar cualquier
-        // firma escalar de forma portable y ABI-segura en System V, Win64 y Apple arm64.
-        let mut tramp_ids = Vec::with_capacity(declared.len());
+        // firma de forma portable y ABI-segura en System V, Win64 y Apple arm64.
+        let mut tramp_ids = Vec::with_capacity(lowered.declared.len());
         let mut ctx = module.make_context();
         let mut fb_ctx = FunctionBuilderContext::new();
-        for (node_id, decl) in &declared {
-            let tramp_id = define_trampoline(&mut module, &mut ctx, &mut fb_ctx, decl)?;
-            tramp_ids.push((node_id.as_str().to_string(), tramp_id, decl.sig.clone()));
+        for (node_id, decl) in &lowered.declared {
+            let (tramp_id, abi_arity) =
+                define_trampoline(&mut module, &mut ctx, &mut fb_ctx, decl)?;
+            tramp_ids.push((
+                node_id.as_str().to_string(),
+                tramp_id,
+                abi_arity,
+                decl.sig.ret,
+            ));
         }
 
         module
@@ -80,14 +145,14 @@ impl JitProgram {
             .map_err(|e| CraneliftError::Codegen(format!("{e:?}")))?;
 
         let mut entries = BTreeMap::new();
-        for (name, tramp_id, sig) in tramp_ids {
+        for (name, tramp_id, abi_arity, ret) in tramp_ids {
             let trampoline = module.get_finalized_function(tramp_id);
             entries.insert(
                 name,
                 JitEntry {
                     trampoline,
-                    arity: sig.params.len(),
-                    ret: sig.ret,
+                    arity: abi_arity,
+                    ret,
                 },
             );
         }
@@ -98,8 +163,19 @@ impl JitProgram {
         })
     }
 
-    /// Invoca una función compilada por su identificador HIR (p.ej. `"sumar"` o `"mod::f"`).
+    /// Invoca una función compilada por su identificador HIR y descarta stdout capturado.
     pub fn call(&self, function: &str, args: &[i64]) -> Result<Option<JitValue>, CraneliftError> {
+        let (val, _) = self.call_with_stdout(function, args)?;
+        Ok(val)
+    }
+
+    /// Invoca una función compilada por su identificador HIR capturando la salida estándar
+    /// emitida mediante `print_int`/`println_int`/`print_str`/`println`.
+    pub fn call_with_stdout(
+        &self,
+        function: &str,
+        args: &[i64],
+    ) -> Result<(Option<JitValue>, String), CraneliftError> {
         let entry = self.entries.get(function).ok_or_else(|| {
             CraneliftError::Unsupported(format!(
                 "función '{function}' no encontrada en el programa JIT"
@@ -113,6 +189,9 @@ impl JitProgram {
             )));
         }
 
+        JIT_STDOUT.with(|buf| buf.borrow_mut().clear());
+        let _guard = StdoutResetGuard;
+
         // SAFETY: `entry.trampoline` apunta a un trampolín recién finalizado dentro de
         // `self.module` (todavía vivo) con firma `extern "C" fn(*const i64) -> i64`, y el
         // trampolín lee exactamente `entry.arity` elementos de `args`.
@@ -121,16 +200,24 @@ impl JitProgram {
         };
         let raw = func(args.as_ptr());
 
-        Ok(entry.ret.map(|ret_ty| match ret_ty {
+        let stdout = JIT_STDOUT.with(|buf| std::mem::take(&mut *buf.borrow_mut()));
+        let val = entry.ret.map(|ret_ty| match ret_ty {
             ScalarTy::Bool => JitValue::Bool(raw != 0),
             t if t.is_signed() => JitValue::Int(raw),
             _ => JitValue::UInt(raw as u64),
-        }))
+        });
+
+        Ok((val, stdout))
     }
 
     /// Ejecuta la función `main()` de nivel superior.
     pub fn run_main(&self) -> Result<Option<JitValue>, CraneliftError> {
         self.call("main", &[])
+    }
+
+    /// Ejecuta `main()` y devuelve su valor de retorno junto con la salida estándar capturada.
+    pub fn run_main_with_stdout(&self) -> Result<(Option<JitValue>, String), CraneliftError> {
+        self.call_with_stdout("main", &[])
     }
 
     /// Devuelve los nombres (`NodeId`) de todas las funciones compiladas en el JIT.
@@ -157,12 +244,21 @@ pub fn run_main_jit(hir: &HirModule) -> Result<Option<JitValue>, CraneliftError>
     program.run_main()
 }
 
+/// Compila un `HirModule` en modo programa con Cranelift JIT, ejecuta `main()` y devuelve
+/// su valor de retorno junto con la salida estándar capturada.
+pub fn run_main_jit_with_stdout(
+    hir: &HirModule,
+) -> Result<(Option<JitValue>, String), CraneliftError> {
+    let program = JitProgram::compile(hir, CompileMode::Program)?;
+    program.run_main_with_stdout()
+}
+
 fn define_trampoline(
     module: &mut JITModule,
     ctx: &mut cranelift_codegen::Context,
     fb_ctx: &mut FunctionBuilderContext,
     decl: &DeclaredFn,
-) -> Result<cranelift_module::FuncId, CraneliftError> {
+) -> Result<(cranelift_module::FuncId, usize), CraneliftError> {
     let ptr_ty = module.target_config().pointer_type();
     let mut sig = module.make_signature();
     sig.params.push(AbiParam::new(ptr_ty));
@@ -173,6 +269,7 @@ fn define_trampoline(
         .declare_function(&tramp_name, Linkage::Local, &sig)
         .map_err(|e| CraneliftError::Codegen(format!("{e:?}")))?;
 
+    let mut abi_arity = 0usize;
     ctx.func.signature = sig;
     {
         let mut builder = FunctionBuilder::new(&mut ctx.func, fb_ctx);
@@ -182,19 +279,44 @@ fn define_trampoline(
 
         let args_ptr = builder.block_params(entry)[0];
         let trusted = MemFlagsData::trusted();
-        let mut call_args = Vec::with_capacity(decl.sig.params.len());
-        for (i, param_ty) in decl.sig.params.iter().enumerate() {
-            let offset = (i * 8) as i32;
-            let loaded = builder
-                .ins()
-                .load(clif_types::I64, trusted, args_ptr, offset);
-            let target_ty = param_ty.clif_type(ptr_ty);
-            let coerced = if target_ty == clif_types::I64 {
-                loaded
-            } else {
-                builder.ins().ireduce(target_ty, loaded)
-            };
-            call_args.push(coerced);
+        let mut call_args = Vec::new();
+        for param_ty in &decl.sig.params {
+            match param_ty {
+                IrTy::Scalar(scalar) => {
+                    let offset = (abi_arity * 8) as i32;
+                    abi_arity += 1;
+                    let loaded = builder
+                        .ins()
+                        .load(clif_types::I64, trusted, args_ptr, offset);
+                    let target_ty = scalar.clif_type(ptr_ty);
+                    let coerced = if target_ty == clif_types::I64 {
+                        loaded
+                    } else {
+                        builder.ins().ireduce(target_ty, loaded)
+                    };
+                    call_args.push(coerced);
+                }
+                IrTy::Str | IrTy::Slice(_) => {
+                    let ptr_offset = (abi_arity * 8) as i32;
+                    let len_offset = ((abi_arity + 1) * 8) as i32;
+                    abi_arity += 2;
+                    let loaded_ptr =
+                        builder
+                            .ins()
+                            .load(clif_types::I64, trusted, args_ptr, ptr_offset);
+                    let coerced_ptr = if ptr_ty == clif_types::I64 {
+                        loaded_ptr
+                    } else {
+                        builder.ins().ireduce(ptr_ty, loaded_ptr)
+                    };
+                    let loaded_len =
+                        builder
+                            .ins()
+                            .load(clif_types::I64, trusted, args_ptr, len_offset);
+                    call_args.push(coerced_ptr);
+                    call_args.push(loaded_len);
+                }
+            }
         }
 
         let user_ref = module.declare_func_in_func(decl.func_id, builder.func);
@@ -224,5 +346,5 @@ fn define_trampoline(
         .define_function(tramp_id, ctx)
         .map_err(|e| CraneliftError::Codegen(format!("{e:?}")))?;
     module.clear_context(ctx);
-    Ok(tramp_id)
+    Ok((tramp_id, abi_arity))
 }

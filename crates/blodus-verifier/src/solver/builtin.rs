@@ -14,9 +14,10 @@ use std::collections::{BTreeMap, BTreeSet};
 
 use crate::rational::{gcd_u128, lcm_u128, Rational};
 use crate::solver::{SatResult, SmtBackend, SmtQuery};
-use crate::term::{ArithOp, CmpOp, Model, QuantifierKind, Sort, Term, Value};
+use crate::term::{eval_arith, eval_cmp, ArithOp, CmpOp, Model, QuantifierKind, Sort, Term, Value};
 
-const MAX_DNF_LEAVES: usize = 4096;
+const MAX_DNF_LEAVES: usize = 512;
+const MAX_SEARCH_STEPS: usize = 8192;
 const MAX_FM_CONSTRAINTS: usize = 5000;
 const MAX_BOUNDED_EXPANSION: i128 = 64;
 const MAX_INSTANTIATIONS: usize = 48;
@@ -46,11 +47,12 @@ impl SmtBackend for BuiltinSolver {
             skolem_counter: 0,
             forall_counter: 0,
             leaves_visited: 0,
+            search_steps: 0,
             saw_unknown: None,
         };
 
         let mut branch = Branch::default();
-        if let Some(model) = solver.search(vec![nnf], &mut branch) {
+        if let Some(model) = solver.search(vec![nnf], Vec::new(), &mut branch) {
             return SatResult::Sat(model);
         }
         if let Some(reason) = solver.saw_unknown {
@@ -87,6 +89,7 @@ struct SearchCtx<'a> {
     skolem_counter: usize,
     forall_counter: usize,
     leaves_visited: usize,
+    search_steps: usize,
     saw_unknown: Option<String>,
 }
 
@@ -95,6 +98,7 @@ struct Branch {
     bools: BTreeMap<String, bool>,
     bool_selects: BTreeSet<String>,
     arith: Vec<(CmpOp, Term, Term)>,
+    arith_dirty: bool,
     foralls: Vec<ForAllItem>,
     skolems: Vec<Term>,
     instantiated: BTreeSet<(usize, String)>,
@@ -103,95 +107,130 @@ struct Branch {
 }
 
 impl<'a> SearchCtx<'a> {
-    fn search(&mut self, mut todo: Vec<Term>, branch: &mut Branch) -> Option<Model> {
-        while let Some(term) = todo.pop() {
-            match term {
-                Term::Bool(true) => continue,
-                Term::Bool(false) => return None,
-                Term::And(items) => {
-                    for item in items.into_iter().rev() {
-                        todo.push(item);
-                    }
-                }
-                Term::Or(items) => {
-                    for item in items {
-                        let mut next_branch = branch.clone();
-                        let mut next_todo = todo.clone();
-                        next_todo.push(item);
-                        if let Some(model) = self.search(next_todo, &mut next_branch) {
-                            return Some(model);
-                        }
-                    }
+    fn check_search_budget(&mut self) -> bool {
+        if self.leaves_visited > MAX_DNF_LEAVES || self.search_steps >= MAX_SEARCH_STEPS {
+            self.saw_unknown
+                .get_or_insert_with(|| "Límite de casos DNF excedido".to_string());
+            return false;
+        }
+        true
+    }
+
+    fn search(
+        &mut self,
+        mut todo: Vec<Term>,
+        mut deferred: Vec<Term>,
+        branch: &mut Branch,
+    ) -> Option<Model> {
+        loop {
+            while let Some(term) = todo.pop() {
+                if !self.check_search_budget() {
                     return None;
                 }
-                Term::Var(name) => {
-                    if let Some(&prev) = branch.bools.get(&name) {
-                        if !prev {
-                            return None;
+                self.search_steps += 1;
+
+                match term {
+                    Term::Bool(true) => continue,
+                    Term::Bool(false) => return None,
+                    Term::And(items) => {
+                        for item in items.into_iter().rev() {
+                            todo.push(item);
                         }
-                    } else {
-                        branch.bools.insert(name, true);
                     }
-                }
-                Term::Select(arr, idx) => {
-                    let sel_var = self.abstract_select(&arr, &idx, Sort::Bool);
-                    branch.bool_selects.insert(sel_var.clone());
-                    if let Some(&prev) = branch.bools.get(&sel_var) {
-                        if !prev {
-                            return None;
-                        }
-                    } else {
-                        branch.bools.insert(sel_var, true);
+                    Term::Or(_) | Term::Cmp(CmpOp::Ne, _, _) | Term::Quantifier { .. } => {
+                        deferred.push(term);
                     }
-                }
-                Term::Not(inner) => match *inner {
                     Term::Var(name) => {
                         if let Some(&prev) = branch.bools.get(&name) {
-                            if prev {
+                            if !prev {
                                 return None;
                             }
                         } else {
-                            branch.bools.insert(name, false);
+                            branch.bools.insert(name, true);
                         }
                     }
                     Term::Select(arr, idx) => {
                         let sel_var = self.abstract_select(&arr, &idx, Sort::Bool);
                         branch.bool_selects.insert(sel_var.clone());
                         if let Some(&prev) = branch.bools.get(&sel_var) {
-                            if prev {
+                            if !prev {
                                 return None;
                             }
                         } else {
-                            branch.bools.insert(sel_var, false);
+                            branch.bools.insert(sel_var, true);
                         }
                     }
-                    Term::Bool(b) => {
-                        if b {
+                    Term::Not(inner) => match *inner {
+                        Term::Var(name) => {
+                            if let Some(&prev) = branch.bools.get(&name) {
+                                if prev {
+                                    return None;
+                                }
+                            } else {
+                                branch.bools.insert(name, false);
+                            }
+                        }
+                        Term::Select(arr, idx) => {
+                            let sel_var = self.abstract_select(&arr, &idx, Sort::Bool);
+                            branch.bool_selects.insert(sel_var.clone());
+                            if let Some(&prev) = branch.bools.get(&sel_var) {
+                                if prev {
+                                    return None;
+                                }
+                            } else {
+                                branch.bools.insert(sel_var, false);
+                            }
+                        }
+                        Term::Bool(b) => {
+                            if b {
+                                return None;
+                            }
+                        }
+                        other => {
+                            self.saw_unknown.get_or_insert_with(|| {
+                                format!("Literal negado no esperado: {other:?}")
+                            });
                             return None;
                         }
+                    },
+                    Term::Cmp(op, left, right) => {
+                        branch.arith.push((op, *left, *right));
+                        branch.arith_dirty = true;
                     }
                     other => {
                         self.saw_unknown.get_or_insert_with(|| {
-                            format!("Literal negado no esperado: {other:?}")
+                            format!("Construcción no soportada en DNF: {other:?}")
                         });
                         return None;
                     }
-                },
-                Term::Cmp(op, left, right) => {
-                    if matches!(op, CmpOp::Ne) {
-                        let mut b1 = branch.clone();
-                        let mut t1 = todo.clone();
-                        t1.push(Term::Cmp(CmpOp::Lt, left.clone(), right.clone()));
-                        if let Some(m) = self.search(t1, &mut b1) {
-                            return Some(m);
-                        }
-                        let mut b2 = branch.clone();
-                        let mut t2 = todo.clone();
-                        t2.push(Term::Cmp(CmpOp::Gt, left, right));
-                        return self.search(t2, &mut b2);
-                    }
-                    branch.arith.push((op, *left, *right));
                 }
+            }
+
+            if deferred.is_empty() {
+                break;
+            }
+
+            if branch.arith_dirty && !branch.arith.is_empty() {
+                if let Some(constraints) = self.build_branch_constraints(branch) {
+                    if matches!(
+                        solve_linear_system(constraints, &self.ext_sorts),
+                        LinearResult::Unsat
+                    ) {
+                        return None;
+                    }
+                }
+                branch.arith_dirty = false;
+            }
+
+            // Prefer non-branching `Exists` and `ForAll` before `Or` / `Ne`, and smaller `Or`s first.
+            let next_idx = pick_next_deferred(&deferred);
+            let term = deferred.remove(next_idx);
+            if !self.check_search_budget() {
+                return None;
+            }
+            self.search_steps += 1;
+
+            match term {
                 Term::Quantifier {
                     kind: QuantifierKind::Exists,
                     var,
@@ -226,23 +265,68 @@ impl<'a> SearchCtx<'a> {
                         body: *body,
                     });
                 }
-                other => {
-                    self.saw_unknown.get_or_insert_with(|| {
-                        format!("Construcción no soportada en DNF: {other:?}")
-                    });
+                Term::Cmp(CmpOp::Ne, left, right) => {
+                    if !self.check_search_budget() {
+                        return None;
+                    }
+                    let mut b1 = branch.clone();
+                    if let Some(m) = self.search(
+                        vec![Term::Cmp(CmpOp::Lt, left.clone(), right.clone())],
+                        deferred.clone(),
+                        &mut b1,
+                    ) {
+                        return Some(m);
+                    }
+                    if !self.check_search_budget() {
+                        return None;
+                    }
+                    let mut b2 = branch.clone();
+                    return self.search(vec![Term::Cmp(CmpOp::Gt, left, right)], deferred, &mut b2);
+                }
+                Term::Or(items) => {
+                    for item in items {
+                        if !self.check_search_budget() {
+                            return None;
+                        }
+                        let mut next_branch = branch.clone();
+                        if let Some(model) =
+                            self.search(vec![item], deferred.clone(), &mut next_branch)
+                        {
+                            return Some(model);
+                        }
+                    }
                     return None;
                 }
+                _ => unreachable!(),
             }
         }
 
         self.leaves_visited += 1;
-        if self.leaves_visited > MAX_DNF_LEAVES {
-            self.saw_unknown
-                .get_or_insert_with(|| "Límite de casos DNF excedido".to_string());
+        if !self.check_search_budget() {
             return None;
         }
 
         self.solve_leaf_and_expand(branch)
+    }
+
+    fn build_branch_constraints(&mut self, branch: &Branch) -> Option<Vec<Constraint>> {
+        let mut dummy = BTreeSet::new();
+        let mut constraints = Vec::with_capacity(branch.arith.len());
+        for (op, left, right) in &branch.arith {
+            let l_expr = self.linearize(left, &mut dummy)?;
+            let r_expr = self.linearize(right, &mut dummy)?;
+            let diff = l_expr.sub(&r_expr)?;
+            let (kind, expr) = match op {
+                CmpOp::Eq => (CKind::Eq, diff),
+                CmpOp::Lt => (CKind::Lt, diff),
+                CmpOp::Le => (CKind::Le, diff),
+                CmpOp::Gt => (CKind::Lt, diff.neg()?),
+                CmpOp::Ge => (CKind::Le, diff.neg()?),
+                CmpOp::Ne => return None,
+            };
+            constraints.push(Constraint { expr, kind });
+        }
+        Some(constraints)
     }
 
     fn solve_leaf_and_expand(&mut self, branch: &mut Branch) -> Option<Model> {
@@ -313,7 +397,7 @@ impl<'a> SearchCtx<'a> {
             if let Some(split_formula) = self.find_ackermann_conflict(&leaf_selects, &model) {
                 branch.ack_splits += 1;
                 let nnf_split = to_nnf(preprocess(split_formula, &mut self.ext_sorts), false);
-                return self.search(vec![nnf_split], branch);
+                return self.search(vec![nnf_split], Vec::new(), branch);
             }
         }
 
@@ -337,7 +421,7 @@ impl<'a> SearchCtx<'a> {
                     branch.instantiated.insert((fa.id, cand_key));
                     branch.inst_count += 1;
                     let inst = self.instantiate_forall(fa, cand);
-                    return self.search(vec![inst], branch);
+                    return self.search(vec![inst], Vec::new(), branch);
                 }
             }
         }
@@ -372,7 +456,7 @@ impl<'a> SearchCtx<'a> {
                     branch.instantiated.insert((fa.id, cand_key));
                     branch.inst_count += 1;
                     let inst = self.instantiate_forall(fa, &cand);
-                    return self.search(vec![inst], branch);
+                    return self.search(vec![inst], Vec::new(), branch);
                 }
             }
         }
@@ -682,6 +766,27 @@ impl<'a> SearchCtx<'a> {
     }
 }
 
+fn pick_next_deferred(deferred: &[Term]) -> usize {
+    let mut best_idx = 0;
+    let mut best_rank = usize::MAX;
+    for (i, t) in deferred.iter().enumerate() {
+        let rank = match t {
+            Term::Quantifier { .. } => 0,
+            Term::Cmp(CmpOp::Ne, _, _) => 2,
+            Term::Or(items) => 2 + items.len(),
+            _ => 1,
+        };
+        if rank < best_rank {
+            best_rank = rank;
+            best_idx = i;
+            if rank == 0 {
+                break;
+            }
+        }
+    }
+    best_idx
+}
+
 // -----------------------------------------------------------------------------
 // Preprocesamiento: ArrayLen, Read-over-Write, Implies, Ite, Cuantificadores acotados y NNF
 // -----------------------------------------------------------------------------
@@ -694,14 +799,71 @@ fn preprocess(term: Term, sorts: &mut BTreeMap<String, Sort>) -> Term {
             Term::or(!pa, pb)
         }
         Term::Not(inner) => !preprocess(*inner, sorts),
-        Term::And(items) => Term::and_all(items.into_iter().map(|t| preprocess(t, sorts))),
+        Term::And(items) => {
+            let mut processed: Vec<Term> =
+                items.into_iter().map(|t| preprocess(t, sorts)).collect();
+            let mut const_map: BTreeMap<String, Term> = BTreeMap::new();
+            for item in &processed {
+                if let Term::Cmp(CmpOp::Eq, a, b) = item {
+                    match (a.as_ref(), b.as_ref()) {
+                        (Term::Var(v), Term::Int(n)) | (Term::Int(n), Term::Var(v)) => {
+                            if let Some(Term::Int(prev)) = const_map.get(v) {
+                                if prev != n {
+                                    return Term::Bool(false);
+                                }
+                            } else {
+                                const_map.insert(v.clone(), Term::Int(*n));
+                            }
+                        }
+                        _ => {}
+                    }
+                }
+            }
+            if !const_map.is_empty() {
+                processed = processed
+                    .into_iter()
+                    .map(|item| {
+                        let keep_eq = matches!(
+                            &item,
+                            Term::Cmp(CmpOp::Eq, a, b)
+                                if matches!((a.as_ref(), b.as_ref()), (Term::Var(_), Term::Int(_)) | (Term::Int(_), Term::Var(_)))
+                        );
+                        if keep_eq {
+                            item
+                        } else {
+                            let sub = item.substitute_many(&const_map);
+                            if sub != item {
+                                preprocess(sub, sorts)
+                            } else {
+                                item
+                            }
+                        }
+                    })
+                    .collect();
+            }
+            Term::and_all(processed)
+        }
         Term::Or(items) => Term::or_all(items.into_iter().map(|t| preprocess(t, sorts))),
-        Term::Neg(inner) => Term::Neg(Box::new(preprocess(*inner, sorts))),
-        Term::Arith(op, a, b) => Term::Arith(
-            op,
-            Box::new(preprocess(*a, sorts)),
-            Box::new(preprocess(*b, sorts)),
-        ),
+        Term::Neg(inner) => {
+            let pi = preprocess(*inner, sorts);
+            match pi {
+                Term::Int(v) => v
+                    .checked_neg()
+                    .map(Term::Int)
+                    .unwrap_or_else(|| Term::Neg(Box::new(Term::Int(v)))),
+                other => Term::Neg(Box::new(other)),
+            }
+        }
+        Term::Arith(op, a, b) => {
+            let pa = preprocess(*a, sorts);
+            let pb = preprocess(*b, sorts);
+            if let (Term::Int(x), Term::Int(y)) = (&pa, &pb) {
+                if let Some(Value::Int(res)) = eval_arith(op, Value::Int(*x), Value::Int(*y)) {
+                    return Term::Int(res);
+                }
+            }
+            Term::Arith(op, Box::new(pa), Box::new(pb))
+        }
         Term::ArrayLen(arr) => {
             let pa = preprocess(*arr, sorts);
             simplify_array_len(pa, sorts)
@@ -769,6 +931,11 @@ fn preprocess(term: Term, sorts: &mut BTreeMap<String, Sort>) -> Term {
         Term::Cmp(op, a, b) => {
             let pa = preprocess(*a, sorts);
             let pb = preprocess(*b, sorts);
+            if let (Term::Int(x), Term::Int(y)) = (&pa, &pb) {
+                if let Some(Value::Bool(res)) = eval_cmp(op, Value::Int(*x), Value::Int(*y)) {
+                    return Term::Bool(res);
+                }
+            }
             let sa = pa.infer_sort(sorts);
             let sb = pb.infer_sort(sorts);
             if matches!(sa, Sort::Bool) || matches!(sb, Sort::Bool) {
@@ -798,6 +965,13 @@ fn preprocess(term: Term, sorts: &mut BTreeMap<String, Sort>) -> Term {
         }
         Term::Ite(c, t, e) => {
             let pc = preprocess(*c, sorts);
+            if let Term::Bool(b) = pc {
+                return if b {
+                    preprocess(*t, sorts)
+                } else {
+                    preprocess(*e, sorts)
+                };
+            }
             let pt = preprocess(*t, sorts);
             let pe = preprocess(*e, sorts);
             if matches!(pt.infer_sort(sorts), Sort::Bool)

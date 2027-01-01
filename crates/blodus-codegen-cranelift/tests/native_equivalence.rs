@@ -3,7 +3,9 @@ use std::path::{Path, PathBuf};
 use std::process::Command;
 use std::sync::atomic::{AtomicU64, Ordering};
 
-use blodus_codegen_cranelift::{build_executable, object_file_extension, run_main_jit};
+use blodus_codegen_cranelift::{
+    build_executable, object_file_extension, run_main_jit, run_main_jit_with_stdout, JitValue,
+};
 use blodus_codegen_rust::{compile_rust_source, generate_rust, CrateType};
 use blodus_hir::lower_and_check;
 use blodus_parser::parse;
@@ -34,6 +36,93 @@ impl Drop for TempDirGuard {
     fn drop(&mut self) {
         let _ = fs::remove_dir_all(&self.0);
     }
+}
+
+fn normalize_newlines(s: &str) -> String {
+    s.replace("\r\n", "\n")
+}
+
+fn assert_program_equivalence(
+    label: &str,
+    src: &str,
+    expected_ret: Option<JitValue>,
+    expected_stdout: &str,
+) {
+    let parsed = parse(format!("{label}.bld"), src);
+    assert!(
+        parsed.is_ok(),
+        "{label} parse errors: {:?}",
+        parsed.diagnostics
+    );
+    let hir = lower_and_check(&parsed.program);
+    assert!(hir.is_ok(), "{label} hir errors: {:?}", hir.diagnostics);
+
+    // (a) Cranelift JIT
+    let (jit_ret, jit_stdout) =
+        run_main_jit_with_stdout(&hir.module).expect("run_main_jit_with_stdout");
+    assert_eq!(jit_ret, expected_ret, "{label}: JIT return mismatch");
+    assert_eq!(jit_stdout, expected_stdout, "{label}: JIT stdout mismatch");
+    let jit_combined = match jit_ret {
+        Some(v) => format!("{jit_stdout}{v}\n"),
+        None => jit_stdout.clone(),
+    };
+
+    // (b) Cranelift AOT object + native link
+    let dir = TempDirGuard::new(label);
+    let obj_path = dir
+        .path()
+        .join(format!("{label}.{}", object_file_extension()));
+    let exe_path = dir
+        .path()
+        .join(format!("{label}_cl{}", std::env::consts::EXE_SUFFIX));
+    build_executable(&hir.module, &obj_path, &exe_path).expect("build_executable");
+    assert!(obj_path.exists(), "expected object file to exist");
+    assert!(exe_path.exists(), "expected native executable to exist");
+
+    let aot_exec = Command::new(&exe_path)
+        .output()
+        .expect("run Cranelift AOT executable");
+    assert!(
+        aot_exec.status.success(),
+        "{label}: AOT exe failed: stderr={}",
+        String::from_utf8_lossy(&aot_exec.stderr)
+    );
+    let aot_combined = normalize_newlines(&String::from_utf8_lossy(&aot_exec.stdout));
+
+    // (c) Rust transpiler backend
+    let rust_generated = generate_rust(&hir.module).expect("generate_rust");
+    let rust_main = if expected_ret.is_some() {
+        "    let ret = __blodus_program::main();\n    println!(\"{}\", ret);"
+    } else {
+        "    __blodus_program::main();"
+    };
+    let rust_wrapped = format!(
+        "#[allow(dead_code)]\nmod __blodus_program {{\n{rust_generated}\n}}\n\nfn main() {{\n{rust_main}\n}}\n"
+    );
+    let rust_exe = dir
+        .path()
+        .join(format!("{label}_rs{}", std::env::consts::EXE_SUFFIX));
+    compile_rust_source(&rust_wrapped, &rust_exe, CrateType::Bin)
+        .unwrap_or_else(|e| panic!("{label}: compile_rust_source failed:\n{e}\n{rust_wrapped}"));
+    let rust_exec = Command::new(&rust_exe)
+        .output()
+        .expect("run Rust backend executable");
+    assert!(
+        rust_exec.status.success(),
+        "{label}: Rust exe failed: stderr={}",
+        String::from_utf8_lossy(&rust_exec.stderr)
+    );
+    let rust_combined = normalize_newlines(&String::from_utf8_lossy(&rust_exec.stdout));
+
+    // (d) Exact equivalence across all three paths
+    assert_eq!(
+        jit_combined, aot_combined,
+        "{label}: JIT vs AOT output mismatch"
+    );
+    assert_eq!(
+        jit_combined, rust_combined,
+        "{label}: JIT vs Rust output mismatch"
+    );
 }
 
 #[test]
@@ -104,4 +193,115 @@ fn hello_verified_matches_across_jit_aot_and_rust() {
     // (d) Exact equivalence across all three paths
     assert_eq!(jit_out, aot_out);
     assert_eq!(jit_out, rust_out);
+}
+
+#[test]
+fn loops_while_and_for_match_across_jit_aot_and_rust() {
+    let src = r#"
+fn sum_while(n: i64) -> i64 uses(none) {
+    let mut i = 0;
+    let mut acc = 0;
+    while i < n {
+        acc += i;
+        i += 1;
+    }
+    return acc;
+}
+
+fn sum_for(start: i64, end: i64) -> i64 uses(none) {
+    let mut acc: i64 = 0;
+    for i in start..end {
+        acc += i;
+    }
+    return acc;
+}
+
+fn main() -> i64 uses(none) {
+    let a = sum_while(7);
+    let b = sum_while(0);
+    let c = sum_for(2, 6);
+    let d = sum_for(5, 5);
+    let e = sum_for(9, 3);
+    return a + b + c + d + e;
+}
+"#;
+    // a = 21, b = 0, c = 14, d = 0, e = 0 -> 35
+    assert_program_equivalence("loops_equiv", src, Some(JitValue::Int(35)), "");
+}
+
+#[test]
+fn arrays_slices_and_len_match_across_jit_aot_and_rust() {
+    let src = r#"
+fn sum_slice(arr: read [i64]) -> i64 uses(none) {
+    let mut acc: i64 = 0;
+    for i in 0..len(arr) {
+        acc += arr[i];
+    }
+    return acc;
+}
+
+fn add_at(arr: write [i64], idx: i64, delta: i64) uses(none) {
+    arr[idx] += delta;
+}
+
+fn main() -> i64 uses(none) {
+    let mut xs = [10, 20, 30, 40];
+    xs[1] = 25;
+    add_at(xs, 3, 5);
+    let total = sum_slice(xs);
+    let inline_total = sum_slice([1, 2, 3]);
+    return total + inline_total + len(xs);
+}
+"#;
+    // xs = [10, 25, 30, 45] -> total = 110, inline_total = 6, len(xs) = 4 -> 120
+    assert_program_equivalence("arrays_equiv", src, Some(JitValue::Int(120)), "");
+}
+
+#[test]
+fn strings_and_screen_io_match_across_jit_aot_and_rust() {
+    let unit_src = r#"
+fn show_tag(tag: str, v: i64) uses(io) {
+    print_str(tag);
+    print_str("=");
+    println_int(v);
+}
+
+fn main() uses(io) {
+    let greeting: str = "Hola Blodus";
+    println(greeting);
+    println();
+    show_tag("n", -42);
+    print_int(7);
+    print_str(" | ");
+    println("ñáéíóú");
+}
+"#;
+    assert_program_equivalence(
+        "io_unit_equiv",
+        unit_src,
+        None,
+        "Hola Blodus\n\nn=-42\n7 | ñáéíóú\n",
+    );
+
+    let ret_src = r#"
+fn main() -> i64 uses(io) {
+    let items = [3, 5, 8];
+    print_str("len=");
+    println_int(len(items));
+    println();
+    let mut sum: i64 = 0;
+    for i in 0..len(items) {
+        sum += items[i];
+    }
+    print_int(sum);
+    print_str("\n");
+    return sum;
+}
+"#;
+    assert_program_equivalence(
+        "io_ret_equiv",
+        ret_src,
+        Some(JitValue::Int(16)),
+        "len=3\n\n16\n",
+    );
 }

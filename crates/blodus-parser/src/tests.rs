@@ -670,3 +670,45 @@ fn reports_duplicate_decreases_and_non_range_for() {
     assert!(!res_for.is_ok());
     assert!(res_for.diagnostics.iter().any(|d| d.code == "E2001"));
 }
+
+#[test]
+fn parses_path_and_module_imports_and_string_literals() {
+    let src = r#"
+        import "std/math.bld";
+        import std::array;
+        import std::io as io_mod;
+
+        fn greet(msg: str) -> str uses(none) {
+            let local: str = "hola\0mundo\n";
+            return msg;
+        }
+    "#;
+    let res = parse("imports.bld", src);
+    assert!(res.is_ok(), "diagnósticos: {:?}", res.diagnostics);
+    assert_eq!(res.program.imports.len(), 3);
+    assert_eq!(
+        res.program.imports[0].target,
+        ImportTarget::Path("std/math.bld".to_string())
+    );
+    assert_eq!(res.program.imports[0].to_file_path(), "std/math.bld");
+    assert_eq!(
+        res.program.imports[1].target,
+        ImportTarget::Module(vec!["std".to_string(), "array".to_string()])
+    );
+    assert_eq!(res.program.imports[1].to_file_path(), "std/array.bld");
+    assert_eq!(res.program.imports[2].alias.as_deref(), Some("io_mod"));
+
+    let Item::Fn(f) = &res.program.items[0] else {
+        panic!("se esperaba Fn");
+    };
+    assert_eq!(f.params[0].ty.name, "str");
+    assert_eq!(f.return_type.as_ref().map(|t| t.name.as_str()), Some("str"));
+    assert!(matches!(
+        &f.body.stmts[0].kind,
+        StmtKind::Let {
+            ty: Some(t),
+            value: Expr { kind: ExprKind::StringLit(s), .. },
+            ..
+        } if t.name == "str" && s == "hola\0mundo\n"
+    ));
+}

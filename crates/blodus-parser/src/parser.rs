@@ -51,20 +51,71 @@ impl Parser {
         }
     }
 
-    /// Parsea la producción raíz `Program ::= { Item } ;`.
+    /// Parsea la producción raíz `Program ::= { ImportDecl | Item } ;`.
     pub fn parse_program(&mut self) -> ParseResult {
+        let mut imports = Vec::new();
         let mut items = Vec::new();
         while !self.is_eof() {
-            if let Some(item) = self.parse_item() {
+            if self.check(&TokenKind::Import) {
+                if let Some(imp) = self.parse_import_decl() {
+                    imports.push(imp);
+                } else {
+                    self.synchronize_item();
+                }
+            } else if let Some(item) = self.parse_item() {
                 items.push(item);
             } else {
                 self.synchronize_item();
             }
         }
         ParseResult {
-            program: Program { items },
+            program: Program { imports, items },
             diagnostics: std::mem::take(&mut self.diagnostics),
         }
+    }
+
+    fn parse_import_decl(&mut self) -> Option<ImportDecl> {
+        let start = self.advance().span; // "import"
+        let target = match self.peek_kind().clone() {
+            TokenKind::StringLit(path) => {
+                self.advance();
+                ImportTarget::Path(path)
+            }
+            TokenKind::Ident(first) => {
+                self.advance();
+                let mut segments = vec![first];
+                while self.match_kind(&TokenKind::ColonColon).is_some() {
+                    let (seg, _) = self.expect_ident("un segmento de módulo")?;
+                    segments.push(seg);
+                }
+                ImportTarget::Module(segments)
+            }
+            _ => {
+                let span = self.current().span.clone();
+                let got = self.current_display();
+                self.emit_error(
+                    "E2001",
+                    span,
+                    format!("Se esperaba una ruta de importación o módulo, se encontró {got}"),
+                );
+                return None;
+            }
+        };
+
+        let alias = if matches!(self.peek_kind(), TokenKind::Ident(k) if k == "as") {
+            self.advance();
+            let (name, _) = self.expect_ident("un alias de importación")?;
+            Some(name)
+        } else {
+            None
+        };
+
+        let end = self.expect(&TokenKind::Semi, "';'")?.span;
+        Some(ImportDecl {
+            target,
+            alias,
+            span: start.merge(&end),
+        })
     }
 
     // -------------------------------------------------------------------------
@@ -184,7 +235,8 @@ impl Parser {
     fn is_item_start(kind: &TokenKind) -> bool {
         matches!(
             kind,
-            TokenKind::Fn
+            TokenKind::Import
+                | TokenKind::Fn
                 | TokenKind::Type
                 | TokenKind::Component
                 | TokenKind::System

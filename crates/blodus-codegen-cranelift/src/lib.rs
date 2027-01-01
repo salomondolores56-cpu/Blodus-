@@ -17,10 +17,10 @@ mod tests;
 
 pub use aot::{build_executable, emit_object, link_executable, object_file_extension, ObjectKind};
 pub use error::CraneliftError;
-pub use jit::{run_main_jit, JitProgram, JitValue};
+pub use jit::{run_main_jit, run_main_jit_with_stdout, JitProgram, JitValue};
 pub use lower::CompileMode;
 pub use runtime::{register_runtime_symbols, RuntimeRegistry, RuntimeSymbol};
-pub use types::ScalarTy;
+pub use types::{IrTy, ScalarTy};
 
 /// Identificador canónico de este crate dentro del workspace.
 pub const CRATE_NAME: &str = "blodus-codegen-cranelift";

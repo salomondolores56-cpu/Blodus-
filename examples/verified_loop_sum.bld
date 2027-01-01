@@ -1,0 +1,56 @@
+// Suma acumulada verificada formalmente con invariantes de bucle y métrica `decreases`.
+
+fn triangular_while(n: i64) -> i64
+    uses(none)
+    requires n >= 0 && n <= 1000
+    ensures result >= 0 && result <= n * 1000
+{
+    let mut i: i64 = 0;
+    let mut acc: i64 = 0;
+    while i < n
+        invariant 0 <= i && i <= n
+        invariant acc >= 0 && acc <= i * 1000
+        decreases n - i
+    {
+        acc += i;
+        i += 1;
+    }
+    return acc;
+}
+
+fn sum_for_range(n: i64) -> i64
+    uses(none)
+    requires n >= 0 && n <= 1000
+    ensures result >= 0 && result <= n * 1000
+{
+    let mut acc: i64 = 0;
+    for i in 0..n
+        invariant acc >= 0 && acc <= i * 1000
+    {
+        acc += i;
+    }
+    return acc;
+}
+
+fn sum_bounded_slice(arr: read [i64]) -> i64
+    uses(none)
+    requires len(arr) <= 1000
+    requires forall k in 0..len(arr) => arr[k] >= 0 && arr[k] <= 1000
+    ensures result >= 0 && result <= len(arr) * 1000
+{
+    let mut acc: i64 = 0;
+    for i in 0..len(arr)
+        invariant acc >= 0 && acc <= i * 1000
+    {
+        acc += arr[i];
+    }
+    return acc;
+}
+
+fn main() -> i64
+    uses(none)
+    ensures result >= 0
+{
+    let xs = [10, 20, 30, 40];
+    return triangular_while(6) + sum_for_range(5) + sum_bounded_slice(xs);
+}

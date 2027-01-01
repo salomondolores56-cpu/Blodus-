@@ -145,4 +145,22 @@ mod tests {
             ]
         );
     }
+
+    #[test]
+    fn scans_import_keyword_and_string_escapes_including_nul() {
+        let res = tokenize(
+            "imp.bld",
+            r#"import "std/io.bld"; let s = "a\0b\nc\t\"\\";"#,
+        );
+        assert!(res.is_ok(), "diagnósticos: {:?}", res.diagnostics);
+        assert_eq!(res.tokens[0].kind, TokenKind::Import);
+        assert_eq!(
+            res.tokens[1].kind,
+            TokenKind::StringLit("std/io.bld".to_string())
+        );
+        assert_eq!(
+            res.tokens[6].kind,
+            TokenKind::StringLit("a\0b\nc\t\"\\".to_string())
+        );
+    }
 }

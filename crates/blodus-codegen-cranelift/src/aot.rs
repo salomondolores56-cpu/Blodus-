@@ -1,5 +1,6 @@
 //! Emisión AOT de archivos objeto nativos (`cranelift-object`) y enlazado vía `blodus-pal`.
 
+use std::collections::HashMap;
 use std::fs;
 use std::path::Path;
 
@@ -10,13 +11,13 @@ use cranelift_codegen::ir::types as clif_types;
 use cranelift_codegen::ir::{AbiParam, InstBuilder, MemFlagsData, StackSlotData, StackSlotKind};
 use cranelift_codegen::settings::{self, Configurable};
 use cranelift_frontend::{FunctionBuilder, FunctionBuilderContext};
-use cranelift_module::{default_libcall_names, Linkage, Module};
+use cranelift_module::{default_libcall_names, FuncId, Linkage, Module};
 use cranelift_object::{ObjectBuilder, ObjectModule};
 use target_lexicon::Triple;
 
 use crate::error::CraneliftError;
 use crate::lower::{declare_and_define, CompileMode, DeclaredFn};
-use crate::runtime::RuntimeRegistry;
+use crate::runtime::{runtime_signature, RuntimeRegistry};
 use crate::types::ScalarTy;
 
 /// Tipo de archivo objeto nativo generado en modo AOT.
@@ -63,14 +64,16 @@ pub fn emit_object(hir: &HirModule, kind: ObjectKind) -> Result<Vec<u8>, Craneli
     let registry = RuntimeRegistry::with_default_symbols();
     match kind {
         ObjectKind::Executable => {
-            let declared = declare_and_define(
+            let lowered = declare_and_define(
                 &mut module,
                 hir,
                 CompileMode::Program,
                 &registry,
                 Linkage::Local,
+                Linkage::Local,
             )?;
-            let user_main = declared.get(&NodeId::from("main")).ok_or_else(|| {
+            define_aot_runtime_helpers(&mut module, &registry, &lowered.runtime_ids)?;
+            let user_main = lowered.declared.get(&NodeId::from("main")).ok_or_else(|| {
                 CraneliftError::Unsupported(
                     "Se requiere una función 'main' de nivel superior sin parámetros".to_string(),
                 )
@@ -78,13 +81,15 @@ pub fn emit_object(hir: &HirModule, kind: ObjectKind) -> Result<Vec<u8>, Craneli
             define_c_entry_point(&mut module, user_main)?;
         }
         ObjectKind::Library => {
-            let _ = declare_and_define(
+            let lowered = declare_and_define(
                 &mut module,
                 hir,
                 CompileMode::Library,
                 &registry,
                 Linkage::Export,
+                Linkage::Local,
             )?;
+            define_aot_runtime_helpers(&mut module, &registry, &lowered.runtime_ids)?;
         }
     }
 
@@ -92,6 +97,271 @@ pub fn emit_object(hir: &HirModule, kind: ObjectKind) -> Result<Vec<u8>, Craneli
     product
         .emit()
         .map_err(|e| CraneliftError::Codegen(format!("{e:?}")))
+}
+
+fn define_aot_runtime_helpers(
+    module: &mut ObjectModule,
+    registry: &RuntimeRegistry,
+    runtime_ids: &HashMap<&'static str, FuncId>,
+) -> Result<(), CraneliftError> {
+    if runtime_ids.is_empty() {
+        return Ok(());
+    }
+
+    let mut putchar_sig = module.make_signature();
+    putchar_sig.params.push(AbiParam::new(clif_types::I32));
+    putchar_sig.returns.push(AbiParam::new(clif_types::I32));
+    let putchar_id = module
+        .declare_function("putchar", Linkage::Import, &putchar_sig)
+        .map_err(|e| CraneliftError::Codegen(format!("{e:?}")))?;
+
+    let mut entries: Vec<(&'static str, FuncId)> =
+        runtime_ids.iter().map(|(&k, &v)| (k, v)).collect();
+    entries.sort_unstable_by_key(|(name, _)| *name);
+
+    let mut ctx = module.make_context();
+    let mut fb_ctx = FunctionBuilderContext::new();
+
+    for (name, func_id) in entries {
+        let sym = registry.get(name).ok_or_else(|| {
+            CraneliftError::Codegen(format!("símbolo de runtime ausente '{name}'"))
+        })?;
+        let sig = runtime_signature(module, sym);
+        match name {
+            "print_int" => define_aot_print_int(
+                module,
+                &mut ctx,
+                &mut fb_ctx,
+                func_id,
+                sig,
+                putchar_id,
+                false,
+            )?,
+            "println_int" => define_aot_print_int(
+                module,
+                &mut ctx,
+                &mut fb_ctx,
+                func_id,
+                sig,
+                putchar_id,
+                true,
+            )?,
+            "print_str" => define_aot_print_str(
+                module,
+                &mut ctx,
+                &mut fb_ctx,
+                func_id,
+                sig,
+                putchar_id,
+                false,
+            )?,
+            "println" => define_aot_print_str(
+                module,
+                &mut ctx,
+                &mut fb_ctx,
+                func_id,
+                sig,
+                putchar_id,
+                true,
+            )?,
+            other => {
+                return Err(CraneliftError::Unsupported(format!(
+                    "símbolo de runtime '{other}' sin helper AOT nativo"
+                )));
+            }
+        }
+    }
+
+    Ok(())
+}
+
+fn define_aot_print_int(
+    module: &mut ObjectModule,
+    ctx: &mut cranelift_codegen::Context,
+    fb_ctx: &mut FunctionBuilderContext,
+    func_id: FuncId,
+    sig: cranelift_codegen::ir::Signature,
+    putchar_id: FuncId,
+    newline: bool,
+) -> Result<(), CraneliftError> {
+    let ptr_ty = module.target_config().pointer_type();
+    ctx.func.signature = sig;
+
+    {
+        let mut builder = FunctionBuilder::new(&mut ctx.func, fb_ctx);
+        let entry = builder.create_block();
+        builder.append_block_params_for_function_params(entry);
+        builder.switch_to_block(entry);
+
+        let val_i64 = builder.block_params(entry)[0];
+        let putchar_ref = module.declare_func_in_func(putchar_id, builder.func);
+        let slot =
+            builder.create_sized_stack_slot(StackSlotData::new(StackSlotKind::ExplicitSlot, 32, 0));
+        let base = builder.ins().stack_addr(ptr_ty, slot, 0);
+        let trusted = MemFlagsData::trusted();
+
+        let zero = builder.ins().iconst(clif_types::I64, 0);
+        let is_neg = builder.ins().icmp(IntCC::SignedLessThan, val_i64, zero);
+        let negated = builder.ins().isub(zero, val_i64);
+        // En complemento a dos, `0 - i64::MIN == i64::MIN` (`0x8000_0000_0000_0000`), que
+        // tratado como `u64` en `urem_imm_u`/`udiv_imm_u` equivale exactamente a `2^63`.
+        let mag = builder.ins().select(is_neg, negated, val_i64);
+
+        let pos_var = builder.declare_var(ptr_ty);
+        let rem_var = builder.declare_var(clif_types::I64);
+        let init_pos = builder.ins().iconst(ptr_ty, 32);
+        builder.def_var(pos_var, init_pos);
+        builder.def_var(rem_var, mag);
+
+        let digit_loop = builder.create_block();
+        let after_digits = builder.create_block();
+        let write_minus = builder.create_block();
+        let print_init = builder.create_block();
+        let print_loop = builder.create_block();
+        let emit_char = builder.create_block();
+        let done = builder.create_block();
+
+        builder.ins().jump(digit_loop, &[]);
+
+        builder.switch_to_block(digit_loop);
+        let cur_pos = builder.use_var(pos_var);
+        let next_pos = builder.ins().iadd_imm_s(cur_pos, -1);
+        builder.def_var(pos_var, next_pos);
+        let cur_val = builder.use_var(rem_var);
+        let digit_i64 = builder.ins().urem_imm_u(cur_val, 10);
+        let quot = builder.ins().udiv_imm_u(cur_val, 10);
+        builder.def_var(rem_var, quot);
+        let digit_i8 = builder.ins().ireduce(clif_types::I8, digit_i64);
+        let ch = builder.ins().iadd_imm_u(digit_i8, i64::from(b'0'));
+        let dst = builder.ins().iadd(base, next_pos);
+        builder.ins().store(trusted, ch, dst, 0);
+        let more = builder.ins().icmp_imm_u(IntCC::NotEqual, quot, 0);
+        builder.ins().brif(more, digit_loop, &[], after_digits, &[]);
+
+        builder.switch_to_block(after_digits);
+        builder
+            .ins()
+            .brif(is_neg, write_minus, &[], print_init, &[]);
+
+        builder.switch_to_block(write_minus);
+        let p = builder.use_var(pos_var);
+        let p2 = builder.ins().iadd_imm_s(p, -1);
+        builder.def_var(pos_var, p2);
+        let minus_dst = builder.ins().iadd(base, p2);
+        let minus = builder.ins().iconst(clif_types::I8, i64::from(b'-'));
+        builder.ins().store(trusted, minus, minus_dst, 0);
+        builder.ins().jump(print_init, &[]);
+
+        builder.switch_to_block(print_init);
+        let end_pos = builder.ins().iconst(ptr_ty, 32);
+        builder.ins().jump(print_loop, &[]);
+
+        builder.switch_to_block(print_loop);
+        let idx = builder.use_var(pos_var);
+        let has_more = builder.ins().icmp(IntCC::UnsignedLessThan, idx, end_pos);
+        builder.ins().brif(has_more, emit_char, &[], done, &[]);
+
+        builder.switch_to_block(emit_char);
+        let idx_c = builder.use_var(pos_var);
+        let addr = builder.ins().iadd(base, idx_c);
+        let byte = builder.ins().load(clif_types::I8, trusted, addr, 0);
+        let ch_i32 = builder.ins().uextend(clif_types::I32, byte);
+        builder.ins().call(putchar_ref, &[ch_i32]);
+        let next_idx = builder.ins().iadd_imm_s(idx_c, 1);
+        builder.def_var(pos_var, next_idx);
+        builder.ins().jump(print_loop, &[]);
+
+        builder.switch_to_block(done);
+        if newline {
+            let nl = builder.ins().iconst(clif_types::I32, i64::from(b'\n'));
+            builder.ins().call(putchar_ref, &[nl]);
+        }
+        builder.ins().return_(&[]);
+        builder.seal_all_blocks();
+        builder.finalize(module.target_config());
+    }
+
+    module
+        .define_function(func_id, ctx)
+        .map_err(|e| CraneliftError::Codegen(format!("{e:?}")))?;
+    module.clear_context(ctx);
+    Ok(())
+}
+
+fn define_aot_print_str(
+    module: &mut ObjectModule,
+    ctx: &mut cranelift_codegen::Context,
+    fb_ctx: &mut FunctionBuilderContext,
+    func_id: FuncId,
+    sig: cranelift_codegen::ir::Signature,
+    putchar_id: FuncId,
+    newline: bool,
+) -> Result<(), CraneliftError> {
+    let ptr_ty = module.target_config().pointer_type();
+    ctx.func.signature = sig;
+
+    {
+        let mut builder = FunctionBuilder::new(&mut ctx.func, fb_ctx);
+        let entry = builder.create_block();
+        builder.append_block_params_for_function_params(entry);
+        builder.switch_to_block(entry);
+
+        let params = builder.block_params(entry).to_vec();
+        let ptr = params[0];
+        let len = params[1];
+        let putchar_ref = module.declare_func_in_func(putchar_id, builder.func);
+        let trusted = MemFlagsData::trusted();
+
+        let zero_i64 = builder.ins().iconst(clif_types::I64, 0);
+        let zero_ptr = builder.ins().iconst(ptr_ty, 0);
+        let len_pos = builder.ins().icmp(IntCC::SignedGreaterThan, len, zero_i64);
+        let ptr_valid = builder.ins().icmp(IntCC::NotEqual, ptr, zero_ptr);
+        let can_loop = builder.ins().band(len_pos, ptr_valid);
+
+        let idx_var = builder.declare_var(clif_types::I64);
+        builder.def_var(idx_var, zero_i64);
+
+        let loop_hdr = builder.create_block();
+        let loop_body = builder.create_block();
+        let done = builder.create_block();
+
+        builder.ins().brif(can_loop, loop_hdr, &[], done, &[]);
+
+        builder.switch_to_block(loop_hdr);
+        let idx = builder.use_var(idx_var);
+        let more = builder.ins().icmp(IntCC::SignedLessThan, idx, len);
+        builder.ins().brif(more, loop_body, &[], done, &[]);
+
+        builder.switch_to_block(loop_body);
+        let idx_b = builder.use_var(idx_var);
+        let idx_ptr = if ptr_ty == clif_types::I64 {
+            idx_b
+        } else {
+            builder.ins().ireduce(ptr_ty, idx_b)
+        };
+        let addr = builder.ins().iadd(ptr, idx_ptr);
+        let byte = builder.ins().load(clif_types::I8, trusted, addr, 0);
+        let ch_i32 = builder.ins().uextend(clif_types::I32, byte);
+        builder.ins().call(putchar_ref, &[ch_i32]);
+        let next_idx = builder.ins().iadd_imm_s(idx_b, 1);
+        builder.def_var(idx_var, next_idx);
+        builder.ins().jump(loop_hdr, &[]);
+
+        builder.switch_to_block(done);
+        if newline {
+            let nl = builder.ins().iconst(clif_types::I32, i64::from(b'\n'));
+            builder.ins().call(putchar_ref, &[nl]);
+        }
+        builder.ins().return_(&[]);
+        builder.seal_all_blocks();
+        builder.finalize(module.target_config());
+    }
+
+    module
+        .define_function(func_id, ctx)
+        .map_err(|e| CraneliftError::Codegen(format!("{e:?}")))?;
+    module.clear_context(ctx);
+    Ok(())
 }
 
 /// Emite el punto de entrada C estándar `main() -> i32` que invoca la función `main` del usuario

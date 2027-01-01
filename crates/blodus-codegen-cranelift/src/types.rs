@@ -1,19 +1,8 @@
-//! Tipos escalares soportados por el backend Cranelift y resolución de alias desde HIR.
-//!
-//! # EXTENSION POINT (Parte 2): punteros y slices
-//!
-//! Para añadir punteros (`*const T` / `*mut T`) o slices (`&[T]` / `&str`) en la Parte 2:
-//! 1. Amplíe `ScalarTy` (o introduzca un enum hermano `IrTy` que envuelva `ScalarTy`) con
-//!    variantes como `Ptr` (representada con `pointer_type`, el mismo ancho que `Isize`/`Usize`)
-//!    y `Slice` (par `(ptr: pointer_type, len: pointer_type)`).
-//! 2. Extienda `resolve_type_expr` para mapear referencias `read`/`write`, punteros y slices
-//!    sin romper los tipos escalares actuales.
-//! 3. Reutilice `FunctionLowerer::pointer_type()` en `lower.rs` para garantizar el ancho correcto
-//!    en cualquier arquitectura soportada.
+//! Tipos escalares y compuestos soportados por el backend Cranelift y resolución de alias.
 
-use blodus_ast::{BaseType, TypeExpr};
+use blodus_ast::{AccessMode, BaseType, TypeExpr};
 use blodus_hir::{HirModule, HirNodeKind, NodeId};
-use cranelift_codegen::ir::{types as clif_types, Type};
+use cranelift_codegen::ir::{types as clif_types, AbiParam, Type};
 
 use crate::error::CraneliftError;
 
@@ -109,20 +98,98 @@ impl ScalarTy {
     }
 }
 
-/// Resuelve una expresión de tipo HIR/AST a `ScalarTy`, siguiendo alias nominales.
+/// Tipos completos manipulados en el lowering a Cranelift IR.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+pub enum IrTy {
+    /// Tipo escalar primitivo (1 parámetro/valor SSA).
+    Scalar(ScalarTy),
+    /// Slice de cadena UTF-8 inmutable (`(ptr: pointer_type, len: i64)`).
+    Str,
+    /// Slice tipado de elementos escalares (`(ptr: pointer_type, len: i64)`).
+    Slice(ScalarTy),
+}
+
+impl IrTy {
+    /// Devuelve `true` si es un tipo escalar primitivo.
+    pub fn is_scalar(self) -> bool {
+        matches!(self, Self::Scalar(_))
+    }
+
+    /// Extrae el `ScalarTy` subyacente cuando aplica.
+    pub fn as_scalar(self) -> Option<ScalarTy> {
+        match self {
+            Self::Scalar(s) => Some(s),
+            Self::Str | Self::Slice(_) => None,
+        }
+    }
+
+    /// Devuelve `true` para tipos fat-pointer `(ptr, len)` (`str` o `[T]`).
+    pub fn is_fat(self) -> bool {
+        matches!(self, Self::Str | Self::Slice(_))
+    }
+
+    /// Nombre legible del tipo para diagnósticos.
+    pub fn name(self) -> String {
+        match self {
+            Self::Scalar(s) => s.name().to_string(),
+            Self::Str => "str".to_string(),
+            Self::Slice(elem) => format!("[{}]", elem.name()),
+        }
+    }
+
+    /// Añade los parámetros ABI correspondientes en Cranelift (`1` para escalar, `2` para fat-ptr).
+    pub fn push_abi_params(self, pointer_type: Type, out: &mut Vec<AbiParam>) {
+        match self {
+            Self::Scalar(s) => out.push(AbiParam::new(s.clif_type(pointer_type))),
+            Self::Str | Self::Slice(_) => {
+                out.push(AbiParam::new(pointer_type));
+                out.push(AbiParam::new(clif_types::I64));
+            }
+        }
+    }
+}
+
+/// Resuelve una expresión de tipo HIR/AST a `IrTy`, siguiendo alias nominales.
 ///
 /// Los predicados de refinamiento `where ...` se ignoran explícitamente (proof erasure).
 pub fn resolve_type_expr(
     ty: &TypeExpr,
     hir: &HirModule,
     caller_mod: Option<&str>,
-) -> Result<ScalarTy, CraneliftError> {
-    if ty.access.is_some() {
+) -> Result<IrTy, CraneliftError> {
+    if let Some(elem) = ty.slice_elem() {
+        let resolved_elem = resolve_type_expr(elem, hir, caller_mod)?;
+        let Some(elem_scalar) = resolved_elem.as_scalar() else {
+            return Err(CraneliftError::Unsupported(format!(
+                "elementos de slice de tipo '{}' aún no soportados en backend Cranelift",
+                resolved_elem.name()
+            )));
+        };
+        return Ok(IrTy::Slice(elem_scalar));
+    }
+
+    if ty.name == "str" {
+        if ty.access == Some(AccessMode::Write) {
+            return Err(CraneliftError::Type(
+                "el tipo 'str' es inmutable y no admite acceso 'write'".to_string(),
+            ));
+        }
+        return Ok(IrTy::Str);
+    }
+
+    let resolved = resolve_type_name(&ty.name, hir, caller_mod, 0)?;
+    if ty.access.is_some() && !matches!(resolved, IrTy::Slice(_) | IrTy::Str) {
         return Err(CraneliftError::Unsupported(
-            "parámetros read/write (referencias) pendientes: Parte 2".to_string(),
+            "parámetros read/write sobre tipos no-slice aún no soportados en backend Cranelift"
+                .to_string(),
         ));
     }
-    resolve_type_name(&ty.name, hir, caller_mod, 0)
+    if ty.access == Some(AccessMode::Write) && resolved == IrTy::Str {
+        return Err(CraneliftError::Type(
+            "el tipo 'str' es inmutable y no admite acceso 'write'".to_string(),
+        ));
+    }
+    Ok(resolved)
 }
 
 fn resolve_type_name(
@@ -130,15 +197,30 @@ fn resolve_type_name(
     hir: &HirModule,
     caller_mod: Option<&str>,
     depth: usize,
-) -> Result<ScalarTy, CraneliftError> {
+) -> Result<IrTy, CraneliftError> {
     if depth > MAX_ALIAS_DEPTH {
         return Err(CraneliftError::Type(format!(
             "ciclo o anidamiento excesivo al resolver el alias de tipo '{name}'"
         )));
     }
 
+    if name == "str" {
+        return Ok(IrTy::Str);
+    }
+
     if let Some(scalar) = ScalarTy::from_builtin_name(name) {
-        return Ok(scalar);
+        return Ok(IrTy::Scalar(scalar));
+    }
+
+    if let Some(inner) = name.strip_prefix('[').and_then(|s| s.strip_suffix(']')) {
+        let resolved_elem = resolve_type_name(inner.trim(), hir, caller_mod, depth + 1)?;
+        let Some(elem_scalar) = resolved_elem.as_scalar() else {
+            return Err(CraneliftError::Unsupported(format!(
+                "elementos de slice de tipo '{}' aún no soportados en backend Cranelift",
+                resolved_elem.name()
+            )));
+        };
+        return Ok(IrTy::Slice(elem_scalar));
     }
 
     let lookup_id = caller_mod

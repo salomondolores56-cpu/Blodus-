@@ -46,13 +46,25 @@ jobs:
             exit 1
           fi
 
-      - name: CLI smoke test (check & run hello_verified.bld)
+      - name: CLI smoke test (hello_verified + v0.2.0 examples on rust & cranelift)
         shell: bash
         run: |
-          cargo run --bin blodusc -- check examples/hello_verified.bld
-          OUTPUT=$(cargo run --bin blodusc -- run examples/hello_verified.bld)
-          echo "Program output: $OUTPUT"
-          if [ "$OUTPUT" != "42" ]; then
-            echo "ERROR: Expected '42' from examples/hello_verified.bld, got '$OUTPUT'."
+          for ex in examples/hello_verified.bld examples/verified_loop_sum.bld examples/verified_array_search.bld examples/stdlib_showcase.bld; do
+            cargo run --quiet --bin blodusc -- check "$ex"
+            cargo run --quiet --bin blodusc -- verify "$ex"
+            OUT_RS=$(cargo run --quiet --bin blodusc -- run "$ex" --backend=rust | tr -d '\r')
+            OUT_CL=$(cargo run --quiet --bin blodusc -- run "$ex" --backend=cranelift | tr -d '\r')
+            echo "[$ex] rust output:"
+            printf '%s\n' "$OUT_RS"
+            echo "[$ex] cranelift output:"
+            printf '%s\n' "$OUT_CL"
+            if [ "$OUT_RS" != "$OUT_CL" ]; then
+              echo "ERROR: Backend output mismatch for $ex"
+              exit 1
+            fi
+          done
+          OUT_HELLO=$(cargo run --quiet --bin blodusc -- run examples/hello_verified.bld --backend=cranelift | tr -d '\r')
+          if [ "$OUT_HELLO" != "42" ]; then
+            echo "ERROR: Expected '42' from examples/hello_verified.bld, got '$OUT_HELLO'."
             exit 1
           fi

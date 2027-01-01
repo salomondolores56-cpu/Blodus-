@@ -1,14 +1,18 @@
 //! Interfaz de línea de comandos del compilador `blodusc`.
 
+use std::collections::HashSet;
+use std::fmt::Write as _;
 use std::fs;
 use std::io::{self, Write};
 use std::path::{Path, PathBuf};
 use std::process::Command;
 use std::sync::atomic::{AtomicU64, Ordering};
 
-use blodus_ast::{write_json_string, Diagnostic};
+use blodus_ast::{
+    write_json_string, Diagnostic, DiagnosticPhase, ImportDecl, ImportTarget, Item, Program, Span,
+};
 use blodus_codegen_cranelift::{
-    build_executable, emit_object, object_file_extension, run_main_jit, ObjectKind,
+    build_executable, emit_object, object_file_extension, run_main_jit_with_stdout, ObjectKind,
 };
 use blodus_codegen_rust::{
     compile_rust_source, generate_rust, generate_rust_with_options, CodegenError, CodegenOptions,
@@ -94,12 +98,290 @@ fn write_usage(err: &mut dyn Write) {
     );
 }
 
-fn load_and_verify(
+#[derive(Debug, Clone, PartialEq, Eq, Hash)]
+enum ModuleKey {
+    Disk(PathBuf),
+    EmbeddedStd(String),
+}
+
+enum ResolvedImport {
+    Disk {
+        canonical: PathBuf,
+        display_path: String,
+        source: String,
+    },
+    Embedded {
+        std_rel: String,
+        display_path: String,
+        source: &'static str,
+    },
+}
+
+fn embedded_std_source(std_rel: &str) -> Option<&'static str> {
+    match std_rel {
+        "std/math.bld" => Some(include_str!("../../../std/math.bld")),
+        "std/array.bld" => Some(include_str!("../../../std/array.bld")),
+        "std/io.bld" => Some(include_str!("../../../std/io.bld")),
+        _ => None,
+    }
+}
+
+fn is_std_import(imp: &ImportDecl, norm_rel: &str) -> bool {
+    if norm_rel.starts_with("std/") {
+        return true;
+    }
+    matches!(&imp.target, ImportTarget::Module(segs) if segs.first().map(String::as_str) == Some("std"))
+}
+
+fn abs_path_best_effort(path: &Path) -> PathBuf {
+    if path.is_absolute() {
+        path.to_path_buf()
+    } else if let Ok(cwd) = std::env::current_dir() {
+        cwd.join(path)
+    } else {
+        path.to_path_buf()
+    }
+}
+
+fn push_ancestor_candidates(out: &mut Vec<PathBuf>, start: &Path, rel: &str) {
+    for anc in start.ancestors() {
+        if anc.as_os_str().is_empty() {
+            continue;
+        }
+        out.push(anc.join(rel));
+    }
+}
+
+fn resolve_import(
+    imp: &ImportDecl,
+    importing_file: &Path,
+    input_root_file: &Path,
+) -> Result<ResolvedImport, Box<Diagnostic>> {
+    let raw_rel = imp.to_file_path();
+    let norm_rel = raw_rel.replace('\\', "/");
+
+    if is_std_import(imp, &norm_rel) {
+        let mut candidates: Vec<PathBuf> = Vec::new();
+
+        // 1. Ancestros del archivo `.bld` de entrada (y del archivo que importa).
+        let abs_root = abs_path_best_effort(input_root_file);
+        if let Some(root_dir) = abs_root.parent() {
+            push_ancestor_candidates(&mut candidates, root_dir, &norm_rel);
+        }
+        let abs_importing = abs_path_best_effort(importing_file);
+        if let Some(imp_dir) = abs_importing.parent() {
+            push_ancestor_candidates(&mut candidates, imp_dir, &norm_rel);
+        }
+
+        // 2. Variable de entorno `BLODUS_STD_DIR`.
+        if let Some(std_dir) = std::env::var_os("BLODUS_STD_DIR") {
+            let dir_path = PathBuf::from(std_dir);
+            if let Some(stripped) = norm_rel.strip_prefix("std/") {
+                candidates.push(dir_path.join(stripped));
+            }
+            candidates.push(dir_path.join(&norm_rel));
+        }
+
+        // 3. Ancestros del directorio de trabajo actual.
+        if let Ok(cwd) = std::env::current_dir() {
+            push_ancestor_candidates(&mut candidates, &cwd, &norm_rel);
+        }
+
+        // 4. Ancestros del ejecutable actual.
+        if let Ok(exe) = std::env::current_exe() {
+            if let Some(exe_dir) = exe.parent() {
+                push_ancestor_candidates(&mut candidates, exe_dir, &norm_rel);
+            }
+        }
+
+        // 5. Raíz del workspace en tiempo de compilación (`CARGO_MANIFEST_DIR/../..`).
+        candidates.push(
+            Path::new(env!("CARGO_MANIFEST_DIR"))
+                .join("..")
+                .join("..")
+                .join(&norm_rel),
+        );
+
+        for cand in candidates {
+            if cand.is_file() {
+                let canonical = fs::canonicalize(&cand).unwrap_or_else(|_| cand.clone());
+                let source = fs::read_to_string(&canonical).map_err(|e| {
+                    Box::new(Diagnostic::error(
+                        DiagnosticPhase::Parser,
+                        "E2002",
+                        imp.span.clone(),
+                        format!("Error al leer el módulo estándar '{}': {e}", cand.display()),
+                    ))
+                })?;
+                return Ok(ResolvedImport::Disk {
+                    canonical,
+                    display_path: cand.to_string_lossy().into_owned(),
+                    source,
+                });
+            }
+        }
+
+        // Respaldo embebido para `std/{math,array,io}.bld`.
+        if let Some(embedded) = embedded_std_source(&norm_rel) {
+            return Ok(ResolvedImport::Embedded {
+                std_rel: norm_rel.clone(),
+                display_path: norm_rel,
+                source: embedded,
+            });
+        }
+
+        return Err(Box::new(Diagnostic::error(
+            DiagnosticPhase::Parser,
+            "E2002",
+            imp.span.clone(),
+            format!("No se pudo resolver el módulo estándar '{raw_rel}'"),
+        )));
+    }
+
+    // Importación relativa al archivo que la declara.
+    let rel_path = Path::new(&raw_rel);
+    let cand = if rel_path.is_absolute() {
+        rel_path.to_path_buf()
+    } else {
+        let base_dir = importing_file
+            .parent()
+            .filter(|p| !p.as_os_str().is_empty())
+            .unwrap_or_else(|| Path::new("."));
+        base_dir.join(rel_path)
+    };
+
+    if !cand.is_file() {
+        return Err(Box::new(Diagnostic::error(
+            DiagnosticPhase::Parser,
+            "E2002",
+            imp.span.clone(),
+            format!("No se encontró el archivo importado '{raw_rel}'"),
+        )));
+    }
+
+    let canonical = fs::canonicalize(&cand).unwrap_or_else(|_| cand.clone());
+    let source = fs::read_to_string(&canonical).map_err(|e| {
+        Box::new(Diagnostic::error(
+            DiagnosticPhase::Parser,
+            "E2002",
+            imp.span.clone(),
+            format!("Error al leer '{}': {e}", cand.display()),
+        ))
+    })?;
+    Ok(ResolvedImport::Disk {
+        canonical,
+        display_path: cand.to_string_lossy().into_owned(),
+        source,
+    })
+}
+
+struct ImportLoader<'a> {
+    input_root: &'a Path,
+    format: OutputFormat,
+    active: Vec<(ModuleKey, String)>,
+    completed: HashSet<ModuleKey>,
+    items: Vec<Item>,
+    sources: Vec<(String, String)>,
+}
+
+impl<'a> ImportLoader<'a> {
+    fn load_module(
+        &mut self,
+        key: ModuleKey,
+        display_path: String,
+        importing_path: &Path,
+        src: String,
+        span_for_cycle: Option<&Span>,
+        err: &mut dyn Write,
+    ) -> bool {
+        if self.active.iter().any(|(k, _)| k == &key) {
+            let mut chain: Vec<&str> = self.active.iter().map(|(_, p)| p.as_str()).collect();
+            chain.push(&display_path);
+            let span = span_for_cycle
+                .cloned()
+                .unwrap_or_else(|| Span::synthetic(&display_path));
+            let diag = Diagnostic::error(
+                DiagnosticPhase::Parser,
+                "E2002",
+                span,
+                format!("Ciclo de importación detectado: {}", chain.join(" -> ")),
+            );
+            let _ = write_diagnostics(&[diag], self.format, err);
+            return false;
+        }
+
+        if self.completed.contains(&key) {
+            return true;
+        }
+
+        let parsed = parse(&display_path, &src);
+        if !parsed.is_ok() {
+            let _ = write_diagnostics(&parsed.diagnostics, self.format, err);
+            return false;
+        }
+
+        self.active.push((key.clone(), display_path.clone()));
+
+        for imp in &parsed.program.imports {
+            let resolved = match resolve_import(imp, importing_path, self.input_root) {
+                Ok(r) => r,
+                Err(diag) => {
+                    self.active.pop();
+                    let _ = write_diagnostics(&[*diag], self.format, err);
+                    return false;
+                }
+            };
+            let ok = match resolved {
+                ResolvedImport::Disk {
+                    canonical,
+                    display_path: dep_display,
+                    source: dep_src,
+                } => {
+                    let next_path = canonical.clone();
+                    self.load_module(
+                        ModuleKey::Disk(canonical),
+                        dep_display,
+                        &next_path,
+                        dep_src,
+                        Some(&imp.span),
+                        err,
+                    )
+                }
+                ResolvedImport::Embedded {
+                    std_rel,
+                    display_path: dep_display,
+                    source: dep_src,
+                } => {
+                    let virtual_path = PathBuf::from(&std_rel);
+                    self.load_module(
+                        ModuleKey::EmbeddedStd(std_rel),
+                        dep_display,
+                        &virtual_path,
+                        dep_src.to_string(),
+                        Some(&imp.span),
+                        err,
+                    )
+                }
+            };
+            if !ok {
+                self.active.pop();
+                return false;
+            }
+        }
+
+        self.active.pop();
+        self.completed.insert(key);
+        self.items.extend(parsed.program.items);
+        self.sources.push((display_path, src));
+        true
+    }
+}
+
+fn load_program_with_imports(
     file: &str,
     format: OutputFormat,
-    cache_path: Option<&str>,
     err: &mut dyn Write,
-) -> Option<(HirModule, VerifyReport)> {
+) -> Option<(Program, Vec<(String, String)>)> {
     let src = match fs::read_to_string(file) {
         Ok(content) => content,
         Err(e) => {
@@ -108,13 +390,46 @@ fn load_and_verify(
         }
     };
 
-    let parsed = parse(file, &src);
-    if !parsed.is_ok() {
-        let _ = write_diagnostics(&parsed.diagnostics, format, err);
+    let root_path = Path::new(file);
+    let canonical_root = fs::canonicalize(root_path).unwrap_or_else(|_| root_path.to_path_buf());
+    let mut loader = ImportLoader {
+        input_root: root_path,
+        format,
+        active: Vec::new(),
+        completed: HashSet::new(),
+        items: Vec::new(),
+        sources: Vec::new(),
+    };
+
+    if !loader.load_module(
+        ModuleKey::Disk(canonical_root),
+        file.to_string(),
+        root_path,
+        src,
+        None,
+        err,
+    ) {
         return None;
     }
 
-    let hir = lower_and_check(&parsed.program);
+    Some((
+        Program {
+            imports: Vec::new(),
+            items: loader.items,
+        },
+        loader.sources,
+    ))
+}
+
+fn load_and_verify(
+    file: &str,
+    format: OutputFormat,
+    cache_path: Option<&str>,
+    err: &mut dyn Write,
+) -> Option<(HirModule, VerifyReport)> {
+    let (program, loaded_sources) = load_program_with_imports(file, format, err)?;
+
+    let hir = lower_and_check(&program);
     if !hir.is_ok() {
         let _ = write_diagnostics(&hir.diagnostics, format, err);
         return None;
@@ -131,7 +446,9 @@ fn load_and_verify(
         },
         None => SemanticGraph::in_memory(),
     };
-    smg.register_source(file, &src);
+    for (path, src) in &loaded_sources {
+        smg.register_source(path, src);
+    }
 
     let report = Verifier::with_auto_backend().verify_module(&hir.module, &mut smg);
 
@@ -215,28 +532,20 @@ fn run_slice(
     out: &mut dyn Write,
     err: &mut dyn Write,
 ) -> i32 {
-    let src = match fs::read_to_string(file) {
-        Ok(content) => content,
-        Err(e) => {
-            let _ = writeln!(err, "Error al leer '{file}': {e}");
-            return 1;
-        }
+    let Some((program, loaded_sources)) = load_program_with_imports(file, format, err) else {
+        return 1;
     };
 
-    let parsed = parse(file, &src);
-    if !parsed.is_ok() {
-        let _ = write_diagnostics(&parsed.diagnostics, format, err);
-        return 1;
-    }
-
-    let hir = lower_and_check(&parsed.program);
+    let hir = lower_and_check(&program);
     if !hir.is_ok() {
         let _ = write_diagnostics(&hir.diagnostics, format, err);
         return 1;
     }
 
     let mut smg = SemanticGraph::in_memory();
-    smg.register_source(file, &src);
+    for (path, src) in &loaded_sources {
+        smg.register_source(path, src);
+    }
     let _ = smg.compute_diff(&hir.module);
 
     let slice = match smg.export_slice(&NodeId::from(node_id)) {
@@ -250,7 +559,10 @@ fn run_slice(
 
     match format {
         OutputFormat::Text => {
-            let full_tokens = estimate_tokens(&src);
+            let full_tokens: usize = loaded_sources
+                .iter()
+                .map(|(_, src)| estimate_tokens(src))
+                .sum();
             let pct = if full_tokens > 0 {
                 (1.0 - (slice.estimated_tokens as f64 / full_tokens as f64)) * 100.0
             } else {
@@ -527,14 +839,16 @@ fn run_program(
 
     match codegen {
         CodegenBackend::Cranelift => {
-            let value = match run_main_jit(&module) {
-                Ok(v) => v,
+            let (value, mut stdout_text) = match run_main_jit_with_stdout(&module) {
+                Ok(res) => res,
                 Err(e) => {
                     let _ = write_diagnostics(&[e.to_diagnostic(file)], format, err);
                     return 1;
                 }
             };
-            let stdout_text = value.map(|v| format!("{v}\n")).unwrap_or_default();
+            if let Some(v) = value {
+                let _ = writeln!(stdout_text, "{v}");
+            }
             match format {
                 OutputFormat::Text => {
                     let _ = out.write_all(stdout_text.as_bytes());
@@ -1633,5 +1947,272 @@ fn main() -> i32 uses(none) {
         assert_eq!(code, 1);
         let stderr = String::from_utf8(err).unwrap();
         assert!(stderr.contains("\"code\":\"E6001\""), "stderr: {stderr}");
+    }
+
+    struct TempDirCleanup(PathBuf);
+
+    impl Drop for TempDirCleanup {
+        fn drop(&mut self) {
+            let _ = fs::remove_dir_all(&self.0);
+        }
+    }
+
+    fn temp_dir(label: &str) -> PathBuf {
+        let dir =
+            std::env::temp_dir().join(format!("blodus_cli_dir_{}_{}", std::process::id(), label));
+        let _ = fs::remove_dir_all(&dir);
+        fs::create_dir_all(&dir).unwrap();
+        dir
+    }
+
+    static ENV_LOCK: std::sync::Mutex<()> = std::sync::Mutex::new(());
+
+    struct CwdGuard(PathBuf);
+
+    impl Drop for CwdGuard {
+        fn drop(&mut self) {
+            let _ = std::env::set_current_dir(&self.0);
+        }
+    }
+
+    #[test]
+    fn std_imports_resolve_from_external_temp_working_dir() {
+        let _lock = ENV_LOCK.lock().unwrap();
+        let prev_cwd = std::env::current_dir().unwrap();
+        let _cwd_guard = CwdGuard(prev_cwd);
+
+        let dir = temp_dir("ext_std");
+        let _dir_guard = TempDirCleanup(dir.clone());
+        let prog = dir.join("prog.bld");
+        fs::write(
+            &prog,
+            r#"
+import "std/math.bld";
+import std::array;
+import "std/io.bld";
+
+fn main() -> i64 uses(io) {
+    let xs = [2, 4, 6];
+    let s = array::sum(xs);
+    let c = math::clamp(s, 0, 10);
+    io::write_line_int(c);
+    return c;
+}
+"#,
+        )
+        .unwrap();
+
+        std::env::set_current_dir(&dir).unwrap();
+
+        let mut out = Vec::new();
+        let mut err = Vec::new();
+        let code = run(
+            &[
+                "run".to_string(),
+                "prog.bld".to_string(),
+                "--backend=cranelift".to_string(),
+            ],
+            &mut out,
+            &mut err,
+        );
+        assert_eq!(code, 0, "stderr: {}", String::from_utf8_lossy(&err));
+        assert_eq!(String::from_utf8(out).unwrap(), "10\n10\n");
+    }
+
+    #[test]
+    fn diamond_imports_deduplicate_without_e3002() {
+        let dir = temp_dir("diamond");
+        let _dir_guard = TempDirCleanup(dir.clone());
+
+        fs::write(
+            dir.join("common.bld"),
+            "fn base(x: i64) -> i64 uses(none) requires x >= 0 && x <= 100 ensures result == x + 1 { return x + 1; }",
+        )
+        .unwrap();
+        fs::write(
+            dir.join("left.bld"),
+            "import \"common.bld\";\nfn from_left(x: i64) -> i64 uses(none) requires x >= 0 && x <= 50 ensures result == x + 2 { return base(x) + 1; }",
+        )
+        .unwrap();
+        fs::write(
+            dir.join("right.bld"),
+            "import \"./common.bld\";\nfn from_right(x: i64) -> i64 uses(none) requires x >= 0 && x <= 50 ensures result == x + 3 { return base(x) + 2; }",
+        )
+        .unwrap();
+        let root = dir.join("main.bld");
+        fs::write(
+            &root,
+            "import \"left.bld\";\nimport \"right.bld\";\nimport \"common.bld\";\nfn main() -> i64 uses(none) { return from_left(10) + from_right(10); }",
+        )
+        .unwrap();
+
+        let mut out = Vec::new();
+        let mut err = Vec::new();
+        let code = run(
+            &[
+                "run".to_string(),
+                root.to_string_lossy().into_owned(),
+                "--backend=cranelift".to_string(),
+            ],
+            &mut out,
+            &mut err,
+        );
+        assert_eq!(code, 0, "stderr: {}", String::from_utf8_lossy(&err));
+        assert_eq!(String::from_utf8(out).unwrap(), "25\n");
+    }
+
+    #[test]
+    fn import_cycle_is_detected_with_diagnostic() {
+        let dir = temp_dir("cycle");
+        let _dir_guard = TempDirCleanup(dir.clone());
+
+        let a = dir.join("a.bld");
+        let b = dir.join("b.bld");
+        fs::write(
+            &a,
+            "import \"b.bld\";\nfn fa() -> i64 uses(none) { return 1; }",
+        )
+        .unwrap();
+        fs::write(
+            &b,
+            "import \"a.bld\";\nfn fb() -> i64 uses(none) { return 2; }",
+        )
+        .unwrap();
+
+        let mut out = Vec::new();
+        let mut err = Vec::new();
+        let code = run(
+            &[
+                "check".to_string(),
+                a.to_string_lossy().into_owned(),
+                "--format=json".to_string(),
+            ],
+            &mut out,
+            &mut err,
+        );
+        assert_eq!(code, 1);
+        let stderr = String::from_utf8(err).unwrap();
+        assert!(stderr.contains("\"code\":\"E2002\""), "stderr: {stderr}");
+        assert!(stderr.contains("Ciclo de importación"), "stderr: {stderr}");
+    }
+
+    #[test]
+    fn slice_with_std_imports_accounts_for_all_sources_and_reduces_tokens() {
+        let dir = temp_dir("slice_std");
+        let _dir_guard = TempDirCleanup(dir.clone());
+        let prog = dir.join("prog.bld");
+        fs::write(
+            &prog,
+            r#"
+import "std/math.bld";
+import std::array;
+
+fn target_fn(xs: read [i64]) -> i64
+    uses(none)
+    requires len(xs) <= 1000
+    requires forall k in 0..len(xs) => xs[k] >= 0 && xs[k] <= 1000
+{
+    let s = array::sum(xs);
+    return math::clamp(s, 0, 500);
+}
+"#,
+        )
+        .unwrap();
+
+        let mut out = Vec::new();
+        let mut err = Vec::new();
+        let code = run(
+            &[
+                "slice".to_string(),
+                prog.to_string_lossy().into_owned(),
+                "target_fn".to_string(),
+            ],
+            &mut out,
+            &mut err,
+        );
+        assert_eq!(code, 0, "stderr: {}", String::from_utf8_lossy(&err));
+        let text = String::from_utf8(out).unwrap();
+        assert!(text.contains("fn target_fn("), "text: {text}");
+        assert!(text.contains("fn sum("), "text: {text}");
+        assert!(text.contains("fn clamp("), "text: {text}");
+        assert!(!text.contains("fn find_first("), "text: {text}");
+        assert!(text.contains("reducción "), "text: {text}");
+
+        // Extraer `tokens estimados: X / archivo completo: Y` y comprobar X < Y.
+        let marker = "tokens estimados: ";
+        let pos = text.find(marker).unwrap() + marker.len();
+        let rest = &text[pos..];
+        let (est_str, tail) = rest.split_once(" / archivo completo: ").unwrap();
+        let (full_str, _) = tail.split_once(' ').unwrap();
+        let est: usize = est_str.parse().unwrap();
+        let full: usize = full_str.parse().unwrap();
+        assert!(
+            est < full,
+            "expected slice tokens ({est}) < full tokens ({full})"
+        );
+    }
+
+    #[test]
+    fn run_cranelift_captures_stdout_in_text_and_json() {
+        let dir = temp_dir("cl_stdout");
+        let _dir_guard = TempDirCleanup(dir.clone());
+        let prog = dir.join("io_prog.bld");
+        fs::write(
+            &prog,
+            r#"
+import "std/io.bld";
+
+fn main() uses(io) {
+    io::write_str("num=");
+    io::write_line_int(42);
+    io::write_line("done");
+}
+"#,
+        )
+        .unwrap();
+
+        let mut out_text = Vec::new();
+        let mut err_text = Vec::new();
+        let code_text = run(
+            &[
+                "run".to_string(),
+                prog.to_string_lossy().into_owned(),
+                "--backend=cranelift".to_string(),
+            ],
+            &mut out_text,
+            &mut err_text,
+        );
+        assert_eq!(
+            code_text,
+            0,
+            "stderr: {}",
+            String::from_utf8_lossy(&err_text)
+        );
+        assert_eq!(String::from_utf8(out_text).unwrap(), "num=42\ndone\n");
+
+        let mut out_json = Vec::new();
+        let mut err_json = Vec::new();
+        let code_json = run(
+            &[
+                "run".to_string(),
+                prog.to_string_lossy().into_owned(),
+                "--backend=cranelift".to_string(),
+                "--format=json".to_string(),
+            ],
+            &mut out_json,
+            &mut err_json,
+        );
+        assert_eq!(
+            code_json,
+            0,
+            "stderr: {}",
+            String::from_utf8_lossy(&err_json)
+        );
+        let json = String::from_utf8(out_json).unwrap();
+        assert!(json.contains("\"codegen\":\"cranelift\""), "json: {json}");
+        assert!(
+            json.contains("\"stdout\":\"num=42\\ndone\\n\""),
+            "json: {json}"
+        );
     }
 }

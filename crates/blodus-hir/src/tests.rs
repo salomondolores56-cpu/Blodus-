@@ -405,3 +405,41 @@ fn rejects_reassigning_immutable_for_loop_binding() {
         Some("compound_mutate_nested_for_var")
     );
 }
+
+#[test]
+fn io_builtins_require_io_effect_while_pure_builtins_need_none() {
+    let bad = r#"
+        fn bad_print(x: i64) uses(none) {
+            print_int(x);
+            print_str("hi");
+            println("line");
+            println_int(x);
+        }
+    "#;
+    let res_bad = parse_and_check("bad_io.bld", bad);
+    assert!(!res_bad.is_ok());
+    assert_eq!(res_bad.diagnostics.len(), 4);
+    assert!(res_bad.diagnostics.iter().all(|d| d.code == "E3001"));
+    assert!(res_bad
+        .diagnostics
+        .iter()
+        .all(|d| d.message.contains("'io'")));
+
+    let good = r#"
+        import "std/io.bld";
+
+        fn pure_helper(xs: read [i64]) -> i64 uses(none) {
+            return len(xs) + abs(-3) + min(1, 2) + max(3, 4);
+        }
+
+        fn good_print(xs: read [i64]) uses(io) {
+            let v = pure_helper(xs);
+            print_int(v);
+            print_str("ok");
+            println("done");
+            println_int(v);
+        }
+    "#;
+    let res_good = parse_and_check("good_io.bld", good);
+    assert!(res_good.is_ok(), "diagnósticos: {:?}", res_good.diagnostics);
+}

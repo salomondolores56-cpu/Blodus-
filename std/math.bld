@@ -1,0 +1,53 @@
+// Módulo estándar de matemáticas verificadas formalmente (`std/math.bld`).
+
+hot_module math {
+    fn abs(x: i64) -> i64
+        uses(none)
+        requires x > -9223372036854775807
+        ensures result >= 0
+        ensures (x >= 0 ==> result == x) && (x < 0 ==> result == -x)
+    {
+        if x < 0 {
+            return -x;
+        }
+        return x;
+    }
+
+    fn min(a: i64, b: i64) -> i64
+        uses(none)
+        ensures result <= a && result <= b
+        ensures result == a || result == b
+    {
+        if a <= b {
+            return a;
+        }
+        return b;
+    }
+
+    fn max(a: i64, b: i64) -> i64
+        uses(none)
+        ensures result >= a && result >= b
+        ensures result == a || result == b
+    {
+        if a >= b {
+            return a;
+        }
+        return b;
+    }
+
+    fn clamp(x: i64, lo: i64, hi: i64) -> i64
+        uses(none)
+        requires lo <= hi
+        ensures result >= lo && result <= hi
+        ensures (x < lo ==> result == lo) && (x > hi ==> result == hi)
+        ensures (x >= lo && x <= hi ==> result == x)
+    {
+        if x < lo {
+            return lo;
+        }
+        if x > hi {
+            return hi;
+        }
+        return x;
+    }
+}

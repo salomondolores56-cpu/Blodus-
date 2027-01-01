@@ -1112,3 +1112,75 @@ fn mutated_for_binding_in_raw_hir_fails_verification() {
         "se esperaba invariant_preservation, diags: {diags:?}"
     );
 }
+
+#[test]
+fn multiple_quantified_calls_on_array_literal_terminate_quickly() {
+    let src = r#"
+        fn find_first(arr: read [i64], target: i64) -> i64
+            uses(none)
+            ensures result == -1 || (0 <= result && result < len(arr) && arr[result] == target)
+            ensures result == -1 ==> forall k in 0..len(arr) => arr[k] != target
+        {
+            let mut i = 0;
+            while i < len(arr)
+                invariant 0 <= i && i <= len(arr)
+                invariant forall k in 0..i => arr[k] != target
+                decreases len(arr) - i
+            {
+                if arr[i] == target {
+                    return i;
+                }
+                i += 1;
+            }
+            return -1;
+        }
+
+        fn contains(arr: read [i64], target: i64) -> bool
+            uses(none)
+            ensures result == (exists k in 0..len(arr) => arr[k] == target)
+        {
+            for i in 0..len(arr)
+                invariant forall k in 0..i => arr[k] != target
+            {
+                if arr[i] == target {
+                    return true;
+                }
+            }
+            return false;
+        }
+
+        fn caller_many() -> i64
+            uses(none)
+            ensures result >= -1
+        {
+            let a = [7, 14, 21, 28, 35];
+            let p1 = find_first(a, 21);
+            let p2 = find_first(a, 99);
+            let c1 = contains(a, 21);
+            let c2 = contains(a, 99);
+            if c1 && !c2 && p2 == -1 {
+                return p1;
+            }
+            return -1;
+        }
+    "#;
+    let hir = build_hir("many_calls.bld", src);
+    let start = std::time::Instant::now();
+    let (status, _, diags) = builtin_verifier().verify_function(&hir, &NodeId::from("caller_many"));
+    let elapsed = start.elapsed();
+    assert!(
+        elapsed.as_secs_f64() < 1.0,
+        "tardó demasiado: {:?} (diags: {diags:?})",
+        elapsed
+    );
+    assert!(
+        matches!(status, NodeStatus::Verified | NodeStatus::Failed),
+        "status inesperado: {status:?}, diags: {diags:?}"
+    );
+    if status == NodeStatus::Failed {
+        assert!(
+            diags.iter().all(|d| d.code == "E4002"),
+            "si falla por presupuesto DNF debe emitir E4002, no falso error: {diags:?}"
+        );
+    }
+}

@@ -24,6 +24,7 @@ impl Token {
 #[derive(Debug, Clone, PartialEq)]
 pub enum TokenKind {
     // Palabras clave
+    Import,
     Fn,
     Type,
     Struct,

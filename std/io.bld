@@ -1,0 +1,19 @@
+// Módulo estándar de E/S por pantalla con efecto explícito `uses(io)` (`std/io.bld`).
+
+hot_module io {
+    fn write_int(x: i64) uses(io) {
+        print_int(x);
+    }
+
+    fn write_line_int(x: i64) uses(io) {
+        println_int(x);
+    }
+
+    fn write_str(s: str) uses(io) {
+        print_str(s);
+    }
+
+    fn write_line(s: str) uses(io) {
+        println(s);
+    }
+}

@@ -129,10 +129,29 @@ impl ModuleTree {
     }
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum ParamKind {
+    Value(Option<AccessMode>),
+    Slice(AccessMode),
+    Str(AccessMode),
+}
+
+impl ParamKind {
+    fn from_type_expr(ty: &TypeExpr) -> Self {
+        if ty.slice_elem().is_some() {
+            Self::Slice(ty.access.unwrap_or(AccessMode::Read))
+        } else if ty.name == "str" {
+            Self::Str(ty.access.unwrap_or(AccessMode::Read))
+        } else {
+            Self::Value(ty.access)
+        }
+    }
+}
+
 struct ModuleInfo {
     implicit_enums: BTreeMap<String, BTreeSet<String>>,
     non_copy_types: BTreeSet<String>,
-    fn_param_modes: BTreeMap<NodeId, Vec<Option<AccessMode>>>,
+    fn_param_kinds: BTreeMap<NodeId, Vec<ParamKind>>,
     uses_max: bool,
     uses_min: bool,
 }
@@ -140,7 +159,7 @@ struct ModuleInfo {
 impl ModuleInfo {
     fn analyze(module: &HirModule) -> Self {
         let mut declared_names = BTreeSet::new();
-        let mut fn_param_modes = BTreeMap::new();
+        let mut fn_param_kinds = BTreeMap::new();
 
         for id in &module.order {
             let Some(node) = module.get(id) else {
@@ -161,8 +180,12 @@ impl ModuleInfo {
                     declared_names.insert(node.id.as_str().to_string());
                 }
                 HirNodeKind::Function(f) => {
-                    let modes = f.params.iter().map(|p| p.ty.access).collect();
-                    fn_param_modes.insert(id.clone(), modes);
+                    let kinds = f
+                        .params
+                        .iter()
+                        .map(|p| ParamKind::from_type_expr(&p.ty))
+                        .collect();
+                    fn_param_kinds.insert(id.clone(), kinds);
                 }
                 HirNodeKind::System(_) => {}
             }
@@ -233,16 +256,16 @@ impl ModuleInfo {
         Self {
             implicit_enums,
             non_copy_types,
-            fn_param_modes,
+            fn_param_kinds,
             uses_max,
             uses_min,
         }
     }
 
     fn is_copy_fields(&self, fields: &[Field]) -> bool {
-        fields
-            .iter()
-            .all(|f| !self.non_copy_types.contains(&f.ty.name))
+        fields.iter().all(|f| {
+            f.ty.access != Some(AccessMode::Write) && !self.non_copy_types.contains(&f.ty.name)
+        })
     }
 }
 
@@ -375,7 +398,10 @@ fn scan_block(
                 }
             }
             HirStmtKind::While {
-                condition, body, ..
+                condition,
+                invariants,
+                decreases,
+                body,
             } => {
                 scan_expr(
                     module,
@@ -387,6 +413,30 @@ fn scan_block(
                     uses_max,
                     uses_min,
                 );
+                for inv in invariants {
+                    scan_expr(
+                        module,
+                        caller_mod,
+                        inv,
+                        declared_names,
+                        enums,
+                        false,
+                        uses_max,
+                        uses_min,
+                    );
+                }
+                if let Some(dec) = decreases {
+                    scan_expr(
+                        module,
+                        caller_mod,
+                        dec,
+                        declared_names,
+                        enums,
+                        false,
+                        uses_max,
+                        uses_min,
+                    );
+                }
                 scan_block(
                     module,
                     caller_mod,
@@ -398,7 +448,12 @@ fn scan_block(
                 );
             }
             HirStmtKind::For {
-                start, end, body, ..
+                start,
+                end,
+                invariants,
+                decreases,
+                body,
+                ..
             } => {
                 scan_expr(
                     module,
@@ -420,6 +475,30 @@ fn scan_block(
                     uses_max,
                     uses_min,
                 );
+                for inv in invariants {
+                    scan_expr(
+                        module,
+                        caller_mod,
+                        inv,
+                        declared_names,
+                        enums,
+                        false,
+                        uses_max,
+                        uses_min,
+                    );
+                }
+                if let Some(dec) = decreases {
+                    scan_expr(
+                        module,
+                        caller_mod,
+                        dec,
+                        declared_names,
+                        enums,
+                        false,
+                        uses_max,
+                        uses_min,
+                    );
+                }
                 scan_block(
                     module,
                     caller_mod,
@@ -745,7 +824,7 @@ impl<'a> EmitCtx<'a> {
                     let _ = writeln!(out, "{pad}/// where {}", format_ast_expr(refinement));
                 }
             }
-            let _ = writeln!(out, "{pad}pub {}: {},", f.name, f.ty.name);
+            let _ = writeln!(out, "{pad}pub {}: {},", f.name, format_field_type(&f.ty));
         }
     }
 
@@ -811,7 +890,7 @@ impl<'a> EmitCtx<'a> {
         let ret = func
             .return_type
             .as_ref()
-            .map(|t| format!(" -> {}", format_type_expr(t)))
+            .map(|t| format!(" -> {}", format_return_type(t, &func.params)))
             .unwrap_or_default();
 
         let _ = writeln!(
@@ -821,16 +900,7 @@ impl<'a> EmitCtx<'a> {
             params.join(", ")
         );
 
-        let mut scope = Scope {
-            caller_mod,
-            param_modes: func
-                .params
-                .iter()
-                .map(|p| (p.name.clone(), p.ty.access))
-                .collect(),
-            query_slices: BTreeMap::new(),
-            active_loop_binding: None,
-        };
+        let mut scope = Scope::from_params(caller_mod, &func.params, BTreeMap::new());
         self.emit_block_stmts(&func.body, indent + 1, &mut scope, out)?;
         let _ = writeln!(out, "{pad}}}");
         Ok(())
@@ -865,16 +935,7 @@ impl<'a> EmitCtx<'a> {
 
         let _ = writeln!(out, "{pad}pub fn {}({}) {{", sys.name, params.join(", "));
 
-        let mut scope = Scope {
-            caller_mod,
-            param_modes: sys
-                .params
-                .iter()
-                .map(|p| (p.name.clone(), p.ty.access))
-                .collect(),
-            query_slices,
-            active_loop_binding: None,
-        };
+        let mut scope = Scope::from_params(caller_mod, &sys.params, query_slices);
         self.emit_block_stmts(&sys.body, indent + 1, &mut scope, out)?;
         let _ = writeln!(out, "{pad}}}");
         Ok(())
@@ -893,6 +954,54 @@ impl<'a> EmitCtx<'a> {
         Ok(())
     }
 
+    fn emit_loop_comments(
+        &self,
+        invariants: &[HirExpr],
+        decreases: Option<&HirExpr>,
+        pad: &str,
+        out: &mut String,
+    ) {
+        if !self.opts.include_proof_comments {
+            return;
+        }
+        for inv in invariants {
+            let _ = writeln!(out, "{pad}/// invariant: {}", format_hir_expr(inv));
+        }
+        if let Some(dec) = decreases {
+            let _ = writeln!(out, "{pad}/// decreases: {}", format_hir_expr(dec));
+        }
+    }
+
+    fn emit_slice_init(
+        &self,
+        value: &HirExpr,
+        target_mode: AccessMode,
+        scope: &Scope<'_>,
+    ) -> Result<String, CodegenError> {
+        let base = self.emit_expr(value, scope, 0)?;
+        match &value.kind {
+            HirExprKind::ArrayLit(_) => Ok(match target_mode {
+                AccessMode::Read => format!("&{base}"),
+                AccessMode::Write => format!("&mut {base}"),
+            }),
+            HirExprKind::Ident(src) => {
+                if scope.slice_vars.contains(src) {
+                    let current = scope.param_modes.get(src).copied().flatten();
+                    Ok(match (target_mode, current) {
+                        (AccessMode::Read, Some(AccessMode::Write)) => format!("&*{base}"),
+                        _ => base,
+                    })
+                } else {
+                    Ok(match target_mode {
+                        AccessMode::Read => format!("&{base}"),
+                        AccessMode::Write => format!("&mut {base}"),
+                    })
+                }
+            }
+            _ => Ok(base),
+        }
+    }
+
     fn emit_stmt(
         &self,
         stmt: &HirStmt,
@@ -909,14 +1018,83 @@ impl<'a> EmitCtx<'a> {
                 value,
             } => {
                 let mut_kw = if *mutable { "mut " } else { "" };
-                let ty_ann = ty
+                let slice_mode = ty
                     .as_ref()
-                    .map(|t| format!(": {}", format_type_expr(t)))
-                    .unwrap_or_default();
-                let val_str = self.emit_expr(value, scope, 0)?;
-                scope
-                    .param_modes
-                    .insert(name.clone(), ty.as_ref().and_then(|t| t.access));
+                    .filter(|t| t.slice_elem().is_some())
+                    .map(|t| match t.access {
+                        Some(AccessMode::Write) => AccessMode::Write,
+                        Some(AccessMode::Read) => AccessMode::Read,
+                        None => {
+                            if *mutable {
+                                AccessMode::Write
+                            } else {
+                                AccessMode::Read
+                            }
+                        }
+                    });
+
+                let ty_ann = match (ty.as_ref(), slice_mode) {
+                    (Some(t), Some(mode)) => {
+                        let elem = t.slice_elem().expect("slice_elem checked");
+                        format!(": {}", format_slice_type(elem, mode))
+                    }
+                    (Some(t), None) => format!(": {}", format_type_expr(t)),
+                    (None, _) => String::new(),
+                };
+
+                let val_str = if let Some(mode) = slice_mode {
+                    self.emit_slice_init(value, mode, scope)?
+                } else {
+                    self.emit_expr(value, scope, 0)?
+                };
+
+                if let Some(t) = ty {
+                    if let Some(mode) = slice_mode {
+                        scope.slice_vars.insert(name.clone());
+                        scope.str_vars.remove(name);
+                        scope.param_modes.insert(name.clone(), Some(mode));
+                    } else if t.name == "str" {
+                        scope.str_vars.insert(name.clone());
+                        scope.slice_vars.remove(name);
+                        scope
+                            .param_modes
+                            .insert(name.clone(), Some(t.access.unwrap_or(AccessMode::Read)));
+                    } else {
+                        scope.slice_vars.remove(name);
+                        scope.str_vars.remove(name);
+                        scope.param_modes.insert(name.clone(), t.access);
+                    }
+                } else {
+                    match &value.kind {
+                        HirExprKind::Ident(src) => {
+                            if scope.slice_vars.contains(src) {
+                                scope.slice_vars.insert(name.clone());
+                            } else {
+                                scope.slice_vars.remove(name);
+                            }
+                            if scope.str_vars.contains(src) {
+                                scope.str_vars.insert(name.clone());
+                            } else {
+                                scope.str_vars.remove(name);
+                            }
+                            let mode = scope.param_modes.get(src).copied().flatten();
+                            scope.param_modes.insert(name.clone(), mode);
+                        }
+                        HirExprKind::StringLit(_) => {
+                            scope.slice_vars.remove(name);
+                            scope.str_vars.insert(name.clone());
+                            scope
+                                .param_modes
+                                .insert(name.clone(), Some(AccessMode::Read));
+                        }
+                        _ => {
+                            scope.slice_vars.remove(name);
+                            scope.str_vars.remove(name);
+                            scope.param_modes.insert(name.clone(), None);
+                        }
+                    }
+                }
+
                 let _ = writeln!(out, "{pad}let {mut_kw}{name}{ty_ann} = {val_str};");
             }
             HirStmtKind::Assign { target, value } => {
@@ -931,7 +1109,8 @@ impl<'a> EmitCtx<'a> {
             } => {
                 let cond = self.emit_if_condition(condition, scope)?;
                 let _ = writeln!(out, "{pad}if {cond} {{");
-                self.emit_block_stmts(then_branch, indent + 1, scope, out)?;
+                let mut then_scope = scope.clone();
+                self.emit_block_stmts(then_branch, indent + 1, &mut then_scope, out)?;
                 if let Some(els) = else_branch {
                     if els.stmts.len() == 1 {
                         if let HirStmtKind::If { .. } = &els.stmts[0].kind {
@@ -941,14 +1120,42 @@ impl<'a> EmitCtx<'a> {
                         }
                     }
                     let _ = writeln!(out, "{pad}}} else {{");
-                    self.emit_block_stmts(els, indent + 1, scope, out)?;
+                    let mut else_scope = scope.clone();
+                    self.emit_block_stmts(els, indent + 1, &mut else_scope, out)?;
                 }
                 let _ = writeln!(out, "{pad}}}");
             }
-            HirStmtKind::While { .. } | HirStmtKind::For { .. } => {
-                return Err(CodegenError::Unsupported(
-                    "bucles while/for: pendiente Hito C".to_string(),
-                ));
+            HirStmtKind::While {
+                condition,
+                invariants,
+                decreases,
+                body,
+            } => {
+                self.emit_loop_comments(invariants, decreases.as_ref(), &pad, out);
+                let cond = self.emit_if_condition(condition, scope)?;
+                let _ = writeln!(out, "{pad}while {cond} {{");
+                let mut loop_scope = scope.clone();
+                self.emit_block_stmts(body, indent + 1, &mut loop_scope, out)?;
+                let _ = writeln!(out, "{pad}}}");
+            }
+            HirStmtKind::For {
+                binding,
+                start,
+                end,
+                invariants,
+                decreases,
+                body,
+            } => {
+                self.emit_loop_comments(invariants, decreases.as_ref(), &pad, out);
+                let start_str = self.emit_expr(start, scope, 0)?;
+                let end_str = self.emit_expr(end, scope, 0)?;
+                let _ = writeln!(out, "{pad}for {binding} in ({start_str})..({end_str}) {{");
+                let mut loop_scope = scope.clone();
+                loop_scope.slice_vars.remove(binding);
+                loop_scope.str_vars.remove(binding);
+                loop_scope.param_modes.insert(binding.clone(), None);
+                self.emit_block_stmts(body, indent + 1, &mut loop_scope, out)?;
+                let _ = writeln!(out, "{pad}}}");
             }
             HirStmtKind::ParallelFor {
                 binding,
@@ -970,9 +1177,9 @@ impl<'a> EmitCtx<'a> {
                 }
                 let _ = writeln!(out, "{pad}let __blodus_len = {len_expr};");
                 let _ = writeln!(out, "{pad}for __blodus_idx in 0..__blodus_len {{");
-                let prev = scope.active_loop_binding.replace(binding.clone());
-                self.emit_block_stmts(body, indent + 1, scope, out)?;
-                scope.active_loop_binding = prev;
+                let mut loop_scope = scope.clone();
+                loop_scope.active_loop_binding = Some(binding.clone());
+                self.emit_block_stmts(body, indent + 1, &mut loop_scope, out)?;
                 let _ = writeln!(out, "{pad}}}");
             }
             HirStmtKind::Return(Some(expr)) => {
@@ -1006,7 +1213,8 @@ impl<'a> EmitCtx<'a> {
         {
             let cond = self.emit_if_condition(condition, scope)?;
             let _ = writeln!(out, "if {cond} {{");
-            self.emit_block_stmts(then_branch, indent + 1, scope, out)?;
+            let mut then_scope = scope.clone();
+            self.emit_block_stmts(then_branch, indent + 1, &mut then_scope, out)?;
             if let Some(els) = else_branch {
                 if els.stmts.len() == 1 {
                     if let HirStmtKind::If { .. } = &els.stmts[0].kind {
@@ -1015,7 +1223,8 @@ impl<'a> EmitCtx<'a> {
                     }
                 }
                 let _ = writeln!(out, "{pad}}} else {{");
-                self.emit_block_stmts(els, indent + 1, scope, out)?;
+                let mut else_scope = scope.clone();
+                self.emit_block_stmts(els, indent + 1, &mut else_scope, out)?;
             }
             let _ = writeln!(out, "{pad}}}");
         }
@@ -1113,29 +1322,59 @@ impl<'a> EmitCtx<'a> {
                             let a = self.emit_expr(&args[0], scope, 0)?;
                             return Ok(format!("({a}).abs()"));
                         }
+                        if name == "len" && args.len() == 1 {
+                            let arr = self.emit_expr(&args[0], scope, 8)?;
+                            return Ok(format!("({arr}.len() as i64)"));
+                        }
+                        if name == "print_int" && args.len() == 1 {
+                            let x = self.emit_expr(&args[0], scope, 0)?;
+                            return Ok(format!("print!(\"{{}}\", ({x}) as i64)"));
+                        }
+                        if name == "println_int" && args.len() == 1 {
+                            let x = self.emit_expr(&args[0], scope, 0)?;
+                            return Ok(format!("println!(\"{{}}\", ({x}) as i64)"));
+                        }
+                        if name == "print_str" && args.len() == 1 {
+                            let s = self.emit_expr(&args[0], scope, 0)?;
+                            return Ok(format!("print!(\"{{}}\", {s})"));
+                        }
+                        if name == "println" && args.len() == 1 {
+                            let s = self.emit_expr(&args[0], scope, 0)?;
+                            return Ok(format!("println!(\"{{}}\", {s})"));
+                        }
+                        if name == "println" && args.is_empty() {
+                            return Ok("println!()".to_string());
+                        }
                     }
                 }
 
-                let param_modes = resolved
+                let param_kinds = resolved
                     .as_ref()
-                    .and_then(|id| self.info.fn_param_modes.get(id));
+                    .and_then(|id| self.info.fn_param_kinds.get(id));
                 let callee_str = self.emit_expr(callee, scope, 8)?;
                 let mut rendered_args = Vec::with_capacity(args.len());
                 for (i, arg) in args.iter().enumerate() {
-                    let expected = param_modes
-                        .and_then(|modes| modes.get(i))
-                        .copied()
-                        .flatten();
+                    let expected = param_kinds.and_then(|kinds| kinds.get(i)).copied();
                     let arg_str = self.emit_call_arg(arg, expected, scope)?;
                     rendered_args.push(arg_str);
                 }
                 Ok(format!("{callee_str}({})", rendered_args.join(", ")))
             }
-            HirExprKind::ArrayLit(_) | HirExprKind::Index { .. } | HirExprKind::Range { .. } => {
-                Err(CodegenError::Unsupported(
-                    "arrays/indexación/rangos: pendiente Hito C".to_string(),
-                ))
+            HirExprKind::ArrayLit(elems) => {
+                let mut items = Vec::with_capacity(elems.len());
+                for elem in elems {
+                    items.push(self.emit_expr(elem, scope, 0)?);
+                }
+                Ok(format!("[{}]", items.join(", ")))
             }
+            HirExprKind::Index { object, index } => {
+                let obj = self.emit_expr(object, scope, 8)?;
+                let idx = self.emit_expr(index, scope, 0)?;
+                Ok(format!("{obj}[({idx}) as usize]"))
+            }
+            HirExprKind::Range { .. } => Err(CodegenError::Unsupported(
+                "rangos solo están permitidos en bucles 'for' y cuantificadores".to_string(),
+            )),
             HirExprKind::Quantifier { .. } => Err(CodegenError::Unsupported(
                 "cuantificadores lógicos solo están permitidos en contratos".to_string(),
             )),
@@ -1145,43 +1384,144 @@ impl<'a> EmitCtx<'a> {
     fn emit_call_arg(
         &self,
         arg: &HirExpr,
-        expected: Option<AccessMode>,
+        expected: Option<ParamKind>,
         scope: &Scope<'_>,
     ) -> Result<String, CodegenError> {
         let base = self.emit_expr(arg, scope, 0)?;
-        let Some(mode) = expected else {
+        let Some(kind) = expected else {
             return Ok(base);
         };
-        if let HirExprKind::Ident(name) = &arg.kind {
-            let current = scope.param_modes.get(name).copied().flatten();
-            return Ok(match (mode, current) {
-                (AccessMode::Read, Some(AccessMode::Read))
-                | (AccessMode::Write, Some(AccessMode::Write)) => base,
-                (AccessMode::Read, Some(AccessMode::Write)) => format!("&*{base}"),
-                (AccessMode::Read, None) => format!("&{base}"),
-                (AccessMode::Write, _) => format!("&mut {base}"),
-            });
+        match kind {
+            ParamKind::Value(None) => Ok(base),
+            ParamKind::Value(Some(mode)) => {
+                if let HirExprKind::Ident(name) = &arg.kind {
+                    let current = scope.param_modes.get(name).copied().flatten();
+                    return Ok(match (mode, current) {
+                        (AccessMode::Read, Some(AccessMode::Read))
+                        | (AccessMode::Write, Some(AccessMode::Write)) => base,
+                        (AccessMode::Read, Some(AccessMode::Write)) => format!("&*{base}"),
+                        (AccessMode::Read, None) => format!("&{base}"),
+                        (AccessMode::Write, _) => format!("&mut {base}"),
+                    });
+                }
+                Ok(match mode {
+                    AccessMode::Read => format!("&{base}"),
+                    AccessMode::Write => format!("&mut {base}"),
+                })
+            }
+            ParamKind::Slice(mode) => {
+                if let HirExprKind::Ident(name) = &arg.kind {
+                    if scope.slice_vars.contains(name) {
+                        let current = scope.param_modes.get(name).copied().flatten();
+                        return Ok(match (mode, current) {
+                            (AccessMode::Read, Some(AccessMode::Write)) => format!("&*{base}"),
+                            _ => base,
+                        });
+                    }
+                    return Ok(match mode {
+                        AccessMode::Read => format!("&{base}"),
+                        AccessMode::Write => format!("&mut {base}"),
+                    });
+                }
+                Ok(match mode {
+                    AccessMode::Read => format!("&{base}"),
+                    AccessMode::Write => format!("&mut {base}"),
+                })
+            }
+            ParamKind::Str(_) => Ok(base),
         }
-        Ok(match mode {
-            AccessMode::Read => format!("&{base}"),
-            AccessMode::Write => format!("&mut {base}"),
-        })
     }
 }
 
+#[derive(Clone)]
 struct Scope<'a> {
     caller_mod: Option<&'a str>,
     param_modes: BTreeMap<String, Option<AccessMode>>,
+    slice_vars: BTreeSet<String>,
+    str_vars: BTreeSet<String>,
     query_slices: BTreeMap<String, String>,
     active_loop_binding: Option<String>,
 }
 
+impl<'a> Scope<'a> {
+    fn from_params(
+        caller_mod: Option<&'a str>,
+        params: &[blodus_ast::Param],
+        query_slices: BTreeMap<String, String>,
+    ) -> Self {
+        let mut param_modes = BTreeMap::new();
+        let mut slice_vars = BTreeSet::new();
+        let mut str_vars = BTreeSet::new();
+        for p in params {
+            if p.ty.slice_elem().is_some() {
+                slice_vars.insert(p.name.clone());
+                param_modes.insert(
+                    p.name.clone(),
+                    Some(p.ty.access.unwrap_or(AccessMode::Read)),
+                );
+            } else if p.ty.name == "str" {
+                str_vars.insert(p.name.clone());
+                param_modes.insert(
+                    p.name.clone(),
+                    Some(p.ty.access.unwrap_or(AccessMode::Read)),
+                );
+            } else {
+                param_modes.insert(p.name.clone(), p.ty.access);
+            }
+        }
+        Self {
+            caller_mod,
+            param_modes,
+            slice_vars,
+            str_vars,
+            query_slices,
+            active_loop_binding: None,
+        }
+    }
+}
+
+fn format_slice_type(elem: &TypeExpr, mode: AccessMode) -> String {
+    let elem_str = format_type_expr(elem);
+    match mode {
+        AccessMode::Write => format!("&mut [{elem_str}]"),
+        AccessMode::Read => format!("&[{elem_str}]"),
+    }
+}
+
 fn format_type_expr(ty: &TypeExpr) -> String {
+    if let Some(elem) = ty.slice_elem() {
+        return format_slice_type(elem, ty.access.unwrap_or(AccessMode::Read));
+    }
+    if ty.name == "str" {
+        return match ty.access {
+            Some(AccessMode::Write) => "&mut str".to_string(),
+            None | Some(AccessMode::Read) => "&str".to_string(),
+        };
+    }
     match ty.access {
         Some(AccessMode::Read) => format!("&{}", ty.name),
         Some(AccessMode::Write) => format!("&mut {}", ty.name),
         None => ty.name.clone(),
     }
+}
+
+fn format_field_type(ty: &TypeExpr) -> String {
+    if ty.slice_elem().is_none() && ty.name == "str" {
+        return "&'static str".to_string();
+    }
+    format_type_expr(ty)
+}
+
+fn format_return_type(ty: &TypeExpr, params: &[blodus_ast::Param]) -> String {
+    if ty.slice_elem().is_none() && ty.name == "str" {
+        let has_ref_param = params
+            .iter()
+            .any(|p| p.ty.access.is_some() || p.ty.slice_elem().is_some() || p.ty.name == "str");
+        if !has_ref_param {
+            return "&'static str".to_string();
+        }
+    }
+    format_type_expr(ty)
 }
 
 fn format_float(v: f64) -> Result<String, CodegenError> {

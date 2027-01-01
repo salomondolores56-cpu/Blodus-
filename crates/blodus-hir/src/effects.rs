@@ -292,6 +292,22 @@ fn check_expr(
                         );
                     }
                 }
+            } else if let HirExprKind::Ident(name) = &callee.kind {
+                if is_io_builtin(name) && !caller_effects.contains("io") {
+                    let message = format!(
+                        "'{caller_id}' declara {} pero invoca al builtin de E/S '{name}' que requiere 'io'",
+                        caller_effects.canonical_string()
+                    );
+                    diagnostics.push(
+                        Diagnostic::error(
+                            DiagnosticPhase::Hir,
+                            "E3001",
+                            expr.span.clone(),
+                            message,
+                        )
+                        .with_node_id(caller_id.as_str()),
+                    );
+                }
             }
 
             check_expr(
@@ -424,6 +440,10 @@ fn check_expr(
         | HirExprKind::Ident(_)
         | HirExprKind::Path(_) => {}
     }
+}
+
+fn is_io_builtin(name: &str) -> bool {
+    matches!(name, "print_int" | "print_str" | "println" | "println_int")
 }
 
 fn node_effects<'a>(module: &'a HirModule, id: &NodeId) -> Option<&'a EffectSet> {

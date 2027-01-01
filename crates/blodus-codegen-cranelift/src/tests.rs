@@ -8,8 +8,8 @@ use blodus_hir::{lower_and_check, HirModule};
 use blodus_parser::parse;
 
 use crate::{
-    emit_object, run_main_jit, CompileMode, CraneliftError, JitProgram, JitValue, ObjectKind,
-    CRATE_NAME,
+    build_executable, emit_object, object_file_extension, run_main_jit, run_main_jit_with_stdout,
+    CompileMode, CraneliftError, JitProgram, JitValue, ObjectKind, CRATE_NAME,
 };
 
 static TEMP_COUNTER: AtomicU64 = AtomicU64::new(0);
@@ -70,6 +70,20 @@ fn run_with_rust_backend(hir: &HirModule, label: &str) -> String {
         String::from_utf8_lossy(&output.stderr)
     );
     String::from_utf8_lossy(&output.stdout).trim().to_string()
+}
+
+fn run_with_cranelift_aot(hir: &HirModule, label: &str) -> std::process::Output {
+    let obj = TempArtifact::new(label, &format!(".{}", object_file_extension()));
+    let bin = TempArtifact::new(label, std::env::consts::EXE_SUFFIX);
+    build_executable(hir, obj.path(), bin.path())
+        .unwrap_or_else(|e| panic!("build_executable falló para {label}: {e}"));
+    Command::new(bin.path())
+        .output()
+        .unwrap_or_else(|e| panic!("no se pudo ejecutar binario AOT {label}: {e}"))
+}
+
+fn normalize_newlines(s: &str) -> String {
+    s.replace("\r\n", "\n")
 }
 
 #[test]
@@ -441,4 +455,348 @@ fn add(a: i32, b: i32) -> i32 uses(none) {
     );
     let bytes = emit_object(&hir, ObjectKind::Library).expect("emit_object");
     assert!(!bytes.is_empty(), "expected non-empty native object bytes");
+}
+
+#[test]
+fn while_and_for_loops_including_empty_ranges_and_early_return() {
+    let hir = build_hir(
+        "loops.bld",
+        r#"
+fn sum_while(n: i64) -> i64 uses(none) {
+    let mut i = 0;
+    let mut acc = 0;
+    while i < n {
+        acc += i;
+        i += 1;
+    }
+    return acc;
+}
+
+fn sum_for(start: i64, end: i64) -> i64 uses(none) {
+    let mut acc: i64 = 0;
+    for i in start..end {
+        acc += i;
+    }
+    return acc;
+}
+
+fn early_return_loop(limit: i64) -> i64 uses(none) {
+    for i in 0..100 {
+        if i == limit {
+            return i * 10;
+        }
+    }
+    return -1;
+}
+
+fn eval_end_once() -> i64 uses(none) {
+    let mut n: i64 = 4;
+    let mut count: i64 = 0;
+    for i in 0..n {
+        n = 0;
+        count += 1;
+    }
+    return count;
+}
+
+fn main() -> i64 uses(none) {
+    return sum_while(6)
+        + sum_for(3, 7)
+        + sum_for(5, 5)
+        + sum_for(10, 2)
+        + early_return_loop(4)
+        + eval_end_once();
+}
+"#,
+    );
+
+    // sum_while(6) = 15
+    // sum_for(3, 7) = 3 + 4 + 5 + 6 = 18
+    // sum_for(5, 5) = 0 (empty)
+    // sum_for(10, 2) = 0 (start > end -> 0 iterations)
+    // early_return_loop(4) = 40
+    // eval_end_once() = 4
+    // total = 77
+    let jit = JitProgram::compile(&hir, CompileMode::Program).expect("compile jit");
+    assert_eq!(
+        jit.call("sum_for", &[5, 5]).unwrap(),
+        Some(JitValue::Int(0))
+    );
+    assert_eq!(
+        jit.call("sum_for", &[10, 2]).unwrap(),
+        Some(JitValue::Int(0))
+    );
+    assert_eq!(jit.run_main().unwrap(), Some(JitValue::Int(77)));
+
+    let aot_out = run_with_cranelift_aot(&hir, "loops_aot");
+    assert!(aot_out.status.success());
+    assert_eq!(
+        normalize_newlines(&String::from_utf8_lossy(&aot_out.stdout)).trim(),
+        "77"
+    );
+}
+
+#[test]
+fn arrays_slices_read_write_len_and_unannotated_inference() {
+    let hir = build_hir(
+        "arrays.bld",
+        r#"
+fn sum_slice(arr: read [i64]) -> i64 uses(none) {
+    let mut acc = 0;
+    for i in 0..len(arr) {
+        acc += arr[i];
+    }
+    return acc;
+}
+
+fn find_first(arr: read [i64], target: i64) -> i64 uses(none) {
+    let mut i = 0;
+    while i < len(arr) {
+        if arr[i] == target {
+            return i;
+        }
+        i += 1;
+    }
+    return -1;
+}
+
+fn bump_at(arr: write [i64], idx: i64, delta: i64) uses(none) {
+    arr[idx] += delta;
+}
+
+fn sum_i32_slice(arr: [i32]) -> i32 uses(none) {
+    let mut s: i32 = 0;
+    let n = len(arr);
+    let mut i: i64 = 0;
+    while i < n {
+        s += arr[i];
+        i += 1;
+    }
+    return s;
+}
+
+fn main() -> i64 uses(none) {
+    let mut a = [10, 20, 30, 40];
+    a[1] = 25;
+    bump_at(a, 2, 5);
+    let s1 = sum_slice(a);
+    let s2 = sum_slice([1, 2, 3]);
+    let idx = find_first(a, 35);
+    let b: [i32] = [4, 5, 6];
+    let s3 = sum_i32_slice(b);
+    let mut u = 0;
+    if s3 == 15 {
+        u = 1;
+    }
+    return s1 + s2 + idx + u;
+}
+"#,
+    );
+
+    // a becomes [10, 25, 35, 40] -> s1 = 110
+    // s2 = 6, idx = 2, u = 1 -> total = 119
+    assert_eq!(run_main_jit(&hir).unwrap(), Some(JitValue::Int(119)));
+
+    let aot_out = run_with_cranelift_aot(&hir, "arrays_aot");
+    assert!(aot_out.status.success());
+    assert_eq!(
+        normalize_newlines(&String::from_utf8_lossy(&aot_out.stdout)).trim(),
+        "119"
+    );
+}
+
+#[test]
+fn strings_and_screen_io_match_between_jit_and_aot() {
+    let hir = build_hir(
+        "screen_io.bld",
+        r#"
+fn greet(label: str, n: i32) uses(io) {
+    print_str(label);
+    print_str(": ");
+    println_int(n);
+}
+
+fn main() uses(io) {
+    let s: str = "Hola, Blodus!";
+    println(s);
+    println("");
+    println();
+    greet("valor", -42);
+    print_int(0);
+    print_str(" | ");
+    let min_i64: i64 = -9223372036854775807 - 1;
+    println_int(min_i64);
+    let utf8_msg = "ñáéíóú";
+    println(utf8_msg);
+}
+"#,
+    );
+
+    let expected_stdout = "Hola, Blodus!\n\n\nvalor: -42\n0 | -9223372036854775808\nñáéíóú\n";
+
+    let (ret1, jit_stdout1) = run_main_jit_with_stdout(&hir).expect("jit with stdout 1");
+    assert_eq!(ret1, None);
+    assert_eq!(jit_stdout1, expected_stdout);
+
+    // Verificar que no haya fuga de buffer entre ejecuciones consecutivas ni en `run_main`.
+    let jit = JitProgram::compile(&hir, CompileMode::Program).expect("compile jit");
+    assert_eq!(jit.run_main().unwrap(), None);
+    let (ret2, jit_stdout2) = jit.run_main_with_stdout().expect("jit with stdout 2");
+    assert_eq!(ret2, None);
+    assert_eq!(jit_stdout2, expected_stdout);
+
+    let aot_out = run_with_cranelift_aot(&hir, "screen_io_aot");
+    assert!(
+        aot_out.status.success(),
+        "AOT failed: stderr={}",
+        String::from_utf8_lossy(&aot_out.stderr)
+    );
+    let aot_stdout = normalize_newlines(&String::from_utf8_lossy(&aot_out.stdout));
+    assert_eq!(aot_stdout, expected_stdout);
+}
+
+#[test]
+fn module_qualified_calls_resolve_cleanly_alongside_builtins() {
+    let hir = build_hir(
+        "qualified_calls.bld",
+        r#"
+hot_module math {
+    fn abs(x: i64) -> i64 uses(none) {
+        if x < 0 { return -x; }
+        return x;
+    }
+    fn clamp(x: i64, lo: i64, hi: i64) -> i64 uses(none) {
+        return min(max(x, lo), hi);
+    }
+}
+
+hot_module array {
+    fn sum(arr: read [i64]) -> i64 uses(none) {
+        let mut acc: i64 = 0;
+        for i in 0..len(arr) {
+            acc += arr[i];
+        }
+        return acc;
+    }
+}
+
+hot_module io {
+    fn write_line(msg: str) uses(io) {
+        println(msg);
+    }
+    fn write_line_int(v: i64) uses(io) {
+        println_int(v);
+    }
+}
+
+fn main() -> i64 uses(io) {
+    let xs = [1, 2, 3, 4];
+    let total = array::sum(xs);
+    let clamped = math::clamp(math::abs(-15), 0, 10);
+    let b = abs(-3) + min(4, 9) + max(2, 5);
+    io::write_line("ok");
+    io::write_line_int(total + clamped + b);
+    return total + clamped + b;
+}
+"#,
+    );
+
+    // total = 10, clamped = 10, b = 3 + 4 + 5 = 12 -> 32
+    let (val, stdout) = run_main_jit_with_stdout(&hir).expect("jit qualified");
+    assert_eq!(val, Some(JitValue::Int(32)));
+    assert_eq!(stdout, "ok\n32\n");
+
+    let aot_out = run_with_cranelift_aot(&hir, "qualified_aot");
+    assert!(aot_out.status.success());
+    // AOT ejecuta los `io::write_*` y además `define_c_entry_point` imprime el retorno (`32`).
+    assert_eq!(
+        normalize_newlines(&String::from_utf8_lossy(&aot_out.stdout)),
+        "ok\n32\n32\n"
+    );
+}
+
+#[test]
+fn rejects_unsupported_returns_and_immutable_slice_writes() {
+    let ret_str_hir = build_hir(
+        "ret_str.bld",
+        r#"
+fn f() -> str uses(none) { return "hola"; }
+"#,
+    );
+    assert!(matches!(
+        JitProgram::compile(&ret_str_hir, CompileMode::Library),
+        Err(CraneliftError::Unsupported(_))
+    ));
+
+    let ret_slice_hir = build_hir(
+        "ret_slice.bld",
+        r#"
+fn f() -> [i64] uses(none) { return [1, 2]; }
+"#,
+    );
+    assert!(matches!(
+        JitProgram::compile(&ret_slice_hir, CompileMode::Library),
+        Err(CraneliftError::Unsupported(_))
+    ));
+
+    let immut_local_slice = build_hir(
+        "immut_slice.bld",
+        r#"
+fn f() -> i64 uses(none) {
+    let a = [1, 2, 3];
+    a[0] = 9;
+    return a[0];
+}
+"#,
+    );
+    assert!(matches!(
+        JitProgram::compile(&immut_local_slice, CompileMode::Library),
+        Err(CraneliftError::Type(_))
+    ));
+
+    let read_param_slice = build_hir(
+        "read_slice.bld",
+        r#"
+fn f(a: read [i64]) uses(none) {
+    a[0] = 9;
+}
+"#,
+    );
+    assert!(matches!(
+        JitProgram::compile(&read_param_slice, CompileMode::Library),
+        Err(CraneliftError::Type(_))
+    ));
+}
+
+#[test]
+fn out_of_bounds_slice_access_traps_in_aot_subprocess() {
+    let oob_high_hir = build_hir(
+        "oob_high.bld",
+        r#"
+fn main() -> i64 uses(none) {
+    let a = [10, 20, 30];
+    return a[3];
+}
+"#,
+    );
+    let out_high = run_with_cranelift_aot(&oob_high_hir, "oob_high");
+    assert!(
+        !out_high.status.success(),
+        "expected OOB high access to trap abnormally"
+    );
+
+    let oob_neg_hir = build_hir(
+        "oob_neg.bld",
+        r#"
+fn main() -> i64 uses(none) {
+    let a = [10, 20, 30];
+    return a[-1];
+}
+"#,
+    );
+    let out_neg = run_with_cranelift_aot(&oob_neg_hir, "oob_neg");
+    assert!(
+        !out_neg.status.success(),
+        "expected negative OOB access to trap abnormally"
+    );
 }

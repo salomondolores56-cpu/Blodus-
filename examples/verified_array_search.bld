@@ -1,0 +1,66 @@
+// Búsqueda y verificación sobre arrays/slices con cuantificadores `forall` y `exists`.
+
+fn find_first(arr: read [i64], target: i64) -> i64
+    uses(none)
+    ensures result == -1 || (0 <= result && result < len(arr) && arr[result] == target)
+    ensures result == -1 ==> forall k in 0..len(arr) => arr[k] != target
+{
+    let mut i: i64 = 0;
+    while i < len(arr)
+        invariant 0 <= i && i <= len(arr)
+        invariant forall k in 0..i => arr[k] != target
+        decreases len(arr) - i
+    {
+        if arr[i] == target {
+            return i;
+        }
+        i += 1;
+    }
+    return -1;
+}
+
+fn contains(arr: read [i64], target: i64) -> bool
+    uses(none)
+    ensures result == (exists k in 0..len(arr) => arr[k] == target)
+{
+    for i in 0..len(arr)
+        invariant forall k in 0..i => arr[k] != target
+    {
+        if arr[i] == target {
+            return true;
+        }
+    }
+    return false;
+}
+
+fn search_score(arr: read [i64], target: i64) -> i64
+    uses(none)
+    requires len(arr) <= 1000000
+    ensures result >= -1 && result <= 10000000
+{
+    let idx = find_first(arr, target);
+    if idx >= 0 {
+        return idx * 10 + 1;
+    }
+    return -1;
+}
+
+fn check_membership(arr: read [i64], a: i64, b: i64) -> i64
+    uses(none)
+    ensures result >= 0 && result <= 10
+{
+    if contains(arr, a) && !contains(arr, b) {
+        return 10;
+    }
+    return 0;
+}
+
+fn main() -> i64
+    uses(none)
+{
+    let data = [7, 14, 21];
+    let hit = search_score(data, 21);
+    let miss = search_score(data, 99);
+    let bonus = check_membership(data, 14, 42);
+    return hit + miss + bonus;
+}

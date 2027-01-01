@@ -2,9 +2,43 @@
 
 use crate::span::Span;
 
+/// Destino de una declaración `import`.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum ImportTarget {
+    /// Ruta de archivo entre comillas, p. ej. `import "std/math.bld";`.
+    Path(String),
+    /// Ruta modular separada por `::`, p. ej. `import std::math;`.
+    Module(Vec<String>),
+}
+
+/// Declaración de importación de nivel superior (`import ...;`).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ImportDecl {
+    pub target: ImportTarget,
+    pub alias: Option<String>,
+    pub span: Span,
+}
+
+impl ImportDecl {
+    /// Convierte el destino de importación a una ruta relativa estándar `.bld`.
+    pub fn to_file_path(&self) -> String {
+        match &self.target {
+            ImportTarget::Path(path) => path.clone(),
+            ImportTarget::Module(segments) => {
+                if segments.is_empty() {
+                    String::new()
+                } else {
+                    format!("{}.bld", segments.join("/"))
+                }
+            }
+        }
+    }
+}
+
 /// Raíz de un programa Blodus.
 #[derive(Debug, Clone, PartialEq)]
 pub struct Program {
+    pub imports: Vec<ImportDecl>,
     pub items: Vec<Item>,
 }
 

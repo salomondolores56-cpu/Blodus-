@@ -1,0 +1,49 @@
+// Demostración de la librería estándar verificada (`std/math`, `std/array`, `std/io`).
+
+import "std/math.bld";
+import std::array;
+import "std/io.bld";
+
+fn normalize_score(raw: i64) -> i64
+    uses(none)
+    requires raw > -9223372036854775807
+    ensures result >= 0 && result <= 10
+{
+    let magnitude = math::abs(raw);
+    let lo = math::min(0, 5);
+    let hi = math::max(8, 10);
+    return math::clamp(magnitude, lo, hi);
+}
+
+fn compute_total(scores: read [i64], target: i64) -> i64
+    uses(none)
+    requires len(scores) <= 1000000
+    requires forall k in 0..len(scores) => scores[k] >= -1000000 && scores[k] <= 1000000
+{
+    let total = array::sum(scores);
+    let idx = array::find_first(scores, target);
+    return total + idx;
+}
+
+fn has_bonus(scores: read [i64], target: i64) -> i64
+    uses(none)
+    ensures result == 0 || result == 100
+{
+    if array::contains(scores, target) {
+        return 100;
+    }
+    return 0;
+}
+
+fn main() -> i64 uses(io) {
+    let scores = [10, 20, 30, 40];
+    let total_and_idx = compute_total(scores, 30);
+    let bonus = has_bonus(scores, 30);
+    let clamped = normalize_score(-15);
+    let summary = total_and_idx + bonus + clamped;
+
+    io::write_line("Blodus v0.2.0 stdlib showcase");
+    io::write_str("summary=");
+    io::write_line_int(summary);
+    return summary;
+}

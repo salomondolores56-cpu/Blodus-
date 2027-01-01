@@ -467,3 +467,112 @@ fn main() -> i64 uses(io) {
     // a = 0, b = 26, c = 13 -> 39
     assert_program_equivalence("hot_module_agg_equiv", src, Some(JitValue::Int(39)), "39\n");
 }
+
+#[test]
+fn arena_sret_str_slice_struct_enum_and_early_return_across_jit_aot_and_rust() {
+    let src = r#"
+struct Summary {
+    title: str,
+    values: [i64],
+}
+
+enum Reply {
+    None,
+    Text(str),
+    Items([i64]),
+    Full(Summary),
+}
+
+fn build_text(a: Arena, left: str, right: str) -> str uses(alloc) {
+    let c = arena_clone_str(a, left);
+    return arena_concat_str(a, c, right);
+}
+
+fn build_seq(a: Arena, n: i64, base: i64) -> [i64] uses(alloc) {
+    let mut xs = arena_alloc_array(a, n, base);
+    for i in 0..n {
+        xs[i] = base + i * 3;
+    }
+    return xs;
+}
+
+fn build_summary(outer: Arena, early: bool, name: str) -> Summary uses(alloc) {
+    arena tmp(16) {
+        let scratch_s = arena_concat_str(tmp, "scratch:", name);
+        let scratch_a = arena_alloc_array(tmp, 10, 2);
+        if early && len(scratch_s) > 0 && scratch_a[9] == 2 {
+            let t = arena_concat_str(outer, name, "-fast");
+            let v = build_seq(outer, 5, 10);
+            return Summary { title: t, values: v };
+        }
+    }
+    let t2 = build_text(outer, name, "-full");
+    let v2 = build_seq(outer, 4, 1);
+    return Summary { title: t2, values: v2 };
+}
+
+fn make_reply(a: Arena, kind: i64) -> Reply uses(alloc) {
+    return match kind {
+        0 => Reply::None,
+        1 => Reply::Text(arena_concat_str(a, "hi-", "blodus")),
+        2 => Reply::Items(build_seq(a, 3, 7)),
+        _ => Reply::Full(build_summary(a, true, "node")),
+    };
+}
+
+fn sum_slice(xs: read [i64]) -> i64 uses(none) {
+    let mut acc: i64 = 0;
+    for i in 0..len(xs) {
+        acc += xs[i];
+    }
+    return acc;
+}
+
+fn main() -> i64 uses(io, alloc) {
+    let mut total: i64 = 0;
+    arena a {
+        let s1 = build_summary(a, false, "job");
+        println(s1.title);
+        total += sum_slice(s1.values);
+
+        for k in 0..4 {
+            let r = make_reply(a, k);
+            match r {
+                Reply::None => println("none"),
+                Reply::Text(msg) => println(msg),
+                Reply::Items(xs) => {
+                    let s = sum_slice(xs);
+                    println_int(s);
+                    total += s;
+                }
+                Reply::Full(sum) => {
+                    println(sum.title);
+                    let s = sum_slice(sum.values);
+                    println_int(s);
+                    total += s;
+                }
+            }
+        }
+    }
+    arena small(8) {
+        // Grow past 8 bytes across multiple chunks.
+        let big = arena_alloc_array(small, 32, 3);
+        let msg = arena_concat_str(small, "grow:", "ok");
+        println(msg);
+        total += sum_slice(big);
+    }
+    return total;
+}
+"#;
+    // s1.values: [1, 4, 7, 10] -> 22
+    // k=2 Items: [7, 10, 13] -> 30
+    // k=3 Full: [10, 13, 16, 19, 22] -> 80
+    // small big: 32 * 3 = 96
+    // total = 22 + 30 + 80 + 96 = 228
+    assert_program_equivalence(
+        "arena_sret_equiv",
+        src,
+        Some(JitValue::Int(228)),
+        "job-full\nnone\nhi-blodus\n30\nnode-fast\n80\ngrow:ok\n",
+    );
+}

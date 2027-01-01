@@ -693,3 +693,81 @@ fn export_slice_includes_struct_and_enum_used_in_signature_and_body() {
         "Unrelated se filtró en slice:\n{deps_text}"
     );
 }
+
+#[test]
+fn arena_block_traverses_type_refs_and_invalidates_hash_on_change() {
+    let v1 = r#"
+        struct Item { v: i64 }
+
+        fn build(cap: i64) -> i64 uses(alloc) {
+            arena a(cap) {
+                let p = Item { v: 7 };
+                let arr = arena_alloc_array(a, 2, p.v);
+                return arr[0];
+            }
+        }
+    "#;
+    let v2_cap = r#"
+        struct Item { v: i64 }
+
+        fn build(cap: i64) -> i64 uses(alloc) {
+            arena a(cap + 16) {
+                let p = Item { v: 7 };
+                let arr = arena_alloc_array(a, 2, p.v);
+                return arr[0];
+            }
+        }
+    "#;
+
+    let mut smg = SemanticGraph::in_memory();
+    let _ = smg.compute_diff(&build_hir("arena_smg.bld", v1));
+    let build_id = NodeId::from("build");
+    assert!(
+        smg.semantic_deps()
+            .deps_of(&build_id)
+            .contains(&NodeId::from("Item")),
+        "deps de build deben incluir Item usado dentro de arena: {:?}",
+        smg.semantic_deps().deps_of(&build_id)
+    );
+    let h1 = smg.current_hash(&build_id).unwrap();
+
+    let rep2 = smg.compute_diff_report(&build_hir("arena_smg.bld", v2_cap));
+    assert!(rep2.body_changed.contains(&build_id));
+    assert_ne!(smg.current_hash(&build_id).unwrap(), h1);
+}
+
+#[test]
+fn contract_type_refs_included_in_deps_and_slice() {
+    let src = r#"
+        enum Status { Ok, Err }
+        struct Cfg { limit: i64 }
+
+        fn check_status(x: i64) -> i64
+            uses(none)
+            requires Status::Ok == Status::Ok
+            ensures result == (Cfg { limit: x }).limit
+        {
+            return x;
+        }
+    "#;
+
+    let mut smg = SemanticGraph::in_memory();
+    smg.register_source("contract_refs.bld", src);
+    let _ = smg.compute_diff(&build_hir("contract_refs.bld", src));
+
+    let fn_id = NodeId::from("check_status");
+    let deps = smg.semantic_deps().deps_of(&fn_id);
+    assert!(
+        deps.contains(&NodeId::from("Status")),
+        "deps deben incluir Status referenciado en requires: {deps:?}"
+    );
+    assert!(
+        deps.contains(&NodeId::from("Cfg")),
+        "deps deben incluir Cfg referenciado en ensures: {deps:?}"
+    );
+
+    let slice = smg.export_slice(&fn_id).unwrap();
+    let deps_text = slice.dependency_contracts.join("\n");
+    assert!(deps_text.contains("enum Status"), "{deps_text}");
+    assert!(deps_text.contains("struct Cfg"), "{deps_text}");
+}

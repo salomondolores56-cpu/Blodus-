@@ -67,6 +67,72 @@ fn append_str_from_raw(ptr: *const u8, len: i64, newline: bool) {
     });
 }
 
+struct JitArena {
+    chunks: Vec<Vec<u64>>,
+    default_words: usize,
+    used_words: usize,
+}
+
+pub(crate) extern "C" fn blodus_rt_arena_new(initial_cap: i64) -> *mut u8 {
+    let cap_bytes = if initial_cap <= 0 {
+        4096usize
+    } else {
+        (initial_cap as usize).saturating_add(7) & !7
+    };
+    let default_words = (cap_bytes / 8).max(1);
+    let mut first_chunk = Vec::new();
+    if first_chunk.try_reserve_exact(default_words).is_err() {
+        return std::ptr::null_mut();
+    }
+    first_chunk.resize(default_words, 0);
+    let arena = Box::new(JitArena {
+        chunks: vec![first_chunk],
+        default_words,
+        used_words: 0,
+    });
+    Box::into_raw(arena) as *mut u8
+}
+
+pub(crate) extern "C" fn blodus_rt_arena_alloc(arena: *mut u8, size: i64) -> *mut u8 {
+    if arena.is_null() || size < 0 {
+        return std::ptr::null_mut();
+    }
+    let words = ((size as usize).saturating_add(7) / 8).max(1);
+    // SAFETY: `arena` es un puntero válido retornado por `blodus_rt_arena_new` que
+    // permanece vivo y exclusivo en el hilo de ejecución JIT hasta `blodus_rt_arena_free`.
+    let arena_ref = unsafe { &mut *(arena as *mut JitArena) };
+    if let Some(cur) = arena_ref.chunks.last_mut() {
+        if let Some(new_used) = arena_ref.used_words.checked_add(words) {
+            if new_used <= cur.len() {
+                // SAFETY: `arena_ref.used_words < cur.len()` y la reserva no supera `cur.len()`.
+                let ptr = unsafe { cur.as_mut_ptr().add(arena_ref.used_words) } as *mut u8;
+                arena_ref.used_words = new_used;
+                return ptr;
+            }
+        }
+    }
+    let next_words = arena_ref.default_words.max(words);
+    let mut next_chunk = Vec::new();
+    if next_chunk.try_reserve_exact(next_words).is_err() {
+        return std::ptr::null_mut();
+    }
+    next_chunk.resize(next_words, 0);
+    let ptr = next_chunk.as_mut_ptr() as *mut u8;
+    arena_ref.chunks.push(next_chunk);
+    arena_ref.used_words = words;
+    ptr
+}
+
+pub(crate) extern "C" fn blodus_rt_arena_free(arena: *mut u8) {
+    if !arena.is_null() {
+        // SAFETY: `arena` fue creado mediante `Box::into_raw` en `blodus_rt_arena_new`
+        // y se libera exactamente una vez al salir del bloque `arena` o en `return`.
+        unsafe {
+            drop(Box::from_raw(arena as *mut JitArena));
+        }
+    }
+}
+
 /// Valor escalar devuelto por una función ejecutada en `JitProgram`.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum JitValue {
@@ -267,7 +333,11 @@ fn define_trampoline(
     decl: &DeclaredFn,
 ) -> Result<Option<(cranelift_module::FuncId, usize)>, CraneliftError> {
     if decl.sig.ret.as_ref().is_some_and(|t| !t.is_scalar())
-        || decl.sig.params.iter().any(IrTy::is_aggregate)
+        || decl
+            .sig
+            .params
+            .iter()
+            .any(|p| p.is_aggregate() || matches!(p, IrTy::Arena))
     {
         return Ok(None);
     }
@@ -329,8 +399,8 @@ fn define_trampoline(
                     call_args.push(coerced_ptr);
                     call_args.push(loaded_len);
                 }
-                IrTy::Struct(_) | IrTy::Enum(_) => {
-                    unreachable!("los parámetros agregados omiten el trampolín directo")
+                IrTy::Struct(_) | IrTy::Enum(_) | IrTy::Arena => {
+                    unreachable!("los parámetros agregados o Arena omiten el trampolín directo")
                 }
             }
         }

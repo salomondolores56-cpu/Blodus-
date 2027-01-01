@@ -1,0 +1,97 @@
+// Demostración de struct mutable, enum con payloads y match exhaustivo (expresión y sentencia).
+
+import std::io;
+
+enum Mode {
+    Idle,
+    Active,
+}
+
+struct Config {
+    scale: i64,
+    offset: i64,
+}
+
+enum Event {
+    Reset,
+    Tick(i64),
+    Move(i64, i64),
+    Configure(Config),
+}
+
+struct Machine {
+    mode: Mode,
+    x: i64,
+    y: i64,
+    score: i64,
+}
+
+fn describe_mode(mode: Mode) -> str uses(none) {
+    return match mode {
+        Mode::Idle => "idle",
+        Mode::Active => "active",
+    };
+}
+
+fn apply_event(m: write Machine, ev: Event) uses(io) {
+    // Forma de sentencia `match`
+    match ev {
+        Event::Reset => {
+            m.mode = Mode::Idle;
+            m.x = 0;
+            m.y = 0;
+            m.score = 0;
+            io::write_line("event:reset");
+        }
+        Event::Tick(points) => {
+            m.mode = Mode::Active;
+            // Forma de expresión `match`
+            let mult = match m.mode {
+                Mode::Idle => 1,
+                Mode::Active => 2,
+            };
+            m.score += points * mult;
+            io::write_str("event:tick score=");
+            io::write_line_int(m.score);
+        }
+        Event::Move(dx, dy) => {
+            m.mode = Mode::Active;
+            m.x += dx;
+            m.y += dy;
+            m.score += dx + dy;
+            io::write_str("event:move pos=");
+            io::write_line_int(m.x * 100 + m.y);
+        }
+        Event::Configure(cfg) => {
+            m.score = m.score * cfg.scale + cfg.offset;
+            io::write_str("event:configure score=");
+            io::write_line_int(m.score);
+        }
+    }
+}
+
+fn main() -> i64 uses(io) {
+    let mut machine = Machine {
+        mode: Mode::Idle,
+        x: 0,
+        y: 0,
+        score: 0,
+    };
+
+    io::write_str("init=");
+    io::write_line(describe_mode(machine.mode));
+
+    apply_event(machine, Event::Tick(5));
+    apply_event(machine, Event::Move(3, 4));
+    apply_event(machine, Event::Configure(Config { scale: 2, offset: 7 }));
+    apply_event(machine, Event::Tick(4));
+
+    let final_state = machine.score + machine.x + machine.y;
+    io::write_str("mode=");
+    io::write_line(describe_mode(machine.mode));
+    io::write_str("final=");
+    io::write_line_int(final_state);
+
+    apply_event(machine, Event::Reset);
+    return final_state;
+}

@@ -404,6 +404,11 @@ pub enum HirStmtKind {
         iterable: String,
         body: HirBlock,
     },
+    Arena {
+        name: String,
+        capacity: Option<HirExpr>,
+        body: HirBlock,
+    },
     Return(Option<HirExpr>),
     Expr(HirExpr),
 }
@@ -664,6 +669,19 @@ fn write_stmt(stmt: &HirStmt, out: &mut String) {
             body,
         } => {
             let _ = write!(out, "pfor({binding}:{iterable})");
+            write_block(body, out);
+        }
+        HirStmtKind::Arena {
+            name,
+            capacity,
+            body,
+        } => {
+            let _ = write!(out, "arena:{name}");
+            if let Some(cap) = capacity {
+                out.push('(');
+                write_hir_expr(cap, out);
+                out.push(')');
+            }
             write_block(body, out);
         }
         HirStmtKind::Return(expr) => {

@@ -614,3 +614,203 @@ fn stdlib_context_slice_bench() {
         "[BENCH] stdlib_showcase slice (compute_total): slice_tokens={slice_tokens}, full_tokens={full_tokens}, reduction={reduction_pct:.2}%"
     );
 }
+
+fn assert_example_check_verify_and_backend_parity(file_name: &str, expected_trimmed: &str) {
+    let bld = examples_dir().join(file_name);
+    let bld_str = bld.to_str().expect("utf-8 bld path");
+
+    let check_out = Command::new(blodusc_bin())
+        .args(["check", bld_str, "--format=json"])
+        .output()
+        .expect("run blodusc check");
+    assert!(
+        check_out.status.success(),
+        "{file_name} check failed: stderr={}",
+        String::from_utf8_lossy(&check_out.stderr)
+    );
+    let check_json = String::from_utf8_lossy(&check_out.stdout);
+    assert!(
+        check_json.contains("\"status\":\"ok\""),
+        "{file_name} check json: {check_json}"
+    );
+    assert!(
+        check_json.contains("\"failed\":0"),
+        "{file_name} check json: {check_json}"
+    );
+
+    let verify_out = Command::new(blodusc_bin())
+        .args(["verify", bld_str, "--format=json"])
+        .output()
+        .expect("run blodusc verify");
+    assert!(
+        verify_out.status.success(),
+        "{file_name} verify failed: stderr={}",
+        String::from_utf8_lossy(&verify_out.stderr)
+    );
+    let verify_json = String::from_utf8_lossy(&verify_out.stdout);
+    assert!(
+        verify_json.contains("\"status\":\"ok\""),
+        "{file_name} verify json: {verify_json}"
+    );
+    assert!(
+        verify_json.contains("\"failed\":0"),
+        "{file_name} verify json: {verify_json}"
+    );
+
+    bench_backend_pair(file_name, expected_trimmed);
+}
+
+#[test]
+fn structs_enums_match_e2e_parity() {
+    assert_example_check_verify_and_backend_parity(
+        "structs_enums_match.bld",
+        "init=idle\nevent:tick score=10\nevent:move pos=304\nevent:configure score=41\nevent:tick score=49\nmode=active\nfinal=56\nevent:reset\n56",
+    );
+}
+
+#[test]
+fn arena_return_slice_e2e_parity() {
+    assert_example_check_verify_and_backend_parity(
+        "arena_return_slice.bld",
+        "arena:ready\nextra_sum=26\nreport=sensor-batch\nreport_sum=100\nchecksum=126\n126",
+    );
+}
+
+#[test]
+fn cli_reports_e3005_e3001_and_e3008_in_text_and_json() {
+    let dir = TempDirGuard::new("v030_diags");
+
+    // 1. E3005: non-exhaustive match listing missing variants
+    let e3005_path = dir.path().join("non_exhaustive.bld");
+    fs::write(
+        &e3005_path,
+        r#"
+enum Event {
+    Ping,
+    Value(i64),
+    Pair(i64, i64),
+}
+
+fn handle(ev: Event) -> i64 uses(none) {
+    return match ev {
+        Event::Ping => 0,
+    };
+}
+"#,
+    )
+    .expect("write non_exhaustive.bld");
+
+    for (cmd, backend) in [
+        ("check", None),
+        ("build", Some("--backend=rust")),
+        ("build", Some("--backend=cranelift")),
+    ] {
+        for format in ["--format=json", "--format=text"] {
+            let mut args = vec![cmd, e3005_path.to_str().unwrap(), format];
+            if let Some(b) = backend {
+                args.push(b);
+            }
+            let out = Command::new(blodusc_bin())
+                .args(&args)
+                .output()
+                .expect("run blodusc for E3005");
+            assert_eq!(out.status.code(), Some(1));
+            let stderr = String::from_utf8_lossy(&out.stderr);
+            assert!(stderr.contains("E3005"), "stderr: {stderr}");
+            assert!(stderr.contains("Event::Value"), "stderr: {stderr}");
+            assert!(stderr.contains("Event::Pair"), "stderr: {stderr}");
+            if format == "--format=json" {
+                assert!(stderr.contains("\"code\":\"E3005\""), "stderr: {stderr}");
+                assert!(
+                    stderr.contains("\"kind\":\"non_exhaustive_match\""),
+                    "stderr: {stderr}"
+                );
+            }
+        }
+    }
+
+    // 2. E3001: missing uses(alloc) for arena block / arena_* builtins
+    let e3001_path = dir.path().join("missing_alloc.bld");
+    fs::write(
+        &e3001_path,
+        r#"
+fn bad_alloc() -> i64 uses(none) {
+    arena a {
+        let xs = arena_alloc_array(a, 4, 1);
+        return xs[0];
+    }
+}
+"#,
+    )
+    .expect("write missing_alloc.bld");
+
+    for format in ["--format=json", "--format=text"] {
+        let out = Command::new(blodusc_bin())
+            .args(["check", e3001_path.to_str().unwrap(), format])
+            .output()
+            .expect("run blodusc for E3001");
+        assert_eq!(out.status.code(), Some(1));
+        let stderr = String::from_utf8_lossy(&out.stderr);
+        assert!(stderr.contains("E3001"), "stderr: {stderr}");
+        assert!(stderr.contains("alloc"), "stderr: {stderr}");
+        if format == "--format=json" {
+            assert!(stderr.contains("\"code\":\"E3001\""), "stderr: {stderr}");
+        }
+    }
+
+    // 3. E3008: dangling escape of local stack array and local arena
+    let e3008_stack_path = dir.path().join("escape_stack.bld");
+    fs::write(
+        &e3008_stack_path,
+        r#"
+fn bad_stack() -> [i64] uses(none) {
+    let arr = [1, 2, 3];
+    return arr;
+}
+"#,
+    )
+    .expect("write escape_stack.bld");
+
+    let e3008_arena_path = dir.path().join("escape_arena.bld");
+    fs::write(
+        &e3008_arena_path,
+        r#"
+fn bad_arena() -> str uses(alloc) {
+    arena a {
+        let s = arena_concat_str(a, "hi", "!");
+        return s;
+    }
+}
+"#,
+    )
+    .expect("write escape_arena.bld");
+
+    for path in [&e3008_stack_path, &e3008_arena_path] {
+        for (cmd, backend) in [
+            ("check", None),
+            ("run", Some("--backend=rust")),
+            ("run", Some("--backend=cranelift")),
+        ] {
+            for format in ["--format=json", "--format=text"] {
+                let mut args = vec![cmd, path.to_str().unwrap(), format];
+                if let Some(b) = backend {
+                    args.push(b);
+                }
+                let out = Command::new(blodusc_bin())
+                    .args(&args)
+                    .output()
+                    .expect("run blodusc for E3008");
+                assert_eq!(out.status.code(), Some(1));
+                let stderr = String::from_utf8_lossy(&out.stderr);
+                assert!(stderr.contains("E3008"), "stderr: {stderr}");
+                if format == "--format=json" {
+                    assert!(stderr.contains("\"code\":\"E3008\""), "stderr: {stderr}");
+                    assert!(
+                        stderr.contains("\"kind\":\"dangling_escape\""),
+                        "stderr: {stderr}"
+                    );
+                }
+            }
+        }
+    }
+}

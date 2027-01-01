@@ -255,6 +255,7 @@ impl Parser {
                 | TokenKind::For
                 | TokenKind::Parallel
                 | TokenKind::Match
+                | TokenKind::Arena
                 | TokenKind::Return
         )
     }
@@ -833,6 +834,7 @@ impl Parser {
                     span,
                 })
             }
+            TokenKind::Arena => self.parse_arena_stmt(),
             TokenKind::Return => self.parse_return_stmt(),
             _ => self.parse_assign_or_expr_stmt(),
         }
@@ -973,6 +975,28 @@ impl Parser {
             kind: StmtKind::ParallelFor {
                 binding,
                 iterable,
+                body,
+            },
+            span,
+        })
+    }
+
+    fn parse_arena_stmt(&mut self) -> Option<Stmt> {
+        let start = self.advance().span; // "arena"
+        let (name, _) = self.expect_ident("un nombre de arena")?;
+        let capacity = if self.match_kind(&TokenKind::LParen).is_some() {
+            let cap = self.parse_expr_no_struct()?;
+            self.expect(&TokenKind::RParen, "')'")?;
+            Some(cap)
+        } else {
+            None
+        };
+        let body = self.parse_block()?;
+        let span = start.merge(&body.span);
+        Some(Stmt {
+            kind: StmtKind::Arena {
+                name,
+                capacity,
                 body,
             },
             span,

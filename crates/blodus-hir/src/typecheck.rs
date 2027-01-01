@@ -22,6 +22,7 @@ enum Ty {
     Bool,
     Str,
     String,
+    Arena,
     Slice(Box<Ty>),
     Struct(NodeId),
     Enum(NodeId),
@@ -56,6 +57,7 @@ impl Ty {
             Ty::Bool => "bool".to_string(),
             Ty::Str => "str".to_string(),
             Ty::String => "String".to_string(),
+            Ty::Arena => "Arena".to_string(),
             Ty::Slice(elem) => format!("[{}]", elem.display_name()),
             Ty::Struct(id) | Ty::Enum(id) | Ty::Component(id) => id.as_str().to_string(),
             Ty::ImplicitEnum(name) => name.clone(),
@@ -516,6 +518,7 @@ impl<'a> TypeChecker<'a> {
             "bool" => return Ty::Bool,
             "str" => return Ty::Str,
             "String" => return Ty::String,
+            "Arena" => return Ty::Arena,
             _ => {}
         }
 
@@ -882,6 +885,30 @@ impl<'a> TypeChecker<'a> {
                 scope.pop();
                 false
             }
+            HirStmtKind::Arena {
+                name,
+                capacity,
+                body,
+            } => {
+                if let Some(cap) = capacity {
+                    let cap_ty = self.check_expr(fctx, scope, cap);
+                    if !cap_ty.is_integer() && !matches!(cap_ty, Ty::Unknown) {
+                        self.emit_e3007(
+                            fctx.fn_id,
+                            cap.span.clone(),
+                            format!(
+                                "La capacidad de 'arena {name}' debe ser entera, se encontró '{}'",
+                                cap_ty.display_name()
+                            ),
+                        );
+                    }
+                }
+                scope.push();
+                scope.insert(name.clone(), Ty::Arena, false);
+                let diverges = self.check_block(fctx, scope, body);
+                scope.pop();
+                diverges
+            }
             HirStmtKind::Return(opt_expr) => {
                 match (fctx.expected_ret, opt_expr) {
                     (None, None) => {}
@@ -1128,6 +1155,7 @@ impl<'a> TypeChecker<'a> {
                         let eq_allowed = match (&lt, &rt) {
                             (Ty::Struct(_), _) | (_, Ty::Struct(_)) => false,
                             (Ty::Slice(_), _) | (_, Ty::Slice(_)) => false,
+                            (Ty::Arena, _) | (_, Ty::Arena) => false,
                             (Ty::Enum(e1), Ty::Enum(e2)) if e1 == e2 => self.is_unit_only_enum(e1),
                             _ => self.unify_types(&lt, &rt).is_some(),
                         };
@@ -1737,6 +1765,126 @@ impl<'a> TypeChecker<'a> {
                     }
                     return Ty::Unit;
                 }
+                "arena_alloc_array" => {
+                    if arg_tys.len() != 3 {
+                        self.emit_e3007(
+                            fctx.fn_id,
+                            call_expr.span.clone(),
+                            format!(
+                                "'arena_alloc_array' espera exactamente 3 argumentos (arena, len, init), se encontraron {}",
+                                arg_tys.len()
+                            ),
+                        );
+                        return Ty::Slice(Box::new(Ty::Unknown));
+                    }
+                    if !matches!(arg_tys[0], Ty::Arena | Ty::Unknown) {
+                        self.emit_e3007(
+                            fctx.fn_id,
+                            args[0].span.clone(),
+                            format!(
+                                "El primer argumento de 'arena_alloc_array' debe ser 'Arena', se encontró '{}'",
+                                arg_tys[0].display_name()
+                            ),
+                        );
+                    }
+                    if !arg_tys[1].is_integer() && !matches!(arg_tys[1], Ty::Unknown) {
+                        self.emit_e3007(
+                            fctx.fn_id,
+                            args[1].span.clone(),
+                            format!(
+                                "La longitud en 'arena_alloc_array' debe ser entera, se encontró '{}'",
+                                arg_tys[1].display_name()
+                            ),
+                        );
+                    }
+                    let elem_ty = match &arg_tys[2] {
+                        Ty::IntLit => Ty::Int {
+                            signed: true,
+                            bits: 64,
+                        },
+                        Ty::FloatLit => Ty::Float(64),
+                        other => other.clone(),
+                    };
+                    return Ty::Slice(Box::new(elem_ty));
+                }
+                "arena_clone_str" => {
+                    if arg_tys.len() != 2 {
+                        self.emit_e3007(
+                            fctx.fn_id,
+                            call_expr.span.clone(),
+                            format!(
+                                "'arena_clone_str' espera exactamente 2 argumentos (arena, s), se encontraron {}",
+                                arg_tys.len()
+                            ),
+                        );
+                        return Ty::Str;
+                    }
+                    if !matches!(arg_tys[0], Ty::Arena | Ty::Unknown) {
+                        self.emit_e3007(
+                            fctx.fn_id,
+                            args[0].span.clone(),
+                            format!(
+                                "El primer argumento de 'arena_clone_str' debe ser 'Arena', se encontró '{}'",
+                                arg_tys[0].display_name()
+                            ),
+                        );
+                    }
+                    if !matches!(arg_tys[1], Ty::Str | Ty::Unknown) {
+                        self.emit_e3007(
+                            fctx.fn_id,
+                            args[1].span.clone(),
+                            format!(
+                                "El segundo argumento de 'arena_clone_str' debe ser 'str', se encontró '{}'",
+                                arg_tys[1].display_name()
+                            ),
+                        );
+                    }
+                    return Ty::Str;
+                }
+                "arena_concat_str" => {
+                    if arg_tys.len() != 3 {
+                        self.emit_e3007(
+                            fctx.fn_id,
+                            call_expr.span.clone(),
+                            format!(
+                                "'arena_concat_str' espera exactamente 3 argumentos (arena, s1, s2), se encontraron {}",
+                                arg_tys.len()
+                            ),
+                        );
+                        return Ty::Str;
+                    }
+                    if !matches!(arg_tys[0], Ty::Arena | Ty::Unknown) {
+                        self.emit_e3007(
+                            fctx.fn_id,
+                            args[0].span.clone(),
+                            format!(
+                                "El primer argumento de 'arena_concat_str' debe ser 'Arena', se encontró '{}'",
+                                arg_tys[0].display_name()
+                            ),
+                        );
+                    }
+                    if !matches!(arg_tys[1], Ty::Str | Ty::Unknown) {
+                        self.emit_e3007(
+                            fctx.fn_id,
+                            args[1].span.clone(),
+                            format!(
+                                "El segundo argumento de 'arena_concat_str' debe ser 'str', se encontró '{}'",
+                                arg_tys[1].display_name()
+                            ),
+                        );
+                    }
+                    if !matches!(arg_tys[2], Ty::Str | Ty::Unknown) {
+                        self.emit_e3007(
+                            fctx.fn_id,
+                            args[2].span.clone(),
+                            format!(
+                                "El tercer argumento de 'arena_concat_str' debe ser 'str', se encontró '{}'",
+                                arg_tys[2].display_name()
+                            ),
+                        );
+                    }
+                    return Ty::Str;
+                }
                 _ => {}
             }
         }
@@ -2058,6 +2206,7 @@ impl<'a> TypeChecker<'a> {
             (Ty::Bool, Ty::Bool) => true,
             (Ty::Str, Ty::Str) => true,
             (Ty::String, Ty::String) => true,
+            (Ty::Arena, Ty::Arena) => true,
             (Ty::Unit, Ty::Unit) => true,
             (Ty::Slice(e1), Ty::Slice(e2)) => self.is_assignable(e1, e2),
             (Ty::Struct(id1), Ty::Struct(id2)) => id1 == id2,

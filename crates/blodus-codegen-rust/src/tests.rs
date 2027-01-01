@@ -849,16 +849,16 @@ fn structs_and_enums_derive_copy_with_refs_and_omit_copy_for_string() {
             return acc;
         }
 
-        fn static_box() -> SliceBox
+        fn make_box(xs: read [i64]) -> SliceBox
             uses(none)
         {
-            return SliceBox { label: "ok", items: [1, 2, 3] };
+            return SliceBox { label: "ok", items: xs };
         }
 
         fn static_packet() -> Packet
             uses(none)
         {
-            return Packet::Batch([4, 5, 6]);
+            return Packet::Text("blodus");
         }
 
         fn inspect_packet(p: read Packet) -> i64
@@ -878,10 +878,10 @@ fn structs_and_enums_derive_copy_with_refs_and_omit_copy_for_string() {
         fn main()
             uses(io)
         {
-            let b = static_box();
+            let b = make_box([1, 2, 3]);
             let b_items = b.items;
-            let p1 = static_packet();
-            let p2 = Packet::Text("blodus");
+            let p1 = Packet::Batch([4, 5, 6]);
+            let p2 = static_packet();
             let p3 = Packet::Wrapped(Wrapper { inner: b, weight: 10 });
             let total = sum_slice(b_items)
                 + sum_slice(b.items)
@@ -927,8 +927,8 @@ fn structs_and_enums_derive_copy_with_refs_and_omit_copy_for_string() {
         "OwnedMsg contiene String y no debe derivar Copy ni <'a>:\n{rust_src}"
     );
     assert!(
-        rust_src.contains("pub fn static_box() -> SliceBox<'static>"),
-        "0 ref params retornando SliceBox debe usar 'static:\n{rust_src}"
+        rust_src.contains("pub fn make_box<'a>(xs: &'a [i64]) -> SliceBox<'a>"),
+        "make_box debe ligar xs con SliceBox<'a>:\n{rust_src}"
     );
     assert!(
         rust_src.contains("pub fn static_packet() -> Packet<'static>"),
@@ -1107,4 +1107,423 @@ fn hot_module_scoped_struct_enum_and_match_with_diverging_arm_execute() {
     let stdout = compile_and_run(&rust_src, "hot_mod_match_bin");
     // r1 = -1, r2 = (10 + 3) * 2 = 26 -> 25
     assert_eq!(stdout, "25");
+}
+
+fn assert_rustc_zero_warnings_and_run(rust_src: &str, label: &str) -> String {
+    let rs_file = TempArtifact::new(label, ".rs");
+    let bin = TempArtifact::new(label, std::env::consts::EXE_SUFFIX);
+    fs::write(rs_file.path(), rust_src).expect("write rs temp");
+    let compile = Command::new("rustc")
+        .arg("--edition")
+        .arg("2021")
+        .arg("-D")
+        .arg("warnings")
+        .arg("--crate-type")
+        .arg("bin")
+        .arg("-o")
+        .arg(bin.path())
+        .arg(rs_file.path())
+        .output()
+        .expect("run rustc");
+    assert!(
+        compile.status.success(),
+        "rustc -D warnings falló para {label}:\nstderr: {}\n--- fuente ---\n{rust_src}",
+        String::from_utf8_lossy(&compile.stderr)
+    );
+    let output = Command::new(bin.path())
+        .output()
+        .expect("execute compiled binary");
+    assert!(
+        output.status.success(),
+        "binario {label} terminó con error: {}\nstderr: {}",
+        output.status,
+        String::from_utf8_lossy(&output.stderr)
+    );
+    String::from_utf8_lossy(&output.stdout).trim().to_string()
+}
+
+fn assert_rustc_zero_warnings_lib(rust_src: &str, label: &str) {
+    let rs_file = TempArtifact::new(label, ".rs");
+    let lib = TempArtifact::new(label, ".rlib");
+    fs::write(rs_file.path(), rust_src).expect("write rs lib temp");
+    let compile = Command::new("rustc")
+        .arg("--edition")
+        .arg("2021")
+        .arg("-D")
+        .arg("warnings")
+        .arg("--crate-type")
+        .arg("lib")
+        .arg("-o")
+        .arg(lib.path())
+        .arg(rs_file.path())
+        .output()
+        .expect("run rustc lib");
+    assert!(
+        compile.status.success(),
+        "rustc -D warnings (lib) falló para {label}:\nstderr: {}\n--- fuente ---\n{rust_src}",
+        String::from_utf8_lossy(&compile.stderr)
+    );
+}
+
+#[test]
+fn non_arena_code_omits_blodus_arena_struct() {
+    let src = r#"
+        struct Point { x: i64, y: i64 }
+        fn add_pts(p: read Point) -> i64 uses(none) {
+            return p.x + p.y;
+        }
+    "#;
+    let hir = build_hir("no_arena.bld", src);
+    let rust_src = generate_rust(&hir).expect("generación");
+    assert!(!rust_src.contains("BlodusArena"));
+    assert!(!rust_src.contains("BlodusArenaState"));
+}
+
+#[test]
+fn arena_blocks_alloc_array_clone_concat_and_zero_warnings_execute() {
+    let src = r#"
+        fn bump_write(xs: write [i64]) uses(none) {
+            xs[0] += 5;
+        }
+
+        fn sum_read(xs: read [i64]) -> i64 uses(none) {
+            let mut acc: i64 = 0;
+            for i in 0..len(xs) {
+                acc += xs[i];
+            }
+            return acc;
+        }
+
+        fn main() uses(io, alloc) {
+            arena a {
+                let empty = arena_alloc_array(a, 0, 7);
+                let ro = arena_alloc_array(a, 3, 10);
+                let mut rw = arena_alloc_array(a, 3, 1);
+                rw[1] = 20;
+                bump_write(rw);
+
+                let s1 = arena_clone_str(a, "blo");
+                let s2 = arena_concat_str(a, s1, "dus");
+                let s_empty = arena_clone_str(a, "");
+                let s3 = arena_concat_str(a, s2, s_empty);
+                println(s3);
+
+                let total = len(empty) + sum_read(ro) + sum_read(rw);
+                println_int(total);
+            }
+
+            arena small(16) {
+                let c1 = arena_alloc_array(small, 4, 2);
+                let c2 = arena_alloc_array(small, 4, 3);
+                let s = arena_concat_str(small, "chunk_", "growth");
+                println(s);
+                println_int(sum_read(c1) + sum_read(c2));
+            }
+        }
+    "#;
+    let hir = build_hir("arena_basics.bld", src);
+    let rust_src = generate_rust(&hir).expect("generación arena_basics");
+
+    assert!(rust_src.contains("pub struct BlodusArena"));
+    assert!(rust_src.contains("chunks: Vec<Vec<u64>>"));
+    assert!(rust_src.contains("BlodusArena::new(4096)"));
+    assert!(rust_src.contains("BlodusArena::new(16)"));
+    assert!(rust_src.contains("a.alloc_array(0, 7)"));
+    assert!(rust_src.contains("a.alloc_array_mut(3, 1)"));
+    assert!(rust_src.contains("sum_read(&*rw)"));
+
+    let stdout = assert_rustc_zero_warnings_and_run(&rust_src, "arena_basics_bin");
+    let lines: Vec<&str> = stdout.lines().collect();
+    // ro = 30, rw = [6, 20, 1] -> 27; total = 57
+    // c1 = 8, c2 = 12 -> 20
+    assert_eq!(lines, vec!["blodus", "57", "chunk_growth", "20"]);
+}
+
+#[test]
+fn arena_helpers_return_str_slice_struct_enum_and_avoid_e0716_on_temp_slices() {
+    let src = r#"
+        struct Packet {
+            label: str,
+            items: [i64],
+        }
+
+        enum ResultBox {
+            Empty,
+            Pair(str, [i64]),
+            Pack(Packet),
+        }
+
+        fn sum_read(xs: read [i64]) -> i64 uses(none) {
+            let mut acc: i64 = 0;
+            for i in 0..len(xs) {
+                acc += xs[i];
+            }
+            return acc;
+        }
+
+        fn make_label(a: Arena, prefix: str) -> str uses(alloc) {
+            arena scratch {
+                let tmp = arena_concat_str(scratch, prefix, "_tmp");
+                return arena_clone_str(a, tmp);
+            }
+        }
+
+        fn make_from_temp_slice(a: write Arena, xs: read [i64]) -> [i64] uses(alloc) {
+            let mut out = arena_alloc_array(a, len(xs), xs[0]);
+            if len(xs) > 1 {
+                out[1] = xs[1] * 10;
+            }
+            return out;
+        }
+
+        fn make_packet(a: write Arena, tag: str, x: i64, y: i64) -> Packet uses(alloc) {
+            let lbl = make_label(a, tag);
+            let mut arr = arena_alloc_array(a, 2, x);
+            arr[1] = y * 10;
+            return Packet { label: lbl, items: arr };
+        }
+
+        fn make_enum(a: write Arena, flag: bool, tag: str) -> ResultBox uses(alloc) {
+            if flag {
+                let p = make_packet(a, tag, 3, 4);
+                return ResultBox::Pack(p);
+            }
+            let xs = arena_alloc_array(a, 2, 5);
+            let s = arena_concat_str(a, tag, "_pair");
+            return ResultBox::Pair(s, xs);
+        }
+
+        fn eval_box(rb: read ResultBox) -> i64 uses(none) {
+            return match rb {
+                ResultBox::Empty => 0,
+                ResultBox::Pair(s, xs) => len(s) + sum_read(xs),
+                ResultBox::Pack(p) => {
+                    let lbl = p.label;
+                    let its = p.items;
+                    return len(lbl) + sum_read(its);
+                }
+            };
+        }
+
+        fn run_test(x: i64, y: i64) -> i64 uses(io, alloc) {
+            arena a {
+                let r_temp = make_from_temp_slice(a, [x, y]);
+                let p = make_packet(a, "hi", x, y);
+                let e1 = make_enum(a, true, "ok");
+                let e2 = make_enum(a, false, "no");
+                println(p.label);
+                return sum_read(r_temp) + sum_read(p.items) + eval_box(e1) + eval_box(e2);
+            }
+        }
+
+        fn main() uses(io, alloc) {
+            println_int(run_test(2, 5));
+        }
+    "#;
+    let hir = build_hir("arena_helpers.bld", src);
+    let rust_src = generate_rust(&hir).expect("generación arena_helpers");
+
+    // Verificar que `xs` en `make_from_temp_slice` NO está atado a `'a` (evita E0716).
+    assert!(
+        rust_src.contains(
+            "pub fn make_from_temp_slice<'a>(a: &'a BlodusArena, xs: &[i64]) -> &'a [i64]"
+        ),
+        "firma esperada sin E0716:\n{rust_src}"
+    );
+    assert!(
+        rust_src.contains("pub fn make_label<'a>(a: &'a BlodusArena, prefix: &str) -> &'a str"),
+        "firma make_label:\n{rust_src}"
+    );
+    assert!(
+        rust_src.contains(
+            "pub fn make_packet<'a>(a: &'a BlodusArena, tag: &str, x: i64, y: i64) -> Packet<'a>"
+        ),
+        "firma make_packet:\n{rust_src}"
+    );
+    assert!(
+        rust_src.contains("return &*out;"),
+        "reborrow en return de &mut [i64]:\n{rust_src}"
+    );
+
+    assert_rustc_zero_warnings_lib(&rust_src, "arena_helpers_lib");
+    let stdout = assert_rustc_zero_warnings_and_run(&rust_src, "arena_helpers_bin");
+    // r_temp = [2, 50] -> 52
+    // p.items = [2, 50] -> 52, p.label = "hi_tmp" (len 6)
+    // e1 = Pack(Packet { label: "ok_tmp" (6), items: [3, 40] (43) }) -> 49
+    // e2 = Pair("no_pair" (7), [5, 5] (10)) -> 17
+    // total = 52 + 52 + 49 + 17 = 170
+    let lines: Vec<&str> = stdout.lines().collect();
+    assert_eq!(lines, vec!["hi_tmp", "170"]);
+}
+
+#[test]
+fn arena_early_return_and_hot_module_compile_zero_warnings_and_execute() {
+    let src = r#"
+        hot_module mem {
+            struct SliceHolder {
+                tag: str,
+                data: [i64],
+            }
+
+            fn build(a: write Arena, tag: str, count: i64) -> SliceHolder uses(alloc) {
+                let mut arr = arena_alloc_array(a, count, 1);
+                if count > 0 {
+                    arr[0] = 99;
+                }
+                let s = arena_clone_str(a, tag);
+                return SliceHolder { tag: s, data: arr };
+            }
+        }
+
+        fn early(limit: i64) -> i64 uses(alloc) {
+            arena a(64) {
+                let arr = arena_alloc_array(a, 5, 3);
+                let mut i = 0;
+                while i < len(arr) {
+                    if i == limit {
+                        return arr[i] + 100;
+                    }
+                    i += 1;
+                }
+                let h = mem::build(a, "done", 2);
+                return len(h.tag) + h.data[0] + h.data[1];
+            }
+        }
+
+        fn main() uses(io, alloc) {
+            print_int(early(2));
+            print_str("|");
+            println_int(early(99));
+        }
+    "#;
+    let hir = build_hir("arena_early.bld", src);
+    let rust_src = generate_rust(&hir).expect("generación arena_early");
+    assert_rustc_zero_warnings_lib(&rust_src, "arena_early_lib");
+    let stdout = assert_rustc_zero_warnings_and_run(&rust_src, "arena_early_bin");
+    // early(2): 3 + 100 = 103
+    // early(99): len("done")=4 + 99 + 1 = 104
+    assert_eq!(stdout, "103|104");
+}
+
+#[test]
+fn arena_alloc_array_with_ref_bearing_copy_types_executes_without_ub() {
+    let src = r#"
+        struct Box {
+            label: str,
+            score: i64,
+        }
+
+        fn main() uses(io, alloc) {
+            arena a {
+                let strs = arena_alloc_array(a, 3, "hi");
+                let mut strs_mut = arena_alloc_array(a, 2, "init");
+                strs_mut[1] = arena_clone_str(a, "mutated");
+
+                let b0 = Box { label: arena_clone_str(a, "ok"), score: 7 };
+                let boxes = arena_alloc_array(a, 3, b0);
+                let mut boxes_mut = arena_alloc_array(a, 2, b0);
+                boxes_mut[1] = Box { label: arena_clone_str(a, "updated"), score: 9 };
+
+                println(strs[2]);
+                println(strs_mut[1]);
+                println(boxes[2].label);
+                println(boxes_mut[1].label);
+                println_int(boxes[0].score + boxes_mut[1].score);
+            }
+        }
+    "#;
+    let hir = build_hir("arena_ref_array.bld", src);
+    let rust_src = generate_rust(&hir).expect("generación arena_ref_array");
+    assert!(
+        rust_src.contains("dst.add(i).write(init);"),
+        "alloc_array debe inicializar elementos vía ptr::write antes de construir el slice:\n{rust_src}"
+    );
+    assert_rustc_zero_warnings_lib(&rust_src, "arena_ref_array_lib");
+    let stdout = assert_rustc_zero_warnings_and_run(&rust_src, "arena_ref_array_bin");
+    let lines: Vec<&str> = stdout.lines().collect();
+    assert_eq!(lines, vec!["hi", "mutated", "ok", "updated", "16"]);
+}
+
+#[test]
+fn index_into_lifetime_bearing_slices_ties_lifetimes_to_return() {
+    let src = r#"
+        struct Box {
+            label: str,
+            val: i64,
+        }
+
+        struct BoxHolder {
+            items: [str],
+        }
+
+        enum StrEv {
+            One(str),
+            Many([str]),
+        }
+
+        fn first_str(xs: read [str]) -> str uses(none) {
+            return xs[0];
+        }
+
+        fn first_box(xs: read [Box]) -> Box uses(none) {
+            return xs[0];
+        }
+
+        fn via_let_and_field(h: read BoxHolder) -> str uses(none) {
+            let s = h.items;
+            return s[0];
+        }
+
+        fn via_match(ev: read StrEv) -> str uses(none) {
+            return match ev {
+                StrEv::One(s) => s,
+                StrEv::Many(xs) => xs[0],
+            };
+        }
+
+        fn main() uses(io, alloc) {
+            arena a {
+                let mut strs = arena_alloc_array(a, 2, "alpha");
+                strs[0] = arena_concat_str(a, "head_", "str");
+                let b0 = Box { label: arena_clone_str(a, "box_ok"), val: 42 };
+                let boxes = arena_alloc_array(a, 2, b0);
+                let holder = BoxHolder { items: strs };
+                let ev = StrEv::Many(strs);
+
+                println(first_str(strs));
+                let fb = first_box(boxes);
+                println(fb.label);
+                println(via_let_and_field(holder));
+                println(via_match(ev));
+                println_int(fb.val);
+            }
+        }
+    "#;
+    let hir = build_hir("index_lifetimes.bld", src);
+    let rust_src = generate_rust(&hir).expect("generación index_lifetimes");
+
+    assert!(
+        rust_src.contains("pub fn first_str<'a>(xs: &'a [&'a str]) -> &'a str"),
+        "first_str debe propagar 'a:\n{rust_src}"
+    );
+    assert!(
+        rust_src.contains("pub fn first_box<'a>(xs: &'a [Box<'a>]) -> Box<'a>"),
+        "first_box debe propagar 'a:\n{rust_src}"
+    );
+    assert!(
+        rust_src.contains("pub fn via_let_and_field<'a>(h: &BoxHolder<'a>) -> &'a str"),
+        "via_let_and_field debe propagar 'a:\n{rust_src}"
+    );
+    assert!(
+        rust_src.contains("pub fn via_match<'a>(ev: &StrEv<'a>) -> &'a str"),
+        "via_match debe propagar 'a:\n{rust_src}"
+    );
+
+    assert_rustc_zero_warnings_lib(&rust_src, "index_lifetimes_lib");
+    let stdout = assert_rustc_zero_warnings_and_run(&rust_src, "index_lifetimes_bin");
+    let lines: Vec<&str> = stdout.lines().collect();
+    assert_eq!(
+        lines,
+        vec!["head_str", "box_ok", "head_str", "head_str", "42"]
+    );
 }

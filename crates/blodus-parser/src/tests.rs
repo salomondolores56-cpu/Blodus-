@@ -873,3 +873,46 @@ fn reports_invalid_match_pattern_syntax() {
     assert!(!res.is_ok());
     assert!(res.diagnostics.iter().any(|d| d.code == "E2001"));
 }
+
+#[test]
+fn parses_arena_blocks_with_optional_capacity_and_builtins() {
+    let src = r#"
+        fn build(out_a: write Arena, cap: i64) -> str uses(alloc) {
+            arena a {
+                let arr = arena_alloc_array(a, 4, 0);
+                let s = arena_clone_str(a, "hola");
+                let c = arena_concat_str(out_a, s, "!");
+                arena b(cap * 2) {
+                    let _inner = arena_alloc_array(b, 2, 1);
+                }
+                return c;
+            }
+        }
+    "#;
+    let res = parse("arena.bld", src);
+    assert!(res.is_ok(), "diagnósticos: {:?}", res.diagnostics);
+    let Item::Fn(f) = &res.program.items[0] else {
+        panic!("se esperaba Fn");
+    };
+    assert_eq!(f.params[0].ty.access, Some(AccessMode::Write));
+    assert_eq!(f.params[0].ty.name, "Arena");
+    let StmtKind::Arena {
+        name,
+        capacity,
+        body,
+    } = &f.body.stmts[0].kind
+    else {
+        panic!("se esperaba StmtKind::Arena");
+    };
+    assert_eq!(name, "a");
+    assert!(capacity.is_none());
+    assert_eq!(body.stmts.len(), 5);
+    assert!(matches!(
+        &body.stmts[3].kind,
+        StmtKind::Arena {
+            name: inner_name,
+            capacity: Some(_),
+            ..
+        } if inner_name == "b"
+    ));
+}

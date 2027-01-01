@@ -46,19 +46,38 @@ jobs:
             exit 1
           fi
 
-      - name: CLI smoke test (hello_verified + v0.2.0 examples on rust & cranelift)
+      - name: CLI smoke test (v0.2.0 & v0.3.0 examples on rust & cranelift)
         shell: bash
         run: |
-          for ex in examples/hello_verified.bld examples/verified_loop_sum.bld examples/verified_array_search.bld examples/stdlib_showcase.bld; do
+          TMP_SMOKE_DIR=$(mktemp -d)
+          trap 'rm -rf "$TMP_SMOKE_DIR"' EXIT
+          EXE_EXT=""
+          if [[ "${RUNNER_OS:-}" == "Windows" || "${OS:-}" == "Windows_NT" ]]; then
+            EXE_EXT=".exe"
+          fi
+          for ex in \
+            examples/hello_verified.bld \
+            examples/verified_loop_sum.bld \
+            examples/verified_array_search.bld \
+            examples/stdlib_showcase.bld \
+            examples/structs_enums_match.bld \
+            examples/arena_return_slice.bld; do
             cargo run --quiet --bin blodusc -- check "$ex"
             cargo run --quiet --bin blodusc -- verify "$ex"
             OUT_RS=$(cargo run --quiet --bin blodusc -- run "$ex" --backend=rust | tr -d '\r')
             OUT_CL=$(cargo run --quiet --bin blodusc -- run "$ex" --backend=cranelift | tr -d '\r')
+            BASE=$(basename "$ex" .bld)
+            BIN_RS="$TMP_SMOKE_DIR/${BASE}_rs${EXE_EXT}"
+            BIN_CL="$TMP_SMOKE_DIR/${BASE}_cl${EXE_EXT}"
+            cargo run --quiet --bin blodusc -- build "$ex" --backend=rust -o "$BIN_RS"
+            cargo run --quiet --bin blodusc -- build "$ex" --backend=cranelift -o "$BIN_CL"
+            OUT_BUILD_RS=$("$BIN_RS" | tr -d '\r')
+            OUT_BUILD_CL=$("$BIN_CL" | tr -d '\r')
             echo "[$ex] rust output:"
             printf '%s\n' "$OUT_RS"
             echo "[$ex] cranelift output:"
             printf '%s\n' "$OUT_CL"
-            if [ "$OUT_RS" != "$OUT_CL" ]; then
+            if [ "$OUT_RS" != "$OUT_CL" ] || [ "$OUT_RS" != "$OUT_BUILD_RS" ] || [ "$OUT_RS" != "$OUT_BUILD_CL" ]; then
               echo "ERROR: Backend output mismatch for $ex"
               exit 1
             fi

@@ -264,6 +264,9 @@ impl WpCtx {
             HirStmtKind::ParallelFor { .. } => Err(EncodeError::unsupported(
                 "Sentencia 'parallel for' aún no soportada por el verificador WP",
             )),
+            HirStmtKind::Arena { .. } => Err(EncodeError::unsupported(
+                "Bloque 'arena' aún no soportado por el verificador WP",
+            )),
         }
     }
 
@@ -871,6 +874,18 @@ fn collect_modified_vars(
             }
             HirStmtKind::ParallelFor { body, .. } => {
                 let mut body_locals = inner_locals.clone();
+                collect_modified_vars(body, &mut body_locals, out);
+            }
+            HirStmtKind::Arena {
+                name,
+                capacity,
+                body,
+            } => {
+                if let Some(cap) = capacity {
+                    collect_modified_vars_in_expr(cap, inner_locals, out);
+                }
+                let mut body_locals = inner_locals.clone();
+                body_locals.insert(name.clone());
                 collect_modified_vars(body, &mut body_locals, out);
             }
             HirStmtKind::Return(Some(expr)) | HirStmtKind::Expr(expr) => {

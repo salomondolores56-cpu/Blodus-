@@ -114,6 +114,8 @@ pub enum IrTy {
     Struct(NodeId),
     /// Unión etiquetada nominal (`enum`).
     Enum(NodeId),
+    /// Manejador opaco de asignador bump `Arena` (`pointer_type`).
+    Arena,
 }
 
 impl IrTy {
@@ -126,7 +128,7 @@ impl IrTy {
     pub fn as_scalar(&self) -> Option<ScalarTy> {
         match self {
             Self::Scalar(s) => Some(*s),
-            Self::Str | Self::Slice(_) | Self::Struct(_) | Self::Enum(_) => None,
+            Self::Str | Self::Slice(_) | Self::Struct(_) | Self::Enum(_) | Self::Arena => None,
         }
     }
 
@@ -140,6 +142,14 @@ impl IrTy {
         matches!(self, Self::Struct(_) | Self::Enum(_))
     }
 
+    /// Devuelve `true` para tipos devueltos mediante parámetro oculto `sret` (`str`, `[T]`, `struct`, `enum`).
+    pub fn is_sret_return(&self) -> bool {
+        matches!(
+            self,
+            Self::Str | Self::Slice(_) | Self::Struct(_) | Self::Enum(_)
+        )
+    }
+
     /// Nombre legible del tipo para diagnósticos.
     pub fn name(&self) -> String {
         match self {
@@ -147,10 +157,11 @@ impl IrTy {
             Self::Str => "str".to_string(),
             Self::Slice(elem) => format!("[{}]", elem.name()),
             Self::Struct(id) | Self::Enum(id) => id.as_str().to_string(),
+            Self::Arena => "Arena".to_string(),
         }
     }
 
-    /// Añade los parámetros ABI correspondientes en Cranelift (`1` para escalar o agregado, `2` para fat-ptr).
+    /// Añade los parámetros ABI correspondientes en Cranelift (`1` para escalar/agregado/arena, `2` para fat-ptr).
     pub fn push_abi_params(&self, pointer_type: Type, out: &mut Vec<AbiParam>) {
         match self {
             Self::Scalar(s) => out.push(AbiParam::new(s.clif_type(pointer_type))),
@@ -158,7 +169,9 @@ impl IrTy {
                 out.push(AbiParam::new(pointer_type));
                 out.push(AbiParam::new(clif_types::I64));
             }
-            Self::Struct(_) | Self::Enum(_) => out.push(AbiParam::new(pointer_type)),
+            Self::Struct(_) | Self::Enum(_) | Self::Arena => {
+                out.push(AbiParam::new(pointer_type));
+            }
         }
     }
 }
@@ -259,6 +272,7 @@ pub fn slice_elem_stride(
 ) -> Result<u32, CraneliftError> {
     match elem_ty {
         IrTy::Scalar(s) => Ok(s.clif_type(pointer_type).bytes()),
+        IrTy::Arena => Ok(pointer_type.bytes()),
         IrTy::Str | IrTy::Slice(_) => Ok(16),
         IrTy::Struct(_) | IrTy::Enum(_) => {
             let layout = compute_type_layout(elem_ty, hir)?;
@@ -273,7 +287,7 @@ fn compute_type_layout_inner(
     visiting: &mut BTreeSet<NodeId>,
 ) -> Result<TypeLayout, CraneliftError> {
     match ty {
-        IrTy::Scalar(_) => Ok(TypeLayout::Scalar { size: 8, align: 8 }),
+        IrTy::Scalar(_) | IrTy::Arena => Ok(TypeLayout::Scalar { size: 8, align: 8 }),
         IrTy::Str | IrTy::Slice(_) => Ok(TypeLayout::Fat { size: 16, align: 8 }),
         IrTy::Struct(id) => Ok(TypeLayout::Struct(compute_struct_layout_inner(
             id, hir, visiting,
@@ -512,6 +526,10 @@ fn resolve_type_name(
 
     if name == "str" {
         return Ok(IrTy::Str);
+    }
+
+    if name == "Arena" {
+        return Ok(IrTy::Arena);
     }
 
     if let Some(scalar) = ScalarTy::from_builtin_name(name) {

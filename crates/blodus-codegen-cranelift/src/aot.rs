@@ -8,7 +8,9 @@ use blodus_hir::{HirModule, NodeId};
 use blodus_pal::{NativePal, PlatformToolchain};
 use cranelift_codegen::ir::condcodes::IntCC;
 use cranelift_codegen::ir::types as clif_types;
-use cranelift_codegen::ir::{AbiParam, InstBuilder, MemFlagsData, StackSlotData, StackSlotKind};
+use cranelift_codegen::ir::{
+    AbiParam, InstBuilder, MemFlagsData, StackSlotData, StackSlotKind, TrapCode,
+};
 use cranelift_codegen::settings::{self, Configurable};
 use cranelift_frontend::{FunctionBuilder, FunctionBuilderContext};
 use cranelift_module::{default_libcall_names, FuncId, Linkage, Module};
@@ -108,12 +110,48 @@ fn define_aot_runtime_helpers(
         return Ok(());
     }
 
-    let mut putchar_sig = module.make_signature();
-    putchar_sig.params.push(AbiParam::new(clif_types::I32));
-    putchar_sig.returns.push(AbiParam::new(clif_types::I32));
-    let putchar_id = module
-        .declare_function("putchar", Linkage::Import, &putchar_sig)
-        .map_err(|e| CraneliftError::Codegen(format!("{e:?}")))?;
+    let ptr_ty = module.target_config().pointer_type();
+    let needs_io = runtime_ids
+        .keys()
+        .any(|k| matches!(*k, "print_int" | "println_int" | "print_str" | "println"));
+    let needs_arena = runtime_ids.keys().any(|k| {
+        matches!(
+            *k,
+            "blodus_arena_new" | "blodus_arena_alloc" | "blodus_arena_free"
+        )
+    });
+
+    let putchar_id = if needs_io {
+        let mut putchar_sig = module.make_signature();
+        putchar_sig.params.push(AbiParam::new(clif_types::I32));
+        putchar_sig.returns.push(AbiParam::new(clif_types::I32));
+        Some(
+            module
+                .declare_function("putchar", Linkage::Import, &putchar_sig)
+                .map_err(|e| CraneliftError::Codegen(format!("{e:?}")))?,
+        )
+    } else {
+        None
+    };
+
+    let (malloc_id, free_id) = if needs_arena {
+        let mut malloc_sig = module.make_signature();
+        malloc_sig.params.push(AbiParam::new(ptr_ty));
+        malloc_sig.returns.push(AbiParam::new(ptr_ty));
+        let malloc_id = module
+            .declare_function("malloc", Linkage::Import, &malloc_sig)
+            .map_err(|e| CraneliftError::Codegen(format!("{e:?}")))?;
+
+        let mut free_sig = module.make_signature();
+        free_sig.params.push(AbiParam::new(ptr_ty));
+        let free_id = module
+            .declare_function("free", Linkage::Import, &free_sig)
+            .map_err(|e| CraneliftError::Codegen(format!("{e:?}")))?;
+
+        (Some(malloc_id), Some(free_id))
+    } else {
+        (None, None)
+    };
 
     let mut entries: Vec<(&'static str, FuncId)> =
         runtime_ids.iter().map(|(&k, &v)| (k, v)).collect();
@@ -134,7 +172,7 @@ fn define_aot_runtime_helpers(
                 &mut fb_ctx,
                 func_id,
                 sig,
-                putchar_id,
+                putchar_id.expect("putchar declared for print_int"),
                 false,
             )?,
             "println_int" => define_aot_print_int(
@@ -143,7 +181,7 @@ fn define_aot_runtime_helpers(
                 &mut fb_ctx,
                 func_id,
                 sig,
-                putchar_id,
+                putchar_id.expect("putchar declared for println_int"),
                 true,
             )?,
             "print_str" => define_aot_print_str(
@@ -152,7 +190,7 @@ fn define_aot_runtime_helpers(
                 &mut fb_ctx,
                 func_id,
                 sig,
-                putchar_id,
+                putchar_id.expect("putchar declared for print_str"),
                 false,
             )?,
             "println" => define_aot_print_str(
@@ -161,8 +199,32 @@ fn define_aot_runtime_helpers(
                 &mut fb_ctx,
                 func_id,
                 sig,
-                putchar_id,
+                putchar_id.expect("putchar declared for println"),
                 true,
+            )?,
+            "blodus_arena_new" => define_aot_arena_new(
+                module,
+                &mut ctx,
+                &mut fb_ctx,
+                func_id,
+                sig,
+                malloc_id.expect("malloc declared for arena_new"),
+            )?,
+            "blodus_arena_alloc" => define_aot_arena_alloc(
+                module,
+                &mut ctx,
+                &mut fb_ctx,
+                func_id,
+                sig,
+                malloc_id.expect("malloc declared for arena_alloc"),
+            )?,
+            "blodus_arena_free" => define_aot_arena_free(
+                module,
+                &mut ctx,
+                &mut fb_ctx,
+                func_id,
+                sig,
+                free_id.expect("free declared for arena_free"),
             )?,
             other => {
                 return Err(CraneliftError::Unsupported(format!(
@@ -172,6 +234,247 @@ fn define_aot_runtime_helpers(
         }
     }
 
+    Ok(())
+}
+
+fn define_aot_arena_new(
+    module: &mut ObjectModule,
+    ctx: &mut cranelift_codegen::Context,
+    fb_ctx: &mut FunctionBuilderContext,
+    func_id: FuncId,
+    sig: cranelift_codegen::ir::Signature,
+    malloc_id: FuncId,
+) -> Result<(), CraneliftError> {
+    let ptr_ty = module.target_config().pointer_type();
+    ctx.func.signature = sig;
+
+    {
+        let mut builder = FunctionBuilder::new(&mut ctx.func, fb_ctx);
+        let entry = builder.create_block();
+        builder.append_block_params_for_function_params(entry);
+        builder.switch_to_block(entry);
+
+        let initial_cap = builder.block_params(entry)[0];
+        let malloc_ref = module.declare_func_in_func(malloc_id, builder.func);
+        let trusted = MemFlagsData::trusted();
+
+        let zero_i64 = builder.ins().iconst(clif_types::I64, 0);
+        let default_4096 = builder.ins().iconst(clif_types::I64, 4096);
+        let max_safe = builder.ins().iconst(clif_types::I64, i64::MAX - 32);
+        let too_big = builder
+            .ins()
+            .icmp(IntCC::SignedGreaterThan, initial_cap, max_safe);
+        builder.ins().trapnz(too_big, TrapCode::unwrap_user(3));
+
+        let is_nonpos = builder
+            .ins()
+            .icmp(IntCC::SignedLessThanOrEqual, initial_cap, zero_i64);
+        let added = builder.ins().iadd_imm_s(initial_cap, 7);
+        let align_mask = builder.ins().iconst(clif_types::I64, -8);
+        let rounded = builder.ins().band(added, align_mask);
+        let cap = builder.ins().select(is_nonpos, default_4096, rounded);
+
+        let handle_bytes = builder.ins().iconst(ptr_ty, 16);
+        let handle_call = builder.ins().call(malloc_ref, &[handle_bytes]);
+        let handle = builder.inst_results(handle_call)[0];
+        let handle_null = builder.ins().icmp_imm_u(IntCC::Equal, handle, 0);
+        builder.ins().trapnz(handle_null, TrapCode::unwrap_user(3));
+
+        let chunk_bytes_i64 = builder.ins().iadd_imm_s(cap, 24);
+        let chunk_bytes = if ptr_ty == clif_types::I64 {
+            chunk_bytes_i64
+        } else {
+            builder.ins().ireduce(ptr_ty, chunk_bytes_i64)
+        };
+        let chunk_call = builder.ins().call(malloc_ref, &[chunk_bytes]);
+        let chunk = builder.inst_results(chunk_call)[0];
+        let chunk_null = builder.ins().icmp_imm_u(IntCC::Equal, chunk, 0);
+        builder.ins().trapnz(chunk_null, TrapCode::unwrap_user(3));
+
+        let null_ptr = builder.ins().iconst(ptr_ty, 0);
+        builder.ins().store(trusted, null_ptr, chunk, 0);
+        builder.ins().store(trusted, cap, chunk, 8);
+        builder.ins().store(trusted, zero_i64, chunk, 16);
+
+        builder.ins().store(trusted, chunk, handle, 0);
+        builder.ins().store(trusted, cap, handle, 8);
+
+        builder.ins().return_(&[handle]);
+        builder.seal_all_blocks();
+        builder.finalize(module.target_config());
+    }
+
+    module
+        .define_function(func_id, ctx)
+        .map_err(|e| CraneliftError::Codegen(format!("{e:?}")))?;
+    module.clear_context(ctx);
+    Ok(())
+}
+
+fn define_aot_arena_alloc(
+    module: &mut ObjectModule,
+    ctx: &mut cranelift_codegen::Context,
+    fb_ctx: &mut FunctionBuilderContext,
+    func_id: FuncId,
+    sig: cranelift_codegen::ir::Signature,
+    malloc_id: FuncId,
+) -> Result<(), CraneliftError> {
+    let ptr_ty = module.target_config().pointer_type();
+    ctx.func.signature = sig;
+
+    {
+        let mut builder = FunctionBuilder::new(&mut ctx.func, fb_ctx);
+        let entry = builder.create_block();
+        builder.append_block_params_for_function_params(entry);
+        builder.switch_to_block(entry);
+
+        let params = builder.block_params(entry).to_vec();
+        let arena = params[0];
+        let size = params[1];
+        let malloc_ref = module.declare_func_in_func(malloc_id, builder.func);
+        let trusted = MemFlagsData::trusted();
+
+        let arena_null = builder.ins().icmp_imm_u(IntCC::Equal, arena, 0);
+        builder.ins().trapnz(arena_null, TrapCode::unwrap_user(3));
+        let is_neg = builder.ins().icmp_imm_s(IntCC::SignedLessThan, size, 0);
+        builder.ins().trapnz(is_neg, TrapCode::unwrap_user(3));
+        let max_safe = builder.ins().iconst(clif_types::I64, i64::MAX - 32);
+        let too_big = builder.ins().icmp(IntCC::SignedGreaterThan, size, max_safe);
+        builder.ins().trapnz(too_big, TrapCode::unwrap_user(3));
+
+        let added = builder.ins().iadd_imm_s(size, 7);
+        let align_mask = builder.ins().iconst(clif_types::I64, -8);
+        let rounded = builder.ins().band(added, align_mask);
+        let min_8 = builder.ins().iconst(clif_types::I64, 8);
+        let lt_8 = builder.ins().icmp_imm_s(IntCC::SignedLessThan, rounded, 8);
+        let aligned = builder.ins().select(lt_8, min_8, rounded);
+
+        let head = builder.ins().load(ptr_ty, trusted, arena, 0);
+        let head_null = builder.ins().icmp_imm_u(IntCC::Equal, head, 0);
+        builder.ins().trapnz(head_null, TrapCode::unwrap_user(3));
+
+        let cap = builder.ins().load(clif_types::I64, trusted, head, 8);
+        let used = builder.ins().load(clif_types::I64, trusted, head, 16);
+        let rem = builder.ins().isub(cap, used);
+        let fits = builder
+            .ins()
+            .icmp(IntCC::SignedGreaterThanOrEqual, rem, aligned);
+
+        let fast_blk = builder.create_block();
+        let slow_blk = builder.create_block();
+        builder.ins().brif(fits, fast_blk, &[], slow_blk, &[]);
+
+        builder.switch_to_block(fast_blk);
+        let new_used = builder.ins().iadd(used, aligned);
+        builder.ins().store(trusted, new_used, head, 16);
+        let used_ptr = if ptr_ty == clif_types::I64 {
+            used
+        } else {
+            builder.ins().ireduce(ptr_ty, used)
+        };
+        let data_base = builder.ins().iadd_imm_s(head, 24);
+        let fast_ptr = builder.ins().iadd(data_base, used_ptr);
+        builder.ins().return_(&[fast_ptr]);
+
+        builder.switch_to_block(slow_blk);
+        let default_cap = builder.ins().load(clif_types::I64, trusted, arena, 8);
+        let new_cap = builder.ins().smax(default_cap, aligned);
+        let chunk_bytes_i64 = builder.ins().iadd_imm_s(new_cap, 24);
+        let chunk_bytes = if ptr_ty == clif_types::I64 {
+            chunk_bytes_i64
+        } else {
+            builder.ins().ireduce(ptr_ty, chunk_bytes_i64)
+        };
+        let chunk_call = builder.ins().call(malloc_ref, &[chunk_bytes]);
+        let new_chunk = builder.inst_results(chunk_call)[0];
+        let new_chunk_null = builder.ins().icmp_imm_u(IntCC::Equal, new_chunk, 0);
+        builder
+            .ins()
+            .trapnz(new_chunk_null, TrapCode::unwrap_user(3));
+
+        builder.ins().store(trusted, head, new_chunk, 0);
+        builder.ins().store(trusted, new_cap, new_chunk, 8);
+        builder.ins().store(trusted, aligned, new_chunk, 16);
+        builder.ins().store(trusted, new_chunk, arena, 0);
+
+        let slow_ptr = builder.ins().iadd_imm_s(new_chunk, 24);
+        builder.ins().return_(&[slow_ptr]);
+
+        builder.seal_all_blocks();
+        builder.finalize(module.target_config());
+    }
+
+    module
+        .define_function(func_id, ctx)
+        .map_err(|e| CraneliftError::Codegen(format!("{e:?}")))?;
+    module.clear_context(ctx);
+    Ok(())
+}
+
+fn define_aot_arena_free(
+    module: &mut ObjectModule,
+    ctx: &mut cranelift_codegen::Context,
+    fb_ctx: &mut FunctionBuilderContext,
+    func_id: FuncId,
+    sig: cranelift_codegen::ir::Signature,
+    free_id: FuncId,
+) -> Result<(), CraneliftError> {
+    let ptr_ty = module.target_config().pointer_type();
+    ctx.func.signature = sig;
+
+    {
+        let mut builder = FunctionBuilder::new(&mut ctx.func, fb_ctx);
+        let entry = builder.create_block();
+        builder.append_block_params_for_function_params(entry);
+        builder.switch_to_block(entry);
+
+        let arena = builder.block_params(entry)[0];
+        let free_ref = module.declare_func_in_func(free_id, builder.func);
+        let trusted = MemFlagsData::trusted();
+
+        let is_null = builder.ins().icmp_imm_u(IntCC::Equal, arena, 0);
+        let start_blk = builder.create_block();
+        let loop_hdr = builder.create_block();
+        let loop_body = builder.create_block();
+        let free_handle_blk = builder.create_block();
+        let done_blk = builder.create_block();
+
+        builder.ins().brif(is_null, done_blk, &[], start_blk, &[]);
+
+        builder.switch_to_block(start_blk);
+        let init_head = builder.ins().load(ptr_ty, trusted, arena, 0);
+        let cur_var = builder.declare_var(ptr_ty);
+        builder.def_var(cur_var, init_head);
+        builder.ins().jump(loop_hdr, &[]);
+
+        builder.switch_to_block(loop_hdr);
+        let cur = builder.use_var(cur_var);
+        let has_chunk = builder.ins().icmp_imm_u(IntCC::NotEqual, cur, 0);
+        builder
+            .ins()
+            .brif(has_chunk, loop_body, &[], free_handle_blk, &[]);
+
+        builder.switch_to_block(loop_body);
+        let cur_b = builder.use_var(cur_var);
+        let prev = builder.ins().load(ptr_ty, trusted, cur_b, 0);
+        builder.def_var(cur_var, prev);
+        builder.ins().call(free_ref, &[cur_b]);
+        builder.ins().jump(loop_hdr, &[]);
+
+        builder.switch_to_block(free_handle_blk);
+        builder.ins().call(free_ref, &[arena]);
+        builder.ins().jump(done_blk, &[]);
+
+        builder.switch_to_block(done_blk);
+        builder.ins().return_(&[]);
+        builder.seal_all_blocks();
+        builder.finalize(module.target_config());
+    }
+
+    module
+        .define_function(func_id, ctx)
+        .map_err(|e| CraneliftError::Codegen(format!("{e:?}")))?;
+    module.clear_context(ctx);
     Ok(())
 }
 

@@ -1241,3 +1241,50 @@ fn handles_struct_enum_match_and_str_without_panics() {
     assert_eq!(s_match, NodeStatus::Unsupported);
     assert!(d_match.iter().any(|d| d.code == "W4003"));
 }
+
+#[test]
+fn handles_arena_blocks_and_arena_builtins_without_panics() {
+    let src = r#"
+        fn use_local_arena() -> i64 uses(alloc) {
+            arena a(1024) {
+                let arr = arena_alloc_array(a, 4, 7);
+                let s = arena_clone_str(a, "hola");
+                return len(s) + arr[0];
+            }
+        }
+
+        fn build_in_param_arena(a: write Arena, s1: str, s2: str) -> str uses(alloc) {
+            return arena_concat_str(a, s1, s2);
+        }
+
+        fn loop_containing_arena(n: i64) -> i64
+            uses(alloc)
+            requires n >= 0
+            ensures result >= 0
+        {
+            let mut acc = 0;
+            for i in 0..n {
+                arena a {
+                    let xs = arena_alloc_array(a, 2, i);
+                    acc += xs[0];
+                }
+            }
+            return acc;
+        }
+    "#;
+    let hir = build_hir("v_arena.bld", src);
+    let verifier = builtin_verifier();
+
+    for fn_name in [
+        "use_local_arena",
+        "build_in_param_arena",
+        "loop_containing_arena",
+    ] {
+        let (status, _, diags) = verifier.verify_function(&hir, &NodeId::from(fn_name));
+        assert_eq!(status, NodeStatus::Unsupported, "{fn_name}: {diags:?}");
+        assert!(
+            diags.iter().any(|d| d.code == "W4003"),
+            "{fn_name}: {diags:?}"
+        );
+    }
+}

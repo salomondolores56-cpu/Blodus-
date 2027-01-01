@@ -734,24 +734,39 @@ fn rejects_unsupported_returns_and_immutable_slice_writes() {
     let ret_str_hir = build_hir(
         "ret_str.bld",
         r#"
-fn f() -> str uses(none) { return "hola"; }
+fn greeting() -> str uses(none) { return "hola"; }
+fn main() -> i64 uses(io) {
+    let s = greeting();
+    println(s);
+    return len(s);
+}
 "#,
     );
+    let jit_str = JitProgram::compile(&ret_str_hir, CompileMode::Program).expect("compile ret_str");
+    let (val, stdout) = jit_str.run_main_with_stdout().expect("run ret_str");
+    assert_eq!(val, Some(JitValue::Int(4)));
+    assert_eq!(stdout, "hola\n");
     assert!(matches!(
-        JitProgram::compile(&ret_str_hir, CompileMode::Library),
+        jit_str.call("greeting", &[]),
         Err(CraneliftError::Unsupported(_))
     ));
 
-    let ret_slice_hir = build_hir(
+    let ret_slice_parsed = parse(
         "ret_slice.bld",
         r#"
 fn f() -> [i64] uses(none) { return [1, 2]; }
 "#,
     );
-    assert!(matches!(
-        JitProgram::compile(&ret_slice_hir, CompileMode::Library),
-        Err(CraneliftError::Unsupported(_))
-    ));
+    assert!(ret_slice_parsed.is_ok());
+    let ret_slice_checked = lower_and_check(&ret_slice_parsed.program);
+    assert!(
+        ret_slice_checked
+            .diagnostics
+            .iter()
+            .any(|d| d.code == "E3008"),
+        "expected HIR E3008 for escaping stack slice, got {:?}",
+        ret_slice_checked.diagnostics
+    );
 
     let immut_local_slice = build_hir(
         "immut_slice.bld",
@@ -1205,4 +1220,157 @@ fn f() -> i64 uses(none) {
         JitProgram::compile(&lowered.module, CompileMode::Library),
         Err(CraneliftError::Type(_))
     ));
+
+    let main_str_hir = build_hir(
+        "main_str.bld",
+        r#"
+fn main() -> str uses(none) { return "nope"; }
+"#,
+    );
+    assert!(matches!(
+        run_main_jit(&main_str_hir),
+        Err(CraneliftError::Unsupported(_))
+    ));
+    assert!(matches!(
+        emit_object(&main_str_hir, ObjectKind::Executable),
+        Err(CraneliftError::Unsupported(_))
+    ));
+}
+
+#[test]
+fn arena_alloc_growth_sret_and_early_return_jit_and_aot() {
+    let hir = build_hir(
+        "arena_sret.bld",
+        r#"
+struct Bundle {
+    label: str,
+    nums: [i64],
+}
+
+enum Packet {
+    Empty,
+    Payload(str, [i64]),
+}
+
+fn make_str(a: Arena, prefix: str, suffix: str) -> str uses(alloc) {
+    let cloned = arena_clone_str(a, prefix);
+    return arena_concat_str(a, cloned, suffix);
+}
+
+fn make_nums(a: Arena, count: i64, start: i64) -> [i64] uses(alloc) {
+    let mut xs = arena_alloc_array(a, count, 0);
+    for i in 0..count {
+        xs[i] = start + i * 2;
+    }
+    return xs;
+}
+
+fn build_bundle(outer: Arena, trigger: bool, tag: str) -> Bundle uses(alloc) {
+    arena scratch(16) {
+        let tmp = arena_concat_str(scratch, "tmp:", tag);
+        let scratch_arr = arena_alloc_array(scratch, 12, 7);
+        if trigger && len(tmp) > 0 && scratch_arr[0] == 7 {
+            let out_s = arena_concat_str(outer, tag, "-early");
+            let out_arr = make_nums(outer, 6, 10);
+            return Bundle { label: out_s, nums: out_arr };
+        }
+    }
+    let fallback_s = make_str(outer, tag, "-late");
+    let fallback_arr = make_nums(outer, 4, 1);
+    return Bundle { label: fallback_s, nums: fallback_arr };
+}
+
+fn build_packet(a: Arena, empty: bool) -> Packet uses(alloc) {
+    if empty {
+        return Packet::Empty;
+    }
+    let msg = arena_concat_str(a, "pkt:", "ok");
+    let data = make_nums(a, 5, 100);
+    return Packet::Payload(msg, data);
+}
+
+fn main() -> i64 uses(io, alloc) {
+    let mut total: i64 = 0;
+    arena a(24) {
+        // Force growth past 24-byte initial chunk capacity across strings and arrays.
+        let b1 = build_bundle(a, true, "alpha");
+        let b2 = build_bundle(a, false, "beta");
+        println(b1.label);
+        println(b2.label);
+
+        for i in 0..len(b1.nums) {
+            total += b1.nums[i];
+        }
+        for i in 0..len(b2.nums) {
+            total += b2.nums[i];
+        }
+
+        let p = build_packet(a, false);
+        match p {
+            Packet::Empty => {}
+            Packet::Payload(s, xs) => {
+                println(s);
+                for i in 0..len(xs) {
+                    total += xs[i];
+                }
+            }
+        }
+
+        let p_empty = build_packet(a, true);
+        match p_empty {
+            Packet::Empty => println("empty"),
+            Packet::Payload(s, _) => println(s),
+        }
+    }
+    return total;
+}
+"#,
+    );
+
+    // b1.nums: [10, 12, 14, 16, 18, 20] -> sum = 90
+    // b2.nums: [1, 3, 5, 7] -> sum = 16
+    // p.data: [100, 102, 104, 106, 108] -> sum = 520
+    // total = 90 + 16 + 520 = 626
+    let expected_stdout = "alpha-early\nbeta-late\npkt:ok\nempty\n";
+
+    let jit = JitProgram::compile(&hir, CompileMode::Program).expect("compile arena jit");
+    let (val, stdout) = jit.run_main_with_stdout().expect("run arena jit");
+    assert_eq!(val, Some(JitValue::Int(626)));
+    assert_eq!(stdout, expected_stdout);
+    assert!(matches!(
+        jit.call("make_str", &[0, 0, 0, 0, 0]),
+        Err(CraneliftError::Unsupported(_))
+    ));
+
+    let aot_out = run_with_cranelift_aot(&hir, "arena_sret_aot");
+    assert!(
+        aot_out.status.success(),
+        "AOT arena failed: stderr={}",
+        String::from_utf8_lossy(&aot_out.stderr)
+    );
+    assert_eq!(
+        normalize_newlines(&String::from_utf8_lossy(&aot_out.stdout)),
+        format!("{expected_stdout}626\n")
+    );
+}
+
+#[test]
+fn arena_alloc_array_negative_len_traps_in_aot_subprocess() {
+    let neg_len_hir = build_hir(
+        "arena_neg_len.bld",
+        r#"
+fn main() -> i64 uses(alloc) {
+    arena a {
+        let xs = arena_alloc_array(a, -3, 1);
+        return len(xs);
+    }
+    return 0;
+}
+"#,
+    );
+    let out = run_with_cranelift_aot(&neg_len_hir, "arena_neg_len");
+    assert!(
+        !out.status.success(),
+        "expected negative arena_alloc_array length to trap abnormally"
+    );
 }

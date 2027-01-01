@@ -137,12 +137,6 @@ pub(crate) fn declare_and_define<M: Module>(
         let ret = match &func.return_type {
             Some(ret_ty) => {
                 let ty = resolve_type_expr(ret_ty, hir, caller_mod)?;
-                if ty.is_fat() {
-                    return Err(CraneliftError::Unsupported(format!(
-                        "devolver tipo '{}' desde una función no está soportado en backend Cranelift",
-                        ty.name()
-                    )));
-                }
                 if mode == CompileMode::Program && id.as_str() == "main" && !ty.is_scalar() {
                     return Err(CraneliftError::Unsupported(format!(
                         "devolver tipo '{}' desde 'main' no está soportado en backend Cranelift",
@@ -228,7 +222,7 @@ pub(crate) fn declare_and_define<M: Module>(
 fn build_clif_signature<M: Module>(module: &M, sig: &FnSig) -> cranelift_codegen::ir::Signature {
     let ptr_ty = module.target_config().pointer_type();
     let mut clif_sig = module.make_signature();
-    if sig.ret.as_ref().is_some_and(IrTy::is_aggregate) {
+    if sig.ret.as_ref().is_some_and(IrTy::is_sret_return) {
         clif_sig.params.push(AbiParam::new(ptr_ty));
     }
     for p in &sig.params {
@@ -370,6 +364,12 @@ fn collect_block_callees(
                 collect_block_callees(hir, caller_mod, body, out);
             }
             HirStmtKind::ParallelFor { body, .. } => {
+                collect_block_callees(hir, caller_mod, body, out);
+            }
+            HirStmtKind::Arena { capacity, body, .. } => {
+                if let Some(cap) = capacity {
+                    collect_expr_callees(hir, caller_mod, cap, out);
+                }
                 collect_block_callees(hir, caller_mod, body, out);
             }
             HirStmtKind::Return(Some(expr)) | HirStmtKind::Expr(expr) => {
@@ -534,6 +534,7 @@ struct FunctionLowerer<'a, M: Module> {
     ret: Option<IrTy>,
     sret_ptr: Option<Value>,
     scopes: Vec<HashMap<String, Local>>,
+    arena_stack: Vec<Variable>,
     loop_stack: Vec<LoopFrame>,
     func_refs: HashMap<FuncId, FuncRef>,
     data_refs: HashMap<DataId, GlobalValue>,
@@ -569,6 +570,7 @@ impl<'a, M: Module> FunctionLowerer<'a, M> {
             ret,
             sret_ptr: None,
             scopes: vec![HashMap::new()],
+            arena_stack: Vec::new(),
             loop_stack: Vec::new(),
             func_refs: HashMap::new(),
             data_refs: HashMap::new(),
@@ -589,7 +591,7 @@ impl<'a, M: Module> FunctionLowerer<'a, M> {
         let ptr_ty = self.pointer_type();
         let entry_params: Vec<Value> = self.builder.block_params(entry).to_vec();
         let mut param_idx = 0usize;
-        if self.ret.as_ref().is_some_and(IrTy::is_aggregate) {
+        if self.ret.as_ref().is_some_and(IrTy::is_sret_return) {
             self.sret_ptr = Some(entry_params[0]);
             param_idx = 1;
         }
@@ -601,6 +603,13 @@ impl<'a, M: Module> FunctionLowerer<'a, M> {
                     let val = entry_params[param_idx];
                     param_idx += 1;
                     let var = self.builder.declare_var(scalar.clif_type(ptr_ty));
+                    self.builder.def_var(var, val);
+                    LocalStorage::Scalar(var)
+                }
+                IrTy::Arena => {
+                    let val = entry_params[param_idx];
+                    param_idx += 1;
+                    let var = self.builder.declare_var(ptr_ty);
                     self.builder.def_var(var, val);
                     LocalStorage::Scalar(var)
                 }
@@ -742,6 +751,17 @@ impl<'a, M: Module> FunctionLowerer<'a, M> {
                     .ins()
                     .store(trusted, widened, base, offset as i32);
             }
+            IrTy::Arena => {
+                let raw = val.expect_scalar("almacenamiento de Arena")?;
+                let widened = if ptr_ty == clif_types::I64 {
+                    raw
+                } else {
+                    self.builder.ins().uextend(clif_types::I64, raw)
+                };
+                self.builder
+                    .ins()
+                    .store(trusted, widened, base, offset as i32);
+            }
             IrTy::Str | IrTy::Slice(_) => {
                 let (ptr, len) = val.expect_fat("almacenamiento de fat-pointer")?;
                 let ptr_i64 = if ptr_ty == clif_types::I64 {
@@ -787,6 +807,18 @@ impl<'a, M: Module> FunctionLowerer<'a, M> {
                 };
                 IrValue::Scalar(narrowed)
             }
+            IrTy::Arena => {
+                let raw_i64 =
+                    self.builder
+                        .ins()
+                        .load(clif_types::I64, trusted, base, offset as i32);
+                let ptr = if ptr_ty == clif_types::I64 {
+                    raw_i64
+                } else {
+                    self.builder.ins().ireduce(ptr_ty, raw_i64)
+                };
+                IrValue::Scalar(ptr)
+            }
             IrTy::Str | IrTy::Slice(_) => {
                 let ptr_i64 =
                     self.builder
@@ -822,7 +854,7 @@ impl<'a, M: Module> FunctionLowerer<'a, M> {
         elem_ty: &IrTy,
         val: IrValue,
     ) -> Result<(), CraneliftError> {
-        if let IrTy::Scalar(_) = elem_ty {
+        if matches!(elem_ty, IrTy::Scalar(_) | IrTy::Arena) {
             let raw = val.expect_scalar("elemento de slice")?;
             self.builder
                 .ins()
@@ -847,6 +879,16 @@ impl<'a, M: Module> FunctionLowerer<'a, M> {
             Ok(TypedValue {
                 value: IrValue::Scalar(val),
                 ty: elem_ty.clone(),
+            })
+        } else if matches!(elem_ty, IrTy::Arena) {
+            let ptr_ty = self.pointer_type();
+            let val = self
+                .builder
+                .ins()
+                .load(ptr_ty, MemFlagsData::trusted(), elem_addr, 0);
+            Ok(TypedValue {
+                value: IrValue::Scalar(val),
+                ty: IrTy::Arena,
             })
         } else {
             self.emit_load_from_slot(elem_addr, 0, elem_ty)
@@ -914,11 +956,16 @@ impl<'a, M: Module> FunctionLowerer<'a, M> {
                 let ptr_ty = self.pointer_type();
                 let storage = match tv.value {
                     IrValue::Scalar(v) => {
-                        let clif_ty = tv
-                            .ty
-                            .as_scalar()
-                            .expect("scalar value has scalar type")
-                            .clif_type(ptr_ty);
+                        let clif_ty = match &tv.ty {
+                            IrTy::Scalar(s) => s.clif_type(ptr_ty),
+                            IrTy::Arena => ptr_ty,
+                            _ => {
+                                return Err(CraneliftError::Type(format!(
+                                    "tipo '{}' no es un valor escalar",
+                                    tv.ty.name()
+                                )));
+                            }
+                        };
                         let var = self.builder.declare_var(clif_ty);
                         self.builder.def_var(var, v);
                         LocalStorage::Scalar(var)
@@ -1062,6 +1109,53 @@ impl<'a, M: Module> FunctionLowerer<'a, M> {
             | HirStmtKind::ParallelFor { .. } => {
                 self.lower_control_flow(stmt)?;
             }
+            HirStmtKind::Arena {
+                name,
+                capacity,
+                body,
+            } => {
+                let cap_val = match capacity {
+                    Some(cap_expr) => {
+                        let cap_ty = match self.infer_type(cap_expr)? {
+                            Some(IrTy::Scalar(s)) if s.is_integer() => s,
+                            Some(other) => {
+                                return Err(CraneliftError::Type(format!(
+                                    "la capacidad de 'arena' debe ser entera, encontrado '{}'",
+                                    other.name()
+                                )));
+                            }
+                            None => ScalarTy::I64,
+                        };
+                        let tv = self.lower_expr(cap_expr, Some(IrTy::Scalar(cap_ty)))?;
+                        let raw = tv.value.expect_scalar("capacidad de arena")?;
+                        self.widen_to_i64(raw, cap_ty)
+                    }
+                    None => self.builder.ins().iconst(clif_types::I64, 4096),
+                };
+                let arena_ptr = self.emit_arena_new(cap_val)?;
+                let ptr_ty = self.pointer_type();
+                let arena_var = self.builder.declare_var(ptr_ty);
+                self.builder.def_var(arena_var, arena_ptr);
+
+                self.arena_stack.push(arena_var);
+                self.push_scope();
+                self.insert_local(
+                    name.clone(),
+                    Local {
+                        storage: LocalStorage::Scalar(arena_var),
+                        ty: IrTy::Arena,
+                        mutable: false,
+                        slice_writable: false,
+                    },
+                );
+                self.lower_block(body)?;
+                self.pop_scope();
+                self.arena_stack.pop();
+
+                if !self.terminated {
+                    self.emit_arena_free(arena_var)?;
+                }
+            }
             HirStmtKind::Return(Some(expr)) => {
                 let expected = self.ret.clone().ok_or_else(|| {
                     CraneliftError::Type(
@@ -1070,17 +1164,23 @@ impl<'a, M: Module> FunctionLowerer<'a, M> {
                     )
                 })?;
                 let tv = self.lower_expr(expr, Some(expected.clone()))?;
-                if expected.is_aggregate() {
+                if expected.is_sret_return() {
                     let sret_ptr = self.sret_ptr.ok_or_else(|| {
                         CraneliftError::Codegen(
-                            "sret_ptr ausente al retornar valor agregado".to_string(),
+                            "sret_ptr ausente al retornar valor no escalar".to_string(),
                         )
                     })?;
-                    let (src_ptr, size) = tv.value.expect_addr("return")?;
-                    self.emit_copy_words(src_ptr, sret_ptr, size);
+                    if expected.is_aggregate() {
+                        let (src_ptr, size) = tv.value.expect_addr("return")?;
+                        self.emit_copy_words(src_ptr, sret_ptr, size);
+                    } else {
+                        self.emit_store_to_slot(sret_ptr, 0, &expected, tv.value)?;
+                    }
+                    self.emit_free_active_arenas()?;
                     self.builder.ins().return_(&[]);
                 } else {
                     let val = tv.value.expect_scalar("return")?;
+                    self.emit_free_active_arenas()?;
                     self.builder.ins().return_(&[val]);
                 }
                 self.terminated = true;
@@ -1092,6 +1192,7 @@ impl<'a, M: Module> FunctionLowerer<'a, M> {
                             .to_string(),
                     ));
                 }
+                self.emit_free_active_arenas()?;
                 self.builder.ins().return_(&[]);
                 self.terminated = true;
             }
@@ -1475,6 +1576,25 @@ impl<'a, M: Module> FunctionLowerer<'a, M> {
                     }
                 }
                 HirStmtKind::ParallelFor { .. } => {}
+                HirStmtKind::Arena {
+                    name,
+                    capacity,
+                    body,
+                } => {
+                    if let Some(cap) = capacity {
+                        if expr_mentions_ident(cap, var_name) {
+                            return Some(ScalarTy::I64);
+                        }
+                        if let Some(h) = self.hint_from_expr(var_name, cap) {
+                            return Some(h);
+                        }
+                    }
+                    if name != var_name {
+                        if let Some(h) = self.infer_local_hint(var_name, &body.stmts) {
+                            return Some(h);
+                        }
+                    }
+                }
                 HirStmtKind::Return(Some(expr)) => {
                     if expr_mentions_ident(expr, var_name) {
                         if let Some(IrTy::Scalar(ret)) = &self.ret {
@@ -1536,6 +1656,14 @@ impl<'a, M: Module> FunctionLowerer<'a, M> {
                                 }
                             }
                         }
+                    }
+                }
+                if let HirExprKind::Ident(name) = &callee.kind {
+                    if name == "arena_alloc_array"
+                        && args.len() == 3
+                        && expr_mentions_ident(&args[1], var_name)
+                    {
+                        return Some(ScalarTy::I64);
                     }
                 }
                 for arg in args {
@@ -1788,12 +1916,25 @@ impl<'a, M: Module> FunctionLowerer<'a, M> {
                     if name == "abs" && args.len() == 1 {
                         return self.infer_type_in_env(&args[0], env);
                     }
-                    if let Some(sym) = self.registry.get(name) {
-                        return sym.ret.map(|s| Some(IrTy::Scalar(s))).ok_or_else(|| {
-                            CraneliftError::Type(format!(
-                                "la función de runtime '{name}' no devuelve un valor"
-                            ))
-                        });
+                    if name == "arena_alloc_array" && args.len() == 3 {
+                        let elem_ty = self
+                            .infer_type_in_env(&args[2], env)?
+                            .unwrap_or(IrTy::Scalar(ScalarTy::I64));
+                        return Ok(Some(IrTy::Slice(Box::new(elem_ty))));
+                    }
+                    if (name == "arena_clone_str" && args.len() == 2)
+                        || (name == "arena_concat_str" && args.len() == 3)
+                    {
+                        return Ok(Some(IrTy::Str));
+                    }
+                    if !name.starts_with("blodus_arena_") {
+                        if let Some(sym) = self.registry.get(name) {
+                            return sym.ret.map(|s| Some(IrTy::Scalar(s))).ok_or_else(|| {
+                                CraneliftError::Type(format!(
+                                    "la función de runtime '{name}' no devuelve un valor"
+                                ))
+                            });
+                        }
                     }
                     return Err(CraneliftError::Unsupported(format!(
                         "función desconocida '{name}'"
@@ -2223,6 +2364,9 @@ impl<'a, M: Module> FunctionLowerer<'a, M> {
                     self.builder
                         .append_block_param(merge_blk, s.clif_type(ptr_ty));
                 }
+                IrTy::Arena => {
+                    self.builder.append_block_param(merge_blk, ptr_ty);
+                }
                 IrTy::Str | IrTy::Slice(_) => {
                     self.builder.append_block_param(merge_blk, ptr_ty);
                     self.builder.append_block_param(merge_blk, clif_types::I64);
@@ -2396,9 +2540,12 @@ impl<'a, M: Module> FunctionLowerer<'a, M> {
                                 self.emit_load_from_slot(*scrut_ptr, 8 + *payload_offset, fty)?;
                             let storage = match loaded.value {
                                 IrValue::Scalar(v) => {
-                                    let var = self
-                                        .builder
-                                        .declare_var(fty.as_scalar().unwrap().clif_type(ptr_ty));
+                                    let clif_ty = match fty {
+                                        IrTy::Scalar(s) => s.clif_type(ptr_ty),
+                                        IrTy::Arena => ptr_ty,
+                                        _ => unreachable!("scalar value has scalar/arena type"),
+                                    };
+                                    let var = self.builder.declare_var(clif_ty);
                                     self.builder.def_var(var, v);
                                     LocalStorage::Scalar(var)
                                 }
@@ -2485,7 +2632,9 @@ impl<'a, M: Module> FunctionLowerer<'a, M> {
             self.terminated = false;
             if let Some(res_ty) = result_ty {
                 let value = match &res_ty {
-                    IrTy::Scalar(_) => IrValue::Scalar(self.builder.block_params(merge_blk)[0]),
+                    IrTy::Scalar(_) | IrTy::Arena => {
+                        IrValue::Scalar(self.builder.block_params(merge_blk)[0])
+                    }
                     IrTy::Str | IrTy::Slice(_) => {
                         let params = self.builder.block_params(merge_blk);
                         IrValue::Fat {
@@ -2523,6 +2672,7 @@ impl<'a, M: Module> FunctionLowerer<'a, M> {
         let ptr_ty = self.pointer_type();
         let value = match &ty {
             IrTy::Scalar(s) => IrValue::Scalar(self.builder.ins().iconst(s.clif_type(ptr_ty), 0)),
+            IrTy::Arena => IrValue::Scalar(self.builder.ins().iconst(ptr_ty, 0)),
             IrTy::Str | IrTy::Slice(_) => IrValue::Fat {
                 ptr: self.builder.ins().iconst(ptr_ty, 0),
                 len: self.builder.ins().iconst(clif_types::I64, 0),
@@ -2601,6 +2751,7 @@ impl<'a, M: Module> FunctionLowerer<'a, M> {
         let elem_bytes = slice_elem_stride(&elem_ty, self.hir, ptr_ty)?;
         let align_shift = match &elem_ty {
             IrTy::Scalar(s) => s.clif_type(ptr_ty).bytes().trailing_zeros() as u8,
+            IrTy::Arena => ptr_ty.bytes().trailing_zeros() as u8,
             IrTy::Str | IrTy::Slice(_) | IrTy::Struct(_) | IrTy::Enum(_) => 3,
         };
 
@@ -2941,8 +3092,12 @@ impl<'a, M: Module> FunctionLowerer<'a, M> {
 
             let ptr_ty = self.pointer_type();
             let sret_info = match &sig.ret {
-                Some(ret_ty) if ret_ty.is_aggregate() => {
-                    let size = self.layouts.aggregate_size(ret_ty, self.hir)?;
+                Some(ret_ty) if ret_ty.is_sret_return() => {
+                    let size = if ret_ty.is_aggregate() {
+                        self.layouts.aggregate_size(ret_ty, self.hir)?
+                    } else {
+                        16
+                    };
                     let slot = self.alloc_aggregate_slot(size);
                     let ptr = self.builder.ins().stack_addr(ptr_ty, slot, 0);
                     Some((ptr, size, ret_ty.clone()))
@@ -2963,13 +3118,17 @@ impl<'a, M: Module> FunctionLowerer<'a, M> {
             let call = self.builder.ins().call(func_ref, &lowered_args);
 
             if let Some((sret_ptr, size, ret_ty)) = sret_info {
-                return Ok(Some(TypedValue {
-                    value: IrValue::Addr {
-                        ptr: sret_ptr,
-                        size,
-                    },
-                    ty: ret_ty,
-                }));
+                if ret_ty.is_aggregate() {
+                    return Ok(Some(TypedValue {
+                        value: IrValue::Addr {
+                            ptr: sret_ptr,
+                            size,
+                        },
+                        ty: ret_ty,
+                    }));
+                }
+                let loaded = self.emit_load_from_slot(sret_ptr, 0, &ret_ty)?;
+                return Ok(Some(loaded));
             }
             return Ok(sig.ret.map(|ty| TypedValue {
                 value: IrValue::Scalar(self.builder.inst_results(call)[0]),
@@ -3094,28 +3253,192 @@ impl<'a, M: Module> FunctionLowerer<'a, M> {
                 }
             }
 
-            // 4. Símbolos externos del runtime.
-            if let Some(sym) = self.registry.get(name).cloned() {
-                if args.len() != sym.params.len() {
+            // Builtins de asignación en `Arena`.
+            if name == "arena_alloc_array" {
+                if args.len() != 3 {
                     return Err(CraneliftError::Type(format!(
-                        "aridad incorrecta al llamar runtime '{name}': esperados {}, recibidos {}",
-                        sym.params.len(),
+                        "'arena_alloc_array' espera 3 argumentos, recibidos {}",
                         args.len()
                     )));
                 }
-                let mut lowered_args = Vec::with_capacity(args.len() * 2);
-                for (arg, param_ty) in args.iter().zip(&sym.params) {
-                    let tv = self.lower_expr(arg, Some(param_ty.clone()))?;
-                    tv.value.push_abi_values(&mut lowered_args);
-                }
+                let arena_tv = self.lower_expr(&args[0], Some(IrTy::Arena))?;
+                let arena_ptr = arena_tv.value.expect_scalar("arena_alloc_array")?;
+                let len_i64 = self.lower_index_as_i64(&args[1])?;
+                let elem_ty = match expected {
+                    Some(IrTy::Slice(t)) => *t,
+                    Some(other) => {
+                        return Err(CraneliftError::Type(format!(
+                            "'arena_alloc_array' incompatible con tipo esperado '{}'",
+                            other.name()
+                        )));
+                    }
+                    None => self
+                        .infer_type(&args[2])?
+                        .unwrap_or(IrTy::Scalar(ScalarTy::I64)),
+                };
+                let init_tv = self.lower_expr(&args[2], Some(elem_ty.clone()))?;
 
-                let func_id = self.declare_runtime_symbol(&sym)?;
-                let func_ref = self.func_ref_for(func_id);
-                let call = self.builder.ins().call(func_ref, &lowered_args);
-                return Ok(sym.ret.map(|ty| TypedValue {
-                    value: IrValue::Scalar(self.builder.inst_results(call)[0]),
-                    ty: IrTy::Scalar(ty),
+                let neg_len = self
+                    .builder
+                    .ins()
+                    .icmp_imm_s(IntCC::SignedLessThan, len_i64, 0);
+                self.builder.ins().trapnz(neg_len, TrapCode::unwrap_user(2));
+
+                let ptr_ty = self.pointer_type();
+                let elem_bytes = i64::from(slice_elem_stride(&elem_ty, self.hir, ptr_ty)?);
+                let max_elems = (i64::MAX - 32) / elem_bytes.max(1);
+                let too_many =
+                    self.builder
+                        .ins()
+                        .icmp_imm_s(IntCC::SignedGreaterThan, len_i64, max_elems);
+                self.builder
+                    .ins()
+                    .trapnz(too_many, TrapCode::unwrap_user(3));
+
+                let total_bytes = if elem_bytes == 1 {
+                    len_i64
+                } else {
+                    self.builder.ins().imul_imm_s(len_i64, elem_bytes)
+                };
+                let dst_ptr = self.emit_arena_alloc(arena_ptr, total_bytes)?;
+
+                let idx_var = self.builder.declare_var(clif_types::I64);
+                let zero = self.builder.ins().iconst(clif_types::I64, 0);
+                self.builder.def_var(idx_var, zero);
+
+                let loop_hdr = self.builder.create_block();
+                let loop_body = self.builder.create_block();
+                let loop_done = self.builder.create_block();
+                self.builder.ins().jump(loop_hdr, &[]);
+
+                self.builder.switch_to_block(loop_hdr);
+                let cur_idx = self.builder.use_var(idx_var);
+                let more = self
+                    .builder
+                    .ins()
+                    .icmp(IntCC::SignedLessThan, cur_idx, len_i64);
+                self.builder
+                    .ins()
+                    .brif(more, loop_body, &[], loop_done, &[]);
+
+                self.builder.switch_to_block(loop_body);
+                let idx_b = self.builder.use_var(idx_var);
+                let idx_ptr = if ptr_ty == clif_types::I64 {
+                    idx_b
+                } else {
+                    self.builder.ins().ireduce(ptr_ty, idx_b)
+                };
+                let byte_off = if elem_bytes == 1 {
+                    idx_ptr
+                } else {
+                    self.builder.ins().imul_imm_s(idx_ptr, elem_bytes)
+                };
+                let elem_addr = self.builder.ins().iadd(dst_ptr, byte_off);
+                self.emit_store_slice_elem(elem_addr, 0, &elem_ty, init_tv.value)?;
+                let next_idx = self.builder.ins().iadd_imm_s(idx_b, 1);
+                self.builder.def_var(idx_var, next_idx);
+                self.builder.ins().jump(loop_hdr, &[]);
+
+                self.builder.switch_to_block(loop_done);
+                return Ok(Some(TypedValue {
+                    value: IrValue::Fat {
+                        ptr: dst_ptr,
+                        len: len_i64,
+                    },
+                    ty: IrTy::Slice(Box::new(elem_ty)),
                 }));
+            }
+
+            if name == "arena_clone_str" {
+                if args.len() != 2 {
+                    return Err(CraneliftError::Type(format!(
+                        "'arena_clone_str' espera 2 argumentos, recibidos {}",
+                        args.len()
+                    )));
+                }
+                let arena_tv = self.lower_expr(&args[0], Some(IrTy::Arena))?;
+                let arena_ptr = arena_tv.value.expect_scalar("arena_clone_str")?;
+                let str_tv = self.lower_expr(&args[1], Some(IrTy::Str))?;
+                let (src_ptr, src_len) = str_tv.value.expect_fat("arena_clone_str")?;
+
+                let dst_ptr = self.emit_arena_alloc(arena_ptr, src_len)?;
+                self.emit_byte_copy(src_ptr, dst_ptr, src_len);
+                return Ok(Some(TypedValue {
+                    value: IrValue::Fat {
+                        ptr: dst_ptr,
+                        len: src_len,
+                    },
+                    ty: IrTy::Str,
+                }));
+            }
+
+            if name == "arena_concat_str" {
+                if args.len() != 3 {
+                    return Err(CraneliftError::Type(format!(
+                        "'arena_concat_str' espera 3 argumentos, recibidos {}",
+                        args.len()
+                    )));
+                }
+                let arena_tv = self.lower_expr(&args[0], Some(IrTy::Arena))?;
+                let arena_ptr = arena_tv.value.expect_scalar("arena_concat_str")?;
+                let s1_tv = self.lower_expr(&args[1], Some(IrTy::Str))?;
+                let (p1, l1) = s1_tv.value.expect_fat("arena_concat_str s1")?;
+                let s2_tv = self.lower_expr(&args[2], Some(IrTy::Str))?;
+                let (p2, l2) = s2_tv.value.expect_fat("arena_concat_str s2")?;
+
+                let max_total = self.builder.ins().iconst(clif_types::I64, i64::MAX - 32);
+                let l1_neg = self.builder.ins().icmp_imm_s(IntCC::SignedLessThan, l1, 0);
+                let l2_neg = self.builder.ins().icmp_imm_s(IntCC::SignedLessThan, l2, 0);
+                let rem = self.builder.ins().isub(max_total, l1);
+                let ovf = self.builder.ins().icmp(IntCC::SignedGreaterThan, l2, rem);
+                let bad_len = self.builder.ins().bor(l1_neg, l2_neg);
+                let bad_any = self.builder.ins().bor(bad_len, ovf);
+                self.builder.ins().trapnz(bad_any, TrapCode::unwrap_user(3));
+
+                let total_len = self.builder.ins().iadd(l1, l2);
+                let dst_ptr = self.emit_arena_alloc(arena_ptr, total_len)?;
+                self.emit_byte_copy(p1, dst_ptr, l1);
+                let ptr_ty = self.pointer_type();
+                let l1_ptr = if ptr_ty == clif_types::I64 {
+                    l1
+                } else {
+                    self.builder.ins().ireduce(ptr_ty, l1)
+                };
+                let dst2 = self.builder.ins().iadd(dst_ptr, l1_ptr);
+                self.emit_byte_copy(p2, dst2, l2);
+                return Ok(Some(TypedValue {
+                    value: IrValue::Fat {
+                        ptr: dst_ptr,
+                        len: total_len,
+                    },
+                    ty: IrTy::Str,
+                }));
+            }
+
+            // 4. Símbolos externos del runtime.
+            if !name.starts_with("blodus_arena_") {
+                if let Some(sym) = self.registry.get(name).cloned() {
+                    if args.len() != sym.params.len() {
+                        return Err(CraneliftError::Type(format!(
+                            "aridad incorrecta al llamar runtime '{name}': esperados {}, recibidos {}",
+                            sym.params.len(),
+                            args.len()
+                        )));
+                    }
+                    let mut lowered_args = Vec::with_capacity(args.len() * 2);
+                    for (arg, param_ty) in args.iter().zip(&sym.params) {
+                        let tv = self.lower_expr(arg, Some(param_ty.clone()))?;
+                        tv.value.push_abi_values(&mut lowered_args);
+                    }
+
+                    let func_id = self.declare_runtime_symbol(&sym)?;
+                    let func_ref = self.func_ref_for(func_id);
+                    let call = self.builder.ins().call(func_ref, &lowered_args);
+                    return Ok(sym.ret.map(|ty| TypedValue {
+                        value: IrValue::Scalar(self.builder.inst_results(call)[0]),
+                        ty: IrTy::Scalar(ty),
+                    }));
+                }
             }
 
             return Err(CraneliftError::Unsupported(format!(
@@ -3126,6 +3449,103 @@ impl<'a, M: Module> FunctionLowerer<'a, M> {
         Err(CraneliftError::Unsupported(
             "llamada no soportada en backend Cranelift".to_string(),
         ))
+    }
+
+    fn emit_arena_new(&mut self, cap_i64: Value) -> Result<Value, CraneliftError> {
+        let sym = self
+            .registry
+            .get("blodus_arena_new")
+            .cloned()
+            .ok_or_else(|| {
+                CraneliftError::Codegen("símbolo 'blodus_arena_new' ausente".to_string())
+            })?;
+        let func_id = self.declare_runtime_symbol(&sym)?;
+        let func_ref = self.func_ref_for(func_id);
+        let call = self.builder.ins().call(func_ref, &[cap_i64]);
+        let ptr = self.builder.inst_results(call)[0];
+        let is_null = self.builder.ins().icmp_imm_u(IntCC::Equal, ptr, 0);
+        self.builder.ins().trapnz(is_null, TrapCode::unwrap_user(3));
+        Ok(ptr)
+    }
+
+    fn emit_arena_alloc(
+        &mut self,
+        arena_ptr: Value,
+        size_i64: Value,
+    ) -> Result<Value, CraneliftError> {
+        let sym = self
+            .registry
+            .get("blodus_arena_alloc")
+            .cloned()
+            .ok_or_else(|| {
+                CraneliftError::Codegen("símbolo 'blodus_arena_alloc' ausente".to_string())
+            })?;
+        let func_id = self.declare_runtime_symbol(&sym)?;
+        let func_ref = self.func_ref_for(func_id);
+        let call = self.builder.ins().call(func_ref, &[arena_ptr, size_i64]);
+        let ptr = self.builder.inst_results(call)[0];
+        let is_null = self.builder.ins().icmp_imm_u(IntCC::Equal, ptr, 0);
+        self.builder.ins().trapnz(is_null, TrapCode::unwrap_user(3));
+        Ok(ptr)
+    }
+
+    fn emit_arena_free(&mut self, arena_var: Variable) -> Result<(), CraneliftError> {
+        let sym = self
+            .registry
+            .get("blodus_arena_free")
+            .cloned()
+            .ok_or_else(|| {
+                CraneliftError::Codegen("símbolo 'blodus_arena_free' ausente".to_string())
+            })?;
+        let func_id = self.declare_runtime_symbol(&sym)?;
+        let func_ref = self.func_ref_for(func_id);
+        let arena_ptr = self.builder.use_var(arena_var);
+        self.builder.ins().call(func_ref, &[arena_ptr]);
+        Ok(())
+    }
+
+    fn emit_free_active_arenas(&mut self) -> Result<(), CraneliftError> {
+        let vars: Vec<Variable> = self.arena_stack.iter().copied().rev().collect();
+        for var in vars {
+            self.emit_arena_free(var)?;
+        }
+        Ok(())
+    }
+
+    fn emit_byte_copy(&mut self, src: Value, dst: Value, len_i64: Value) {
+        let ptr_ty = self.pointer_type();
+        let trusted = MemFlagsData::trusted();
+        let idx_var = self.builder.declare_var(clif_types::I64);
+        let zero = self.builder.ins().iconst(clif_types::I64, 0);
+        self.builder.def_var(idx_var, zero);
+
+        let loop_hdr = self.builder.create_block();
+        let loop_body = self.builder.create_block();
+        let done = self.builder.create_block();
+
+        self.builder.ins().jump(loop_hdr, &[]);
+
+        self.builder.switch_to_block(loop_hdr);
+        let cur = self.builder.use_var(idx_var);
+        let more = self.builder.ins().icmp(IntCC::SignedLessThan, cur, len_i64);
+        self.builder.ins().brif(more, loop_body, &[], done, &[]);
+
+        self.builder.switch_to_block(loop_body);
+        let cur_b = self.builder.use_var(idx_var);
+        let off_ptr = if ptr_ty == clif_types::I64 {
+            cur_b
+        } else {
+            self.builder.ins().ireduce(ptr_ty, cur_b)
+        };
+        let s_addr = self.builder.ins().iadd(src, off_ptr);
+        let d_addr = self.builder.ins().iadd(dst, off_ptr);
+        let byte = self.builder.ins().load(clif_types::I8, trusted, s_addr, 0);
+        self.builder.ins().store(trusted, byte, d_addr, 0);
+        let next = self.builder.ins().iadd_imm_s(cur_b, 1);
+        self.builder.def_var(idx_var, next);
+        self.builder.ins().jump(loop_hdr, &[]);
+
+        self.builder.switch_to_block(done);
     }
 
     fn declare_runtime_symbol(
@@ -3210,6 +3630,11 @@ fn block_definitely_diverges(block: &HirBlock) -> bool {
                 ..
             } => {
                 if block_definitely_diverges(then_branch) && block_definitely_diverges(els) {
+                    return true;
+                }
+            }
+            HirStmtKind::Arena { body, .. } => {
+                if block_definitely_diverges(body) {
                     return true;
                 }
             }
@@ -3299,6 +3724,12 @@ fn block_mentions_ident(block: &HirBlock, name: &str) -> bool {
                 || block_mentions_ident(body, name)
         }
         HirStmtKind::ParallelFor { body, .. } => block_mentions_ident(body, name),
+        HirStmtKind::Arena { capacity, body, .. } => {
+            capacity
+                .as_ref()
+                .is_some_and(|c| expr_mentions_ident(c, name))
+                || block_mentions_ident(body, name)
+        }
         HirStmtKind::Return(Some(e)) | HirStmtKind::Expr(e) => expr_mentions_ident(e, name),
         HirStmtKind::Return(None) => false,
     })

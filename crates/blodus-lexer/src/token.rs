@@ -50,6 +50,7 @@ pub enum TokenKind {
     While,
     For,
     In,
+    Arena,
     Return,
     ForAll,
     Exists,

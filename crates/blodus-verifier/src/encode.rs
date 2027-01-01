@@ -639,6 +639,11 @@ pub fn collect_local_sorts(block: &HirBlock, ctx: &mut EncodeCtx<'_>) -> Result<
                     "Sentencia 'parallel for' aún no soportada por el verificador WP".to_string(),
                 ));
             }
+            HirStmtKind::Arena { .. } => {
+                return Err(EncodeError::unsupported(
+                    "Bloque 'arena' aún no soportado por el verificador WP".to_string(),
+                ));
+            }
             HirStmtKind::Assign { .. } | HirStmtKind::Return(_) | HirStmtKind::Expr(_) => {}
         }
     }
@@ -742,6 +747,14 @@ fn infer_hir_expr_sort(expr: &HirExpr, ctx: &EncodeCtx<'_>) -> Result<Sort, Enco
                     } else {
                         Ok(Sort::Int)
                     };
+                }
+                if matches!(
+                    name.as_str(),
+                    "arena_alloc_array" | "arena_clone_str" | "arena_concat_str"
+                ) {
+                    return Err(EncodeError::unsupported(format!(
+                        "Builtin de arena '{name}' aún no soportado por el verificador"
+                    )));
                 }
             }
             Ok(Sort::Int)

@@ -153,7 +153,7 @@ fn exec_block(
                     env.remove(binding);
                 }
             }
-            HirStmtKind::ParallelFor { .. } => return None,
+            HirStmtKind::ParallelFor { .. } | HirStmtKind::Arena { .. } => return None,
         }
     }
     Some(Flow::Next)

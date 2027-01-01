@@ -284,6 +284,15 @@ fn lower_stmt(stmt: &Stmt) -> HirStmt {
             iterable: iterable.clone(),
             body: lower_block(body),
         },
+        StmtKind::Arena {
+            name,
+            capacity,
+            body,
+        } => HirStmtKind::Arena {
+            name: name.clone(),
+            capacity: capacity.as_ref().map(lower_expr),
+            body: lower_block(body),
+        },
         StmtKind::Return(expr) => HirStmtKind::Return(expr.as_ref().map(lower_expr)),
         StmtKind::Expr(expr) => HirStmtKind::Expr(lower_expr(expr)),
     };
@@ -505,6 +514,12 @@ fn collect_deps_in_block(
                 collect_deps_in_block(module, caller_mod, body, out);
             }
             HirStmtKind::ParallelFor { body, .. } => {
+                collect_deps_in_block(module, caller_mod, body, out);
+            }
+            HirStmtKind::Arena { capacity, body, .. } => {
+                if let Some(cap) = capacity {
+                    collect_deps_in_expr(module, caller_mod, cap, out);
+                }
                 collect_deps_in_block(module, caller_mod, body, out);
             }
             HirStmtKind::Return(Some(expr)) | HirStmtKind::Expr(expr) => {

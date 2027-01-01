@@ -282,6 +282,11 @@ pub enum StmtKind {
         iterable: String,
         body: Block,
     },
+    Arena {
+        name: String,
+        capacity: Option<Expr>,
+        body: Block,
+    },
     Return(Option<Expr>),
     Expr(Expr),
 }

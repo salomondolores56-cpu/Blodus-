@@ -4,8 +4,8 @@ use std::collections::{BTreeMap, BTreeSet};
 
 use blodus_ast::{BaseType, PatternKind};
 use blodus_hir::{
-    HirBlock, HirExpr, HirExprKind, HirMatchArmBody, HirModule, HirNode, HirNodeKind, HirStmtKind,
-    NodeId,
+    lower_expr, HirBlock, HirExpr, HirExprKind, HirMatchArmBody, HirModule, HirNode, HirNodeKind,
+    HirStmtKind, NodeId,
 };
 
 /// Dependencias semánticas directas y usuarios inversos de cada nodo del HIR.
@@ -64,6 +64,9 @@ fn collect_type_refs(module: &HirModule, node: &HirNode, out: &mut BTreeSet<Node
             if let Some(ret) = &f.return_type {
                 collect_type_expr_refs(module, caller_mod, ret, out);
             }
+            for c in &f.contracts {
+                collect_expr_type_refs(module, caller_mod, &c.expr, out);
+            }
             collect_block_type_refs(module, caller_mod, &f.body, out);
         }
         HirNodeKind::System(s) => {
@@ -75,20 +78,28 @@ fn collect_type_refs(module: &HirModule, node: &HirNode, out: &mut BTreeSet<Node
                     out.insert(target);
                 }
             }
+            for c in &s.contracts {
+                collect_expr_type_refs(module, caller_mod, &c.expr, out);
+            }
             collect_block_type_refs(module, caller_mod, &s.body, out);
         }
-        HirNodeKind::Type(t) => match &t.base_type {
-            BaseType::Named(base) => {
-                if let Some(target) = resolve_type_node(module, caller_mod, base) {
-                    out.insert(target);
+        HirNodeKind::Type(t) => {
+            match &t.base_type {
+                BaseType::Named(base) => {
+                    if let Some(target) = resolve_type_node(module, caller_mod, base) {
+                        out.insert(target);
+                    }
+                }
+                BaseType::Struct(fields) => {
+                    for field in fields {
+                        collect_type_expr_refs(module, caller_mod, &field.ty, out);
+                    }
                 }
             }
-            BaseType::Struct(fields) => {
-                for field in fields {
-                    collect_type_expr_refs(module, caller_mod, &field.ty, out);
-                }
+            if let Some(r) = &t.refinement {
+                collect_expr_type_refs(module, caller_mod, r, out);
             }
-        },
+        }
         HirNodeKind::Struct(s) => {
             for field in &s.fields {
                 collect_type_expr_refs(module, caller_mod, &field.ty, out);
@@ -172,6 +183,12 @@ fn collect_block_type_refs(
                 collect_block_type_refs(module, caller_mod, body, out);
             }
             HirStmtKind::ParallelFor { body, .. } => {
+                collect_block_type_refs(module, caller_mod, body, out);
+            }
+            HirStmtKind::Arena { capacity, body, .. } => {
+                if let Some(cap) = capacity {
+                    collect_expr_type_refs(module, caller_mod, cap, out);
+                }
                 collect_block_type_refs(module, caller_mod, body, out);
             }
             HirStmtKind::Return(Some(expr)) | HirStmtKind::Expr(expr) => {
@@ -271,6 +288,10 @@ fn collect_type_expr_refs(
     ty: &blodus_ast::TypeExpr,
     out: &mut BTreeSet<NodeId>,
 ) {
+    if let Some(r) = &ty.refinement {
+        let hir_r = lower_expr(r);
+        collect_expr_type_refs(module, caller_mod, &hir_r, out);
+    }
     if let Some(elem) = ty.slice_elem() {
         collect_type_expr_refs(module, caller_mod, elem, out);
     } else if let Some(target) = resolve_type_node(module, caller_mod, &ty.name) {

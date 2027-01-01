@@ -5,7 +5,8 @@ use cranelift_jit::JITBuilder;
 use cranelift_module::Module;
 
 use crate::jit::{
-    blodus_rt_print_int, blodus_rt_print_str, blodus_rt_println, blodus_rt_println_int,
+    blodus_rt_arena_alloc, blodus_rt_arena_free, blodus_rt_arena_new, blodus_rt_print_int,
+    blodus_rt_print_str, blodus_rt_println, blodus_rt_println_int,
 };
 use crate::types::{IrTy, ScalarTy};
 
@@ -67,6 +68,27 @@ impl RuntimeRegistry {
             params: vec![IrTy::Str],
             ret: None,
             jit_address: Some(blodus_rt_println as *const u8),
+        });
+        reg.register(RuntimeSymbol {
+            name: "blodus_arena_new",
+            symbol: "blodus_rt_arena_new",
+            params: vec![IrTy::Scalar(ScalarTy::I64)],
+            ret: Some(ScalarTy::Usize),
+            jit_address: Some(blodus_rt_arena_new as *const u8),
+        });
+        reg.register(RuntimeSymbol {
+            name: "blodus_arena_alloc",
+            symbol: "blodus_rt_arena_alloc",
+            params: vec![IrTy::Arena, IrTy::Scalar(ScalarTy::I64)],
+            ret: Some(ScalarTy::Usize),
+            jit_address: Some(blodus_rt_arena_alloc as *const u8),
+        });
+        reg.register(RuntimeSymbol {
+            name: "blodus_arena_free",
+            symbol: "blodus_rt_arena_free",
+            params: vec![IrTy::Arena],
+            ret: None,
+            jit_address: Some(blodus_rt_arena_free as *const u8),
         });
         reg
     }

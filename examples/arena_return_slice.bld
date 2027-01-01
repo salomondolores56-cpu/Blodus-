@@ -1,0 +1,72 @@
+// Demostración de memoria determinista con `Arena`, `uses(alloc)` y retorno seguro de `str`, `[i64]` y `struct`.
+
+import std::io;
+
+struct BatchReport {
+    label: str,
+    values: [i64],
+}
+
+fn build_label(a: Arena, prefix: str, suffix: str) -> str uses(alloc) {
+    let cloned = arena_clone_str(a, prefix);
+    return arena_concat_str(a, cloned, suffix);
+}
+
+fn build_series(a: Arena, count: i64, start: i64, step: i64) -> [i64] uses(alloc) {
+    let mut arr = arena_alloc_array(a, count, start);
+    for i in 0..count {
+        arr[i] = start + i * step;
+    }
+    return arr;
+}
+
+fn create_report(a: Arena, tag: str, count: i64, start: i64) -> BatchReport uses(alloc) {
+    let label = build_label(a, tag, "-batch");
+    let values = build_series(a, count, start, 5);
+    return BatchReport {
+        label: label,
+        values: values,
+    };
+}
+
+fn sum_values(xs: read [i64]) -> i64
+    uses(none)
+    requires len(xs) <= 1000000
+    requires forall k in 0..len(xs) => xs[k] >= -1000000 && xs[k] <= 1000000
+    ensures result >= -1000000 * len(xs) && result <= 1000000 * len(xs)
+{
+    let mut total: i64 = 0;
+    for i in 0..len(xs)
+        invariant total >= -1000000 * i && total <= 1000000 * i
+    {
+        total += xs[i];
+    }
+    return total;
+}
+
+fn main() -> i64 uses(io, alloc) {
+    let mut checksum: i64 = 0;
+
+    arena a {
+        let banner = build_label(a, "arena:", "ready");
+        io::write_line(banner);
+
+        let extra = build_series(a, 4, 2, 3);
+        let extra_sum = sum_values(extra);
+        io::write_str("extra_sum=");
+        io::write_line_int(extra_sum);
+
+        let report = create_report(a, "sensor", 5, 10);
+        let report_sum = sum_values(report.values);
+        io::write_str("report=");
+        io::write_line(report.label);
+        io::write_str("report_sum=");
+        io::write_line_int(report_sum);
+
+        checksum = extra_sum + report_sum;
+    }
+
+    io::write_str("checksum=");
+    io::write_line_int(checksum);
+    return checksum;
+}

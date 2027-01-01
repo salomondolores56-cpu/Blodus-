@@ -188,4 +188,40 @@ mod tests {
             ]
         );
     }
+
+    #[test]
+    fn scans_arena_keyword_distinct_from_arena_type_ident() {
+        let res = tokenize(
+            "arena.bld",
+            "fn f(a: Arena) uses(alloc) { arena b(1024) {} }",
+        );
+        assert!(res.is_ok(), "diagnósticos: {:?}", res.diagnostics);
+        let kinds: Vec<_> = res.tokens.iter().map(|t| &t.kind).collect();
+        assert_eq!(
+            kinds,
+            vec![
+                &TokenKind::Fn,
+                &TokenKind::Ident("f".to_string()),
+                &TokenKind::LParen,
+                &TokenKind::Ident("a".to_string()),
+                &TokenKind::Colon,
+                &TokenKind::Ident("Arena".to_string()),
+                &TokenKind::RParen,
+                &TokenKind::Uses,
+                &TokenKind::LParen,
+                &TokenKind::Ident("alloc".to_string()),
+                &TokenKind::RParen,
+                &TokenKind::LBrace,
+                &TokenKind::Arena,
+                &TokenKind::Ident("b".to_string()),
+                &TokenKind::LParen,
+                &TokenKind::IntLit(1024),
+                &TokenKind::RParen,
+                &TokenKind::LBrace,
+                &TokenKind::RBrace,
+                &TokenKind::RBrace,
+                &TokenKind::Eof,
+            ]
+        );
+    }
 }

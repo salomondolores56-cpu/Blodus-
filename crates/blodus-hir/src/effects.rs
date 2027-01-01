@@ -254,6 +254,47 @@ fn check_block(
                     diagnostics,
                 );
             }
+            HirStmtKind::Arena {
+                name,
+                capacity,
+                body,
+            } => {
+                if !caller_effects.contains("alloc") {
+                    let message = format!(
+                        "'{caller_id}' declara {} pero usa un bloque 'arena {name}' que requiere 'alloc'",
+                        caller_effects.canonical_string()
+                    );
+                    diagnostics.push(
+                        Diagnostic::error(
+                            DiagnosticPhase::Hir,
+                            "E3001",
+                            stmt.span.clone(),
+                            message,
+                        )
+                        .with_node_id(caller_id.as_str()),
+                    );
+                }
+                if let Some(cap) = capacity {
+                    check_expr(
+                        module,
+                        caller_id,
+                        caller_mod,
+                        caller_effects,
+                        cap,
+                        for_bindings,
+                        diagnostics,
+                    );
+                }
+                check_block(
+                    module,
+                    caller_id,
+                    caller_mod,
+                    caller_effects,
+                    body,
+                    for_bindings,
+                    diagnostics,
+                );
+            }
             HirStmtKind::Return(Some(expr)) | HirStmtKind::Expr(expr) => {
                 check_expr(
                     module,
@@ -309,6 +350,20 @@ fn check_expr(
                 if is_io_builtin(name) && !caller_effects.contains("io") {
                     let message = format!(
                         "'{caller_id}' declara {} pero invoca al builtin de E/S '{name}' que requiere 'io'",
+                        caller_effects.canonical_string()
+                    );
+                    diagnostics.push(
+                        Diagnostic::error(
+                            DiagnosticPhase::Hir,
+                            "E3001",
+                            expr.span.clone(),
+                            message,
+                        )
+                        .with_node_id(caller_id.as_str()),
+                    );
+                } else if is_alloc_builtin(name) && !caller_effects.contains("alloc") {
+                    let message = format!(
+                        "'{caller_id}' declara {} pero invoca al builtin de arena '{name}' que requiere 'alloc'",
                         caller_effects.canonical_string()
                     );
                     diagnostics.push(
@@ -520,6 +575,13 @@ fn check_expr(
 
 fn is_io_builtin(name: &str) -> bool {
     matches!(name, "print_int" | "print_str" | "println" | "println_int")
+}
+
+fn is_alloc_builtin(name: &str) -> bool {
+    matches!(
+        name,
+        "arena_alloc_array" | "arena_clone_str" | "arena_concat_str"
+    )
 }
 
 fn node_effects<'a>(module: &'a HirModule, id: &NodeId) -> Option<&'a EffectSet> {

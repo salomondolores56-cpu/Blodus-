@@ -272,6 +272,7 @@ impl<'a> Lexer<'a> {
             "while" => TokenKind::While,
             "for" => TokenKind::For,
             "in" => TokenKind::In,
+            "arena" => TokenKind::Arena,
             "return" => TokenKind::Return,
             "forall" => TokenKind::ForAll,
             "exists" => TokenKind::Exists,

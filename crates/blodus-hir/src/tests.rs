@@ -702,3 +702,316 @@ fn checks_effects_and_for_immutability_inside_match_arms() {
     assert!(codes.contains(&"E3004"), "diags: {:?}", res.diagnostics);
     assert!(codes.contains(&"E3001"), "diags: {:?}", res.diagnostics);
 }
+
+#[test]
+fn checks_alloc_effect_and_arena_builtin_types() {
+    let ok_src = r#"
+        struct Packet { label: str, items: [i64] }
+
+        fn make_packet(a: write Arena, prefix: str, n: i64) -> Packet uses(alloc) {
+            let s = arena_concat_str(a, prefix, "_ok");
+            let xs = arena_alloc_array(a, n, 42);
+            return Packet { label: s, items: xs };
+        }
+
+        fn run() -> i64 uses(io, alloc) {
+            arena a(4096) {
+                let p = make_packet(a, "pkt", 3);
+                let cloned = arena_clone_str(a, p.label);
+                println(cloned);
+                return p.items[0];
+            }
+        }
+    "#;
+    let res_ok = parse_and_check("arena_ok.bld", ok_src);
+    assert!(res_ok.is_ok(), "diagnósticos: {:?}", res_ok.diagnostics);
+
+    let missing_alloc = r#"
+        fn alloc_helper(a: Arena) -> str uses(alloc) {
+            return arena_clone_str(a, "x");
+        }
+
+        fn missing_block() uses(none) {
+            arena a {
+                let _x = 1;
+            }
+        }
+
+        fn missing_builtin(a: Arena) uses(io) {
+            let _s = arena_clone_str(a, "hi");
+            println("ok");
+        }
+
+        fn missing_transitive(a: Arena) uses(none) {
+            let _s = alloc_helper(a);
+        }
+    "#;
+    let res_err = parse_and_check("missing_alloc.bld", missing_alloc);
+    assert!(!res_err.is_ok());
+    assert_eq!(res_err.diagnostics.len(), 3, "{:?}", res_err.diagnostics);
+    assert!(res_err
+        .diagnostics
+        .iter()
+        .all(|d| d.code == "E3001" && d.message.contains("alloc")));
+
+    let bad_types = r#"
+        fn bad(a: Arena, n: i64) uses(alloc) {
+            arena b("not_int") {
+                let _x = 1;
+            }
+            let _e1 = arena_alloc_array(n, 4, 0);
+            let _e2 = arena_alloc_array(a, "len", 0);
+            let _e3 = arena_alloc_array(a, 4);
+            let _e4 = arena_clone_str(a, 123);
+            let _e5 = arena_concat_str(a, "a", 2);
+            let _e6 = a == a;
+        }
+    "#;
+    let res_types = parse_and_check("arena_e3007.bld", bad_types);
+    assert!(!res_types.is_ok());
+    assert!(
+        res_types.diagnostics.iter().all(|d| d.code == "E3007"),
+        "diags: {:?}",
+        res_types.diagnostics
+    );
+    assert!(
+        res_types.diagnostics.len() >= 7,
+        "esperados >= 7 E3007, obtenidos {}: {:?}",
+        res_types.diagnostics.len(),
+        res_types.diagnostics
+    );
+}
+
+#[test]
+fn escape_analysis_rejects_dangling_returns_and_assignments_e3008() {
+    let bad_src = r#"
+        struct Wrap { label: str, items: [i64] }
+        enum Boxed { Items([i64]), Text(str) }
+
+        fn ret_stack_lit() -> [i64] uses(none) {
+            return [1, 2, 3];
+        }
+
+        fn ret_stack_struct() -> Wrap uses(none) {
+            let w = Wrap { label: "ok", items: [1, 2] };
+            return w;
+        }
+
+        fn ret_stack_enum() -> Boxed uses(none) {
+            return Boxed::Items([4, 5]);
+        }
+
+        fn ret_local_arena_str() -> str uses(alloc) {
+            arena a {
+                let s = arena_clone_str(a, "local");
+                return s;
+            }
+        }
+
+        fn helper(a: Arena) -> str uses(alloc) {
+            return arena_clone_str(a, "via_helper");
+        }
+
+        fn ret_via_helper_local_arena() -> str uses(alloc) {
+            arena a {
+                let s = helper(a);
+                return s;
+            }
+        }
+
+        fn ret_arena_handle(a: Arena) -> Arena uses(none) {
+            return a;
+        }
+
+        fn escape_outer_let() -> str uses(alloc) {
+            let mut outer = "init";
+            arena a {
+                outer = arena_clone_str(a, "escaped");
+            }
+            return outer;
+        }
+
+        fn escape_nested_arena() uses(alloc) {
+            arena outer_a {
+                let mut s = arena_clone_str(outer_a, "outer");
+                arena inner_a {
+                    s = arena_clone_str(inner_a, "inner");
+                }
+            }
+        }
+
+        fn escape_write_param_stack(w: write Wrap) uses(none) {
+            w.items = [1, 2, 3];
+        }
+
+        fn loop_carried_stack_escape(xs: [i64], n: i64) -> [i64] uses(none) {
+            let mut cur = xs;
+            let mut i = 0;
+            while i < n {
+                if i == 2 {
+                    return cur;
+                }
+                cur = [9, 8];
+                i += 1;
+            }
+            return xs;
+        }
+    "#;
+    let res = parse_and_check("escape_bad.bld", bad_src);
+    assert!(!res.is_ok());
+    assert!(
+        res.diagnostics
+            .iter()
+            .all(|d| d.code == "E3008" && d.kind.as_deref() == Some("dangling_escape")),
+        "todos deben ser E3008 dangling_escape: {:?}",
+        res.diagnostics
+    );
+    assert!(
+        res.diagnostics.len() >= 10,
+        "esperados >= 10 E3008, obtenidos {}: {:?}",
+        res.diagnostics.len(),
+        res.diagnostics
+    );
+}
+
+#[test]
+fn escape_analysis_allows_static_param_and_param_arena_returns() {
+    let ok_src = r#"
+        struct Wrap { label: str, items: [i64] }
+        enum Msg { Text(str), Pair(str, [i64]) }
+
+        fn ret_static() -> str uses(none) {
+            return "hola";
+        }
+
+        fn ret_param_slice(xs: read [i64]) -> [i64] uses(none) {
+            return xs;
+        }
+
+        fn ret_param_arena_msg(a: write Arena, tag: str) -> Msg uses(alloc) {
+            arena scratch {
+                let tmp = arena_concat_str(scratch, tag, "_tmp");
+                let copied = arena_clone_str(a, tmp);
+                let arr = arena_alloc_array(a, 3, 9);
+                return Msg::Pair(copied, arr);
+            }
+        }
+
+        fn local_arena_scalar_ok() -> i64 uses(alloc) {
+            arena a {
+                let mut s = arena_clone_str(a, "abc");
+                s = arena_concat_str(a, s, "de");
+                let xs = arena_alloc_array(a, 2, 10);
+                let w = Wrap { label: s, items: xs };
+                return len(w.label) + w.items[0];
+            }
+        }
+
+        fn local_stack_scalar_ok() -> i64 uses(none) {
+            let xs = [10, 20, 30];
+            return xs[1];
+        }
+    "#;
+    let res = parse_and_check("escape_ok.bld", ok_src);
+    assert!(
+        res.is_ok(),
+        "diagnósticos inesperados: {:?}",
+        res.diagnostics
+    );
+}
+
+#[test]
+fn escape_analysis_catches_write_helper_escapes_and_multi_step_loops() {
+    let bad_write_and_loop = r#"
+        struct BoxStr { s: str }
+        struct BoxItems { items: [i64] }
+
+        fn set_str(dst: write BoxStr, val: str) uses(none) {
+            dst.s = val;
+        }
+
+        fn set_items(dst: write BoxItems, val: [i64]) uses(none) {
+            dst.items = val;
+        }
+
+        fn escape_via_write_helper_local_arena() -> str uses(alloc) {
+            let mut b = BoxStr { s: "init" };
+            arena a {
+                let local_s = arena_clone_str(a, "dangling");
+                set_str(b, local_s);
+            }
+            return b.s;
+        }
+
+        fn escape_via_write_helper_local_stack(out: write BoxItems) uses(none) {
+            set_items(out, [111, 222, 333]);
+        }
+
+        fn three_step_loop_escape(xs: [i64], n: i64) -> [i64] uses(none) {
+            let mut a = xs;
+            let mut b = xs;
+            let mut c = xs;
+            let mut i = 0;
+            while i < n {
+                if i == 4 {
+                    return a;
+                }
+                a = b;
+                b = c;
+                c = [1, 2, 3];
+                i += 1;
+            }
+            return xs;
+        }
+    "#;
+    let res_bad = parse_and_check("escape_write_loop_bad.bld", bad_write_and_loop);
+    assert!(!res_bad.is_ok());
+    assert!(
+        res_bad
+            .diagnostics
+            .iter()
+            .all(|d| d.code == "E3008" && d.kind.as_deref() == Some("dangling_escape")),
+        "esperados solo E3008: {:?}",
+        res_bad.diagnostics
+    );
+    let fn_ids: Vec<_> = res_bad
+        .diagnostics
+        .iter()
+        .filter_map(|d| d.node_id.as_deref())
+        .collect();
+    assert!(
+        fn_ids.contains(&"escape_via_write_helper_local_arena"),
+        "falta escape_via_write_helper_local_arena: {:?}",
+        res_bad.diagnostics
+    );
+    assert!(
+        fn_ids.contains(&"escape_via_write_helper_local_stack"),
+        "falta escape_via_write_helper_local_stack: {:?}",
+        res_bad.diagnostics
+    );
+    assert!(
+        fn_ids.contains(&"three_step_loop_escape"),
+        "falta three_step_loop_escape: {:?}",
+        res_bad.diagnostics
+    );
+
+    let ok_write_arena = r#"
+        fn copy_into_arena(out_a: write Arena, local_s: str) -> str uses(alloc) {
+            return arena_clone_str(out_a, local_s);
+        }
+
+        fn caller(out_a: write Arena) -> str uses(alloc) {
+            arena scratch {
+                let local_s = arena_clone_str(scratch, "ok");
+                let _ignored = copy_into_arena(out_a, local_s);
+                return arena_clone_str(out_a, "done");
+            }
+        }
+    "#;
+    let res_ok = parse_and_check("escape_write_arena_ok.bld", ok_write_arena);
+    assert!(
+        res_ok.is_ok(),
+        "diagnósticos inesperados en write Arena helper: {:?}",
+        res_ok.diagnostics
+    );
+}

@@ -250,6 +250,8 @@ impl<'a> Lexer<'a> {
             "fn" => TokenKind::Fn,
             "type" => TokenKind::Type,
             "struct" => TokenKind::Struct,
+            "enum" => TokenKind::Enum,
+            "match" => TokenKind::Match,
             "component" => TokenKind::Component,
             "system" => TokenKind::System,
             "hot_module" => TokenKind::HotModule,

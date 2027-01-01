@@ -726,3 +726,385 @@ fn let_mut_slice_without_explicit_write_supports_mutation_and_write_read_calls()
     // 15 + 20 + 35 + 40 = 110
     assert_eq!(stdout, "110");
 }
+
+#[test]
+fn structs_nested_chained_field_reads_writes_and_auto_borrowing_execute() {
+    let src = r#"
+        struct Inner {
+            c: i64,
+            flag: bool,
+        }
+
+        struct Outer {
+            b: Inner,
+            tag: i64,
+        }
+
+        fn read_sum(o: read Outer) -> i64
+            uses(none)
+        {
+            if o.b.flag {
+                return o.b.c + o.tag;
+            }
+            return o.tag;
+        }
+
+        fn bump_inner(o: write Outer, delta: i64)
+            uses(none)
+        {
+            o.b.c = o.b.c + delta;
+        }
+
+        fn take_by_val(o: Outer) -> i64
+            uses(none)
+        {
+            return o.b.c;
+        }
+
+        fn forward_write(o: write Outer) -> i64
+            uses(none)
+        {
+            bump_inner(o, 10);
+            let r = read_sum(o);
+            let v = take_by_val(o);
+            return r + v;
+        }
+
+        fn main()
+            uses(io)
+        {
+            let mut a = Outer { b: Inner { c: 5, flag: true }, tag: 2 };
+            a.b.c = 20;
+            let res = forward_write(a);
+            println_int(a.b.c);
+            print_str("|");
+            println_int(res);
+        }
+    "#;
+    let hir = build_hir("nested_structs.bld", src);
+    let rust_src = generate_rust(&hir).expect("generación nested_structs");
+    assert!(
+        rust_src.contains("#[derive(Debug, Clone, Copy, PartialEq)]\npub struct Inner {\n"),
+        "Inner debe derivar Copy sin lifetime:\n{rust_src}"
+    );
+    assert!(
+        rust_src.contains("#[derive(Debug, Clone, Copy, PartialEq)]\npub struct Outer {\n"),
+        "Outer debe derivar Copy sin lifetime:\n{rust_src}"
+    );
+    assert!(rust_src.contains("o: &Outer"), "read param:\n{rust_src}");
+    assert!(
+        rust_src.contains("o: &mut Outer"),
+        "write param:\n{rust_src}"
+    );
+    assert!(
+        rust_src.contains("read_sum(&*o)"),
+        "auto-reborrow read desde write:\n{rust_src}"
+    );
+    assert!(
+        rust_src.contains("take_by_val(*o)"),
+        "deref para param por valor:\n{rust_src}"
+    );
+    let stdout = compile_and_run(&rust_src, "nested_structs_bin");
+    // a.b.c = 20 -> +10 = 30; r = 30 + 2 = 32; v = 30; res = 62
+    assert_eq!(stdout, "30\n|62");
+}
+
+#[test]
+fn structs_and_enums_derive_copy_with_refs_and_omit_copy_for_string() {
+    let src = r#"
+        struct SliceBox {
+            label: str,
+            items: [i64],
+        }
+
+        struct Wrapper {
+            inner: SliceBox,
+            weight: i64,
+        }
+
+        struct OwnedProfile {
+            name: String,
+            score: i64,
+        }
+
+        enum Packet {
+            Empty,
+            Text(str),
+            Batch([i64]),
+            Wrapped(Wrapper),
+        }
+
+        enum OwnedMsg {
+            None,
+            Owned(String),
+        }
+
+        fn sum_slice(xs: read [i64]) -> i64
+            uses(none)
+        {
+            let mut acc: i64 = 0;
+            for i in 0..len(xs) {
+                acc += xs[i];
+            }
+            return acc;
+        }
+
+        fn static_box() -> SliceBox
+            uses(none)
+        {
+            return SliceBox { label: "ok", items: [1, 2, 3] };
+        }
+
+        fn static_packet() -> Packet
+            uses(none)
+        {
+            return Packet::Batch([4, 5, 6]);
+        }
+
+        fn inspect_packet(p: read Packet) -> i64
+            uses(none)
+        {
+            return match p {
+                Packet::Empty => 0,
+                Packet::Text(s) => len(s),
+                Packet::Batch(xs) => sum_slice(xs),
+                Packet::Wrapped(w) => {
+                    let sub = w.inner.items;
+                    return sum_slice(sub) + w.weight;
+                }
+            };
+        }
+
+        fn main()
+            uses(io)
+        {
+            let b = static_box();
+            let b_items = b.items;
+            let p1 = static_packet();
+            let p2 = Packet::Text("blodus");
+            let p3 = Packet::Wrapped(Wrapper { inner: b, weight: 10 });
+            let total = sum_slice(b_items)
+                + sum_slice(b.items)
+                + inspect_packet(p1)
+                + inspect_packet(p2)
+                + inspect_packet(p3);
+            println_int(total);
+        }
+    "#;
+    let hir = build_hir("refs_copy.bld", src);
+    let rust_src = generate_rust(&hir).expect("generación refs_copy");
+
+    assert!(
+        rust_src.contains("#[derive(Debug, Clone, Copy, PartialEq)]\npub struct SliceBox<'a>"),
+        "SliceBox debe derivar Copy y tener <'a>:\n{rust_src}"
+    );
+    assert!(
+        rust_src.contains("pub label: &'a str,"),
+        "label debe ser &'a str:\n{rust_src}"
+    );
+    assert!(
+        rust_src.contains("pub items: &'a [i64],"),
+        "items debe ser &'a [i64]:\n{rust_src}"
+    );
+    assert!(
+        rust_src.contains("#[derive(Debug, Clone, Copy, PartialEq)]\npub struct Wrapper<'a>"),
+        "Wrapper debe derivar Copy y tener <'a>:\n{rust_src}"
+    );
+    assert!(
+        rust_src.contains("pub inner: SliceBox<'a>,"),
+        "inner debe ser SliceBox<'a>:\n{rust_src}"
+    );
+    assert!(
+        rust_src.contains("#[derive(Debug, Clone, PartialEq)]\npub struct OwnedProfile {"),
+        "OwnedProfile contiene String y no debe derivar Copy ni <'a>:\n{rust_src}"
+    );
+    assert!(
+        rust_src.contains("#[derive(Debug, Clone, Copy, PartialEq)]\npub enum Packet<'a>"),
+        "Packet debe derivar Copy y tener <'a>:\n{rust_src}"
+    );
+    assert!(
+        rust_src.contains("#[derive(Debug, Clone, PartialEq)]\npub enum OwnedMsg {"),
+        "OwnedMsg contiene String y no debe derivar Copy ni <'a>:\n{rust_src}"
+    );
+    assert!(
+        rust_src.contains("pub fn static_box() -> SliceBox<'static>"),
+        "0 ref params retornando SliceBox debe usar 'static:\n{rust_src}"
+    );
+    assert!(
+        rust_src.contains("pub fn static_packet() -> Packet<'static>"),
+        "0 ref params retornando Packet debe usar 'static:\n{rust_src}"
+    );
+    assert!(
+        rust_src.contains("sum_slice(b_items)"),
+        "Scope debe trackear slice_vars tras FieldAccess:\n{rust_src}"
+    );
+    assert!(
+        rust_src.contains("sum_slice(b.items)"),
+        "FieldAccess de tipo slice no debe doble-prestar:\n{rust_src}"
+    );
+    assert!(
+        rust_src.contains("sum_slice(xs)"),
+        "Scope debe trackear bindings slice en match:\n{rust_src}"
+    );
+    assert!(
+        !rust_src.contains("pub enum Packet {"),
+        "enum declarado no debe emitirse duplicado como implicit_enum:\n{rust_src}"
+    );
+
+    let stdout = compile_and_run(&rust_src, "refs_copy_bin");
+    // b_items=6 + b.items=6 + p1=15 + p2=6 + p3=(6+10)=16 -> 49
+    assert_eq!(stdout, "49");
+}
+
+#[test]
+fn enum_match_expr_and_stmt_with_bool_int_wildcard_and_destructuring_execute() {
+    let src = r#"
+        enum Mode {
+            Fast,
+            Safe,
+        }
+
+        enum Event {
+            Ping,
+            Value(i64),
+            Pair(i64, i64),
+        }
+
+        fn score_bool(b: bool) -> i64
+            uses(none)
+        {
+            return match b {
+                true => 10,
+                false => 20,
+            };
+        }
+
+        fn score_int(n: i64) -> i64
+            uses(none)
+        {
+            return match n {
+                0 => 100,
+                -1 => 200,
+                _ => n * 3,
+            };
+        }
+
+        fn eval_event(ev: Event) -> i64
+            uses(none)
+        {
+            let v = match ev {
+                Event::Ping => 1,
+                Event::Value(x) => x,
+                Event::Pair(a, b) => a + b,
+            };
+            return v;
+        }
+
+        fn accumulate_stmt(ev: read Event, total: write OuterAcc, flag: bool)
+            uses(none)
+        {
+            match ev {
+                Event::Ping => {
+                    total.sum += 1;
+                }
+                Event::Value(v) => {
+                    total.sum += v;
+                }
+                Event::Pair(a, _) => {
+                    total.sum += a;
+                }
+            }
+            match flag {
+                true => 1,
+                false => 2,
+            }
+        }
+
+        struct OuterAcc {
+            sum: i64,
+        }
+
+        fn main()
+            uses(io)
+        {
+            let m1 = Mode::Fast;
+            let m2 = Mode::Fast;
+            let mut eq_bonus: i64 = 0;
+            if m1 == m2 {
+                eq_bonus = 5;
+            }
+            let mut acc = OuterAcc { sum: 0 };
+            accumulate_stmt(Event::Ping, acc, true);
+            accumulate_stmt(Event::Value(7), acc, false);
+            accumulate_stmt(Event::Pair(11, 99), acc, true);
+
+            let out = eq_bonus
+                + acc.sum
+                + score_bool(true)
+                + score_bool(false)
+                + score_int(0)
+                + score_int(-1)
+                + score_int(4)
+                + eval_event(Event::Pair(2, 3));
+            println_int(out);
+        }
+    "#;
+    let hir = build_hir("match_all.bld", src);
+    let rust_src = generate_rust(&hir).expect("generación match_all");
+
+    // Verificar que los enums declarados NO aparecen en implicit_enums.
+    assert_eq!(rust_src.matches("pub enum Mode").count(), 1);
+    assert_eq!(rust_src.matches("pub enum Event").count(), 1);
+    assert!(rust_src.contains("Event::Pair(a, _) => {"));
+
+    let stdout = compile_and_run(&rust_src, "match_all_bin");
+    // eq_bonus=5, acc.sum=(1+7+11)=19, bool=10+20=30, int=100+200+12=312, eval_event=5
+    // total = 5 + 19 + 30 + 312 + 5 = 371
+    assert_eq!(stdout, "371");
+}
+
+#[test]
+fn hot_module_scoped_struct_enum_and_match_with_diverging_arm_execute() {
+    let src = r#"
+        hot_module net {
+            struct Header {
+                code: i64,
+                label: str,
+            }
+
+            enum Msg {
+                Drop,
+                Data(Header, [i64]),
+            }
+
+            fn handle(m: Msg) -> i64
+                uses(none)
+            {
+                let base = match m {
+                    net::Msg::Drop => {
+                        return -1;
+                    }
+                    net::Msg::Data(hdr, payload) => hdr.code + len(payload),
+                };
+                return base * 2;
+            }
+        }
+
+        fn main()
+            uses(io)
+        {
+            let h = net::Header { code: 10, label: "ok" };
+            let r1 = net::handle(net::Msg::Drop);
+            let r2 = net::handle(net::Msg::Data(h, [1, 2, 3]));
+            println_int(r1 + r2);
+        }
+    "#;
+    let hir = build_hir("hot_mod_match.bld", src);
+    let rust_src = generate_rust(&hir).expect("generación hot_mod_match");
+    assert!(rust_src.contains("pub mod net {"));
+    assert_eq!(rust_src.matches("pub enum Msg").count(), 1);
+    assert_eq!(rust_src.matches("pub struct Header").count(), 1);
+    let stdout = compile_and_run(&rust_src, "hot_mod_match_bin");
+    // r1 = -1, r2 = (10 + 3) * 2 = 26 -> 25
+    assert_eq!(stdout, "25");
+}

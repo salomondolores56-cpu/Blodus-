@@ -174,7 +174,9 @@ fn eval_expr(
         HirExprKind::StringLit(_)
         | HirExprKind::ArrayLit(_)
         | HirExprKind::Range { .. }
-        | HirExprKind::Quantifier { .. } => None,
+        | HirExprKind::Quantifier { .. }
+        | HirExprKind::StructLit { .. }
+        | HirExprKind::Match { .. } => None,
         HirExprKind::Index { object, index } => {
             let HirExprKind::Ident(arr_name) = &object.kind else {
                 return None;

@@ -238,6 +238,8 @@ impl Parser {
             TokenKind::Import
                 | TokenKind::Fn
                 | TokenKind::Type
+                | TokenKind::Struct
+                | TokenKind::Enum
                 | TokenKind::Component
                 | TokenKind::System
                 | TokenKind::HotModule
@@ -252,6 +254,7 @@ impl Parser {
                 | TokenKind::While
                 | TokenKind::For
                 | TokenKind::Parallel
+                | TokenKind::Match
                 | TokenKind::Return
         )
     }
@@ -304,6 +307,8 @@ impl Parser {
         let result = match self.peek_kind() {
             TokenKind::Fn => self.parse_fn_decl().map(Item::Fn),
             TokenKind::Type => self.parse_type_decl().map(Item::Type),
+            TokenKind::Struct => self.parse_struct_decl().map(Item::Struct),
+            TokenKind::Enum => self.parse_enum_decl().map(Item::Enum),
             TokenKind::Component => self.parse_component_decl().map(Item::Component),
             TokenKind::System => self.parse_system_decl().map(Item::System),
             TokenKind::HotModule => self.parse_hot_module_decl().map(Item::HotModule),
@@ -314,7 +319,7 @@ impl Parser {
                     "E2001",
                     span,
                     format!(
-                        "Se esperaba una declaración ('fn', 'type', 'component', 'system' o 'hot_module'), se encontró {got}"
+                        "Se esperaba una declaración ('fn', 'type', 'struct', 'enum', 'component', 'system' o 'hot_module'), se encontró {got}"
                     ),
                 );
                 None
@@ -352,6 +357,68 @@ impl Parser {
             name,
             base_type,
             refinement,
+            span: start.merge(&end),
+        })
+    }
+
+    fn parse_struct_decl(&mut self) -> Option<StructDecl> {
+        let start = self.advance().span; // "struct"
+        let (name, _) = self.expect_ident("un nombre de struct")?;
+        self.current_item = Some(name.clone());
+
+        self.expect(&TokenKind::LBrace, "'{'")?;
+        let fields = self.parse_field_list(&TokenKind::RBrace);
+        let end = self.expect(&TokenKind::RBrace, "'}'")?.span;
+
+        Some(StructDecl {
+            name,
+            fields,
+            span: start.merge(&end),
+        })
+    }
+
+    fn parse_enum_decl(&mut self) -> Option<EnumDecl> {
+        let start = self.advance().span; // "enum"
+        let (name, _) = self.expect_ident("un nombre de enum")?;
+        self.current_item = Some(name.clone());
+
+        self.expect(&TokenKind::LBrace, "'{'")?;
+        let mut variants = Vec::new();
+        while !self.check(&TokenKind::RBrace) && !self.is_eof() {
+            let Some((v_name, v_start)) = self.expect_ident("un nombre de variante") else {
+                break;
+            };
+            let mut fields = Vec::new();
+            let mut v_end = v_start.clone();
+            if self.match_kind(&TokenKind::LParen).is_some() {
+                while !self.check(&TokenKind::RParen) && !self.is_eof() {
+                    let Some(ty) = self.parse_type_expr() else {
+                        break;
+                    };
+                    fields.push(ty);
+                    if self.match_kind(&TokenKind::Comma).is_none() {
+                        break;
+                    }
+                }
+                v_end = self
+                    .expect(&TokenKind::RParen, "')'")
+                    .map(|t| t.span)
+                    .unwrap_or_else(|| self.previous().span.clone());
+            }
+            variants.push(EnumVariant {
+                name: v_name,
+                fields,
+                span: v_start.merge(&v_end),
+            });
+            if self.match_kind(&TokenKind::Comma).is_none() {
+                break;
+            }
+        }
+        let end = self.expect(&TokenKind::RBrace, "'}'")?.span;
+
+        Some(EnumDecl {
+            name,
+            variants,
             span: start.merge(&end),
         })
     }
@@ -673,7 +740,7 @@ impl Parser {
                 _ => break,
             };
             let start = self.advance().span;
-            let Some(expr) = self.parse_expr() else {
+            let Some(expr) = self.parse_expr_no_struct() else {
                 break;
             };
             let span = start.merge(&expr.span);
@@ -753,6 +820,19 @@ impl Parser {
             TokenKind::While => self.parse_while_stmt(),
             TokenKind::For => self.parse_for_stmt(),
             TokenKind::Parallel => self.parse_parallel_for_stmt(),
+            TokenKind::Match => {
+                let expr = self.parse_match_expr()?;
+                let end = if let Some(semi) = self.match_kind(&TokenKind::Semi) {
+                    semi.span
+                } else {
+                    expr.span.clone()
+                };
+                let span = expr.span.merge(&end);
+                Some(Stmt {
+                    kind: StmtKind::Expr(expr),
+                    span,
+                })
+            }
             TokenKind::Return => self.parse_return_stmt(),
             _ => self.parse_assign_or_expr_stmt(),
         }
@@ -763,9 +843,9 @@ impl Parser {
         let mut decreases: Option<Expr> = None;
         loop {
             if self.match_kind(&TokenKind::Invariant).is_some() {
-                invariants.push(self.parse_expr()?);
+                invariants.push(self.parse_expr_no_struct()?);
             } else if let Some(dec_tok) = self.match_kind(&TokenKind::Decreases) {
-                let dec_expr = self.parse_expr()?;
+                let dec_expr = self.parse_expr_no_struct()?;
                 if decreases.is_some() {
                     self.emit_error(
                         "E2001",
@@ -784,7 +864,7 @@ impl Parser {
 
     fn parse_while_stmt(&mut self) -> Option<Stmt> {
         let start = self.advance().span; // "while"
-        let condition = self.parse_expr()?;
+        let condition = self.parse_expr_no_struct()?;
         let (invariants, decreases) = self.parse_loop_clauses()?;
         let body = self.parse_block()?;
         let span = start.merge(&body.span);
@@ -803,7 +883,7 @@ impl Parser {
         let start_tok = self.advance().span; // "for"
         let (binding, _) = self.expect_ident("una variable de iteración")?;
         self.expect(&TokenKind::In, "'in'")?;
-        let range_expr = self.parse_expr()?;
+        let range_expr = self.parse_expr_no_struct()?;
         let ExprKind::Range { start, end } = range_expr.kind else {
             self.emit_error(
                 "E2001",
@@ -853,7 +933,7 @@ impl Parser {
 
     fn parse_if_stmt(&mut self) -> Option<Stmt> {
         let start = self.advance().span; // "if"
-        let condition = self.parse_expr()?;
+        let condition = self.parse_expr_no_struct()?;
         let then_branch = self.parse_block()?;
         let mut end = then_branch.span.clone();
 
@@ -962,11 +1042,15 @@ impl Parser {
     // -------------------------------------------------------------------------
 
     fn parse_expr(&mut self) -> Option<Expr> {
-        self.parse_expr_bp(0)
+        self.parse_expr_bp(0, true)
     }
 
-    fn parse_expr_bp(&mut self, min_bp: u8) -> Option<Expr> {
-        let mut lhs = self.parse_prefix_expr()?;
+    fn parse_expr_no_struct(&mut self) -> Option<Expr> {
+        self.parse_expr_bp(0, false)
+    }
+
+    fn parse_expr_bp(&mut self, min_bp: u8, allow_struct_lit: bool) -> Option<Expr> {
+        let mut lhs = self.parse_prefix_expr(allow_struct_lit)?;
 
         loop {
             // Operadores postfijos (máxima precedencia)
@@ -1036,7 +1120,7 @@ impl Parser {
                     break;
                 }
                 self.advance();
-                let rhs = self.parse_expr_bp(r_bp)?;
+                let rhs = self.parse_expr_bp(r_bp, allow_struct_lit)?;
                 let span = lhs.span.merge(&rhs.span);
                 lhs = Expr {
                     kind: ExprKind::Range {
@@ -1056,7 +1140,7 @@ impl Parser {
                 break;
             }
             self.advance();
-            let rhs = self.parse_expr_bp(r_bp)?;
+            let rhs = self.parse_expr_bp(r_bp, allow_struct_lit)?;
             let span = lhs.span.merge(&rhs.span);
             lhs = Expr {
                 kind: ExprKind::Binary {
@@ -1071,9 +1155,10 @@ impl Parser {
         Some(lhs)
     }
 
-    fn parse_prefix_expr(&mut self) -> Option<Expr> {
+    fn parse_prefix_expr(&mut self, allow_struct_lit: bool) -> Option<Expr> {
         let tok = self.current().clone();
         match tok.kind {
+            TokenKind::Match => self.parse_match_expr(),
             TokenKind::ForAll | TokenKind::Exists => {
                 let kind = if tok.kind == TokenKind::ForAll {
                     QuantifierKind::ForAll
@@ -1083,9 +1168,9 @@ impl Parser {
                 self.advance();
                 let (binding, _) = self.expect_ident("una variable cuantificada")?;
                 self.expect(&TokenKind::In, "'in'")?;
-                let domain = self.parse_expr()?;
+                let domain = self.parse_expr_no_struct()?;
                 self.expect(&TokenKind::FatArrow, "'=>'")?;
-                let body = self.parse_expr()?;
+                let body = self.parse_expr_bp(0, allow_struct_lit)?;
                 let span = tok.span.merge(&body.span);
                 Some(Expr {
                     kind: ExprKind::Quantifier {
@@ -1099,7 +1184,7 @@ impl Parser {
             }
             TokenKind::Bang => {
                 self.advance();
-                let expr = self.parse_expr_bp(15)?;
+                let expr = self.parse_expr_bp(15, allow_struct_lit)?;
                 let span = tok.span.merge(&expr.span);
                 Some(Expr {
                     kind: ExprKind::Unary {
@@ -1111,7 +1196,7 @@ impl Parser {
             }
             TokenKind::Minus => {
                 self.advance();
-                let expr = self.parse_expr_bp(15)?;
+                let expr = self.parse_expr_bp(15, allow_struct_lit)?;
                 let span = tok.span.merge(&expr.span);
                 Some(Expr {
                     kind: ExprKind::Unary {
@@ -1183,15 +1268,41 @@ impl Parser {
             TokenKind::Ident(first) => {
                 self.advance();
                 let mut end = tok.span.clone();
-                if self.check(&TokenKind::ColonColon) {
-                    let mut segments = vec![first];
+                let mut path = vec![first.clone()];
+                let is_path = self.check(&TokenKind::ColonColon);
+                if is_path {
                     while self.match_kind(&TokenKind::ColonColon).is_some() {
                         let (seg, seg_span) = self.expect_ident("un segmento de ruta")?;
                         end = seg_span;
-                        segments.push(seg);
+                        path.push(seg);
                     }
+                }
+
+                if allow_struct_lit && self.check(&TokenKind::LBrace) {
+                    self.advance(); // '{'
+                    let mut fields = Vec::new();
+                    while !self.check(&TokenKind::RBrace) && !self.is_eof() {
+                        let (field_name, field_start) = self.expect_ident("un nombre de campo")?;
+                        self.expect(&TokenKind::Colon, "':'")?;
+                        let value = self.parse_expr()?;
+                        let field_span = field_start.merge(&value.span);
+                        fields.push(StructLitField {
+                            name: field_name,
+                            value,
+                            span: field_span,
+                        });
+                        if self.match_kind(&TokenKind::Comma).is_none() {
+                            break;
+                        }
+                    }
+                    let brace_end = self.expect(&TokenKind::RBrace, "'}'")?.span;
                     Some(Expr {
-                        kind: ExprKind::Path(segments),
+                        kind: ExprKind::StructLit { path, fields },
+                        span: tok.span.merge(&brace_end),
+                    })
+                } else if is_path {
+                    Some(Expr {
+                        kind: ExprKind::Path(path),
                         span: tok.span.merge(&end),
                     })
                 } else {
@@ -1207,6 +1318,161 @@ impl Parser {
                     "E2001",
                     tok.span,
                     format!("Se esperaba una expresión, se encontró {got}"),
+                );
+                None
+            }
+        }
+    }
+
+    fn parse_match_expr(&mut self) -> Option<Expr> {
+        let start = self.advance().span; // "match"
+        let scrutinee = self.parse_expr_no_struct()?;
+        self.expect(&TokenKind::LBrace, "'{'")?;
+
+        let mut arms = Vec::new();
+        while !self.check(&TokenKind::RBrace) && !self.is_eof() {
+            let pattern = self.parse_pattern()?;
+            self.expect(&TokenKind::FatArrow, "'=>'")?;
+            let (body, arm_end) = if self.check(&TokenKind::LBrace) {
+                let block = self.parse_block()?;
+                let end = block.span.clone();
+                self.match_kind(&TokenKind::Comma);
+                (MatchArmBody::Block(block), end)
+            } else {
+                let expr = self.parse_expr()?;
+                let end = expr.span.clone();
+                if self.match_kind(&TokenKind::Comma).is_none() && !self.check(&TokenKind::RBrace) {
+                    self.expect(&TokenKind::Comma, "',' o '}'")?;
+                }
+                (MatchArmBody::Expr(expr), end)
+            };
+            let arm_span = pattern.span.merge(&arm_end);
+            arms.push(MatchArm {
+                pattern,
+                body,
+                span: arm_span,
+            });
+        }
+
+        let end = self.expect(&TokenKind::RBrace, "'}'")?.span;
+        Some(Expr {
+            kind: ExprKind::Match {
+                scrutinee: Box::new(scrutinee),
+                arms,
+            },
+            span: start.merge(&end),
+        })
+    }
+
+    fn parse_pattern(&mut self) -> Option<Pattern> {
+        let tok = self.current().clone();
+        match tok.kind {
+            TokenKind::Ident(ref s) if s == "_" => {
+                self.advance();
+                Some(Pattern {
+                    kind: PatternKind::Wildcard,
+                    span: tok.span,
+                })
+            }
+            TokenKind::True => {
+                self.advance();
+                Some(Pattern {
+                    kind: PatternKind::BoolLit(true),
+                    span: tok.span,
+                })
+            }
+            TokenKind::False => {
+                self.advance();
+                Some(Pattern {
+                    kind: PatternKind::BoolLit(false),
+                    span: tok.span,
+                })
+            }
+            TokenKind::IntLit(val) => {
+                self.advance();
+                Some(Pattern {
+                    kind: PatternKind::IntLit(val),
+                    span: tok.span,
+                })
+            }
+            TokenKind::Minus => {
+                self.advance();
+                let next = self.current().clone();
+                if let TokenKind::IntLit(val) = next.kind {
+                    self.advance();
+                    if let Some(neg) = val.checked_neg() {
+                        Some(Pattern {
+                            kind: PatternKind::IntLit(neg),
+                            span: tok.span.merge(&next.span),
+                        })
+                    } else {
+                        self.emit_error(
+                            "E2001",
+                            tok.span.merge(&next.span),
+                            "Literal entero negativo fuera de rango en patrón",
+                        );
+                        None
+                    }
+                } else {
+                    let got = self.current_display();
+                    self.emit_error(
+                        "E2001",
+                        next.span,
+                        format!(
+                            "Se esperaba un literal entero tras '-' en patrón, se encontró {got}"
+                        ),
+                    );
+                    None
+                }
+            }
+            TokenKind::Ident(first) => {
+                self.advance();
+                if !self.check(&TokenKind::ColonColon) {
+                    self.emit_error(
+                        "E2001",
+                        tok.span,
+                        format!(
+                            "Patrón inválido '{first}': se esperaba '_', un literal o una variante 'Enum::Variante'"
+                        ),
+                    );
+                    return None;
+                }
+                let mut path = vec![first];
+                let mut end = tok.span.clone();
+                while self.match_kind(&TokenKind::ColonColon).is_some() {
+                    let (seg, seg_span) = self.expect_ident("un nombre de variante")?;
+                    end = seg_span;
+                    path.push(seg);
+                }
+
+                let mut bindings = Vec::new();
+                if self.match_kind(&TokenKind::LParen).is_some() {
+                    while !self.check(&TokenKind::RParen) && !self.is_eof() {
+                        let (b_name, b_span) = self.expect_ident("un nombre de variable o '_'")?;
+                        let kind = if b_name == "_" {
+                            PatternBindingKind::Wildcard
+                        } else {
+                            PatternBindingKind::Ident(b_name)
+                        };
+                        bindings.push(PatternBinding { kind, span: b_span });
+                        if self.match_kind(&TokenKind::Comma).is_none() {
+                            break;
+                        }
+                    }
+                    end = self.expect(&TokenKind::RParen, "')'")?.span;
+                }
+
+                Some(Pattern {
+                    kind: PatternKind::Variant { path, bindings },
+                    span: tok.span.merge(&end),
+                })
+            }
+            _ => {
+                let got = self.current_display();
+                self.emit_error(
+                    "E2001",
+                    tok.span,
+                    format!("Se esperaba un patrón ('_', literal o 'Enum::Variante'), se encontró {got}"),
                 );
                 None
             }

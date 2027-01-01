@@ -129,7 +129,10 @@ pub(crate) fn extract_interface_stub(
                     return format!("{} {{ ... }}", header.trim_end());
                 }
             }
-            HirNodeKind::Type(_) | HirNodeKind::Component(_) => {
+            HirNodeKind::Type(_)
+            | HirNodeKind::Struct(_)
+            | HirNodeKind::Enum(_)
+            | HirNodeKind::Component(_) => {
                 if let Some(full) = src.get(node.span.start..node.span.end) {
                     return full.to_string();
                 }

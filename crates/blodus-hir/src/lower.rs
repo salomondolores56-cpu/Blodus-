@@ -4,13 +4,14 @@ use std::collections::BTreeSet;
 
 use blodus_ast::{
     AssignOp, BinaryOp, Block, Diagnostic, DiagnosticPhase, ElseBranch, Expr, ExprKind, Item,
-    Program, Stmt, StmtKind,
+    MatchArmBody, Program, Stmt, StmtKind,
 };
 
 use crate::effects::resolve_callee;
 use crate::hir::{
-    EffectSet, HirBlock, HirComponent, HirContract, HirExpr, HirExprKind, HirFunction, HirModule,
-    HirNode, HirNodeKind, HirStmt, HirStmtKind, HirSystem, HirType, NodeId,
+    EffectSet, HirBlock, HirComponent, HirContract, HirEnum, HirExpr, HirExprKind, HirFunction,
+    HirMatchArm, HirMatchArmBody, HirModule, HirNode, HirNodeKind, HirStmt, HirStmtKind, HirStruct,
+    HirStructLitField, HirSystem, HirType, NodeId,
 };
 
 /// Resultado de rebajar un `Program` AST a un `HirModule`.
@@ -96,6 +97,32 @@ fn lower_item(
                     refinement: t.refinement.as_ref().map(lower_expr),
                 }),
                 span: t.span.clone(),
+            };
+            insert_node(module, node, diagnostics);
+        }
+        Item::Struct(s) => {
+            let (hot_module, id) = qualify_id(module_stack, &s.name);
+            let node = HirNode {
+                id,
+                hot_module,
+                kind: HirNodeKind::Struct(HirStruct {
+                    name: s.name.clone(),
+                    fields: s.fields.clone(),
+                }),
+                span: s.span.clone(),
+            };
+            insert_node(module, node, diagnostics);
+        }
+        Item::Enum(e) => {
+            let (hot_module, id) = qualify_id(module_stack, &e.name);
+            let node = HirNode {
+                id,
+                hot_module,
+                kind: HirNodeKind::Enum(HirEnum {
+                    name: e.name.clone(),
+                    variants: e.variants.clone(),
+                }),
+                span: e.span.clone(),
             };
             insert_node(module, node, diagnostics);
         }
@@ -341,6 +368,31 @@ pub fn lower_expr(expr: &Expr) -> HirExpr {
             domain: Box::new(lower_expr(domain)),
             body: Box::new(lower_expr(body)),
         },
+        ExprKind::StructLit { path, fields } => HirExprKind::StructLit {
+            path: path.clone(),
+            fields: fields
+                .iter()
+                .map(|f| HirStructLitField {
+                    name: f.name.clone(),
+                    value: lower_expr(&f.value),
+                    span: f.span.clone(),
+                })
+                .collect(),
+        },
+        ExprKind::Match { scrutinee, arms } => HirExprKind::Match {
+            scrutinee: Box::new(lower_expr(scrutinee)),
+            arms: arms
+                .iter()
+                .map(|arm| HirMatchArm {
+                    pattern: arm.pattern.clone(),
+                    body: match &arm.body {
+                        MatchArmBody::Expr(e) => HirMatchArmBody::Expr(lower_expr(e)),
+                        MatchArmBody::Block(b) => HirMatchArmBody::Block(lower_block(b)),
+                    },
+                    span: arm.span.clone(),
+                })
+                .collect(),
+        },
     };
 
     HirExpr {
@@ -372,7 +424,10 @@ fn build_call_graph(module: &mut HirModule) {
                 }
                 collect_deps_in_block(module, caller_mod, &s.body, &mut found);
             }
-            HirNodeKind::Type(_) | HirNodeKind::Component(_) => {}
+            HirNodeKind::Type(_)
+            | HirNodeKind::Struct(_)
+            | HirNodeKind::Enum(_)
+            | HirNodeKind::Component(_) => {}
         }
 
         deps_map.push((id.clone(), found));
@@ -500,6 +555,24 @@ fn collect_deps_in_expr(
         HirExprKind::Quantifier { domain, body, .. } => {
             collect_deps_in_expr(module, caller_mod, domain, out);
             collect_deps_in_expr(module, caller_mod, body, out);
+        }
+        HirExprKind::StructLit { fields, .. } => {
+            for field in fields {
+                collect_deps_in_expr(module, caller_mod, &field.value, out);
+            }
+        }
+        HirExprKind::Match { scrutinee, arms } => {
+            collect_deps_in_expr(module, caller_mod, scrutinee, out);
+            for arm in arms {
+                match &arm.body {
+                    HirMatchArmBody::Expr(e) => {
+                        collect_deps_in_expr(module, caller_mod, e, out);
+                    }
+                    HirMatchArmBody::Block(b) => {
+                        collect_deps_in_block(module, caller_mod, b, out);
+                    }
+                }
+            }
         }
         HirExprKind::IntLit(_)
         | HirExprKind::FloatLit(_)

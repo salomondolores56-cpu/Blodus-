@@ -3,7 +3,7 @@
 use std::collections::{BTreeMap, BTreeSet};
 
 use blodus_ast::Span;
-use blodus_hir::{HirBlock, HirExpr, HirExprKind, HirStmt, HirStmtKind};
+use blodus_hir::{HirBlock, HirExpr, HirExprKind, HirMatchArmBody, HirStmt, HirStmtKind};
 
 use crate::encode::{encode_expr, BoundsSite, CallSite, EncodeCtx, EncodeError};
 use crate::term::{ArithOp, CmpOp, Sort, Term};
@@ -815,32 +815,39 @@ fn collect_modified_vars(
 ) {
     for stmt in &block.stmts {
         match &stmt.kind {
-            HirStmtKind::Let { name, .. } => {
-                inner_locals.insert(name.clone());
+            HirStmtKind::Let { value, .. } => {
+                inner_locals.insert(match &stmt.kind {
+                    HirStmtKind::Let { name, .. } => name.clone(),
+                    _ => unreachable!(),
+                });
+                collect_modified_vars_in_expr(value, inner_locals, out);
             }
-            HirStmtKind::Assign { target, .. } => match &target.kind {
-                HirExprKind::Ident(n) => {
-                    if !inner_locals.contains(n) {
-                        out.insert(n.clone());
-                    }
-                }
-                HirExprKind::FieldAccess { object, field } => {
-                    if let HirExprKind::Ident(base) = &object.kind {
-                        let full = format!("{base}.{field}");
-                        if !inner_locals.contains(base) && !inner_locals.contains(&full) {
-                            out.insert(full);
+            HirStmtKind::Assign { target, value } => {
+                match &target.kind {
+                    HirExprKind::Ident(n) => {
+                        if !inner_locals.contains(n) {
+                            out.insert(n.clone());
                         }
                     }
-                }
-                HirExprKind::Index { object, .. } => {
-                    if let HirExprKind::Ident(arr) = &object.kind {
-                        if !inner_locals.contains(arr) {
-                            out.insert(arr.clone());
+                    HirExprKind::FieldAccess { object, field } => {
+                        if let HirExprKind::Ident(base) = &object.kind {
+                            let full = format!("{base}.{field}");
+                            if !inner_locals.contains(base) && !inner_locals.contains(&full) {
+                                out.insert(full);
+                            }
                         }
                     }
+                    HirExprKind::Index { object, .. } => {
+                        if let HirExprKind::Ident(arr) = &object.kind {
+                            if !inner_locals.contains(arr) {
+                                out.insert(arr.clone());
+                            }
+                        }
+                    }
+                    _ => {}
                 }
-                _ => {}
-            },
+                collect_modified_vars_in_expr(value, inner_locals, out);
+            }
             HirStmtKind::If {
                 then_branch,
                 else_branch,
@@ -866,7 +873,77 @@ fn collect_modified_vars(
                 let mut body_locals = inner_locals.clone();
                 collect_modified_vars(body, &mut body_locals, out);
             }
-            HirStmtKind::Return(_) | HirStmtKind::Expr(_) => {}
+            HirStmtKind::Return(Some(expr)) | HirStmtKind::Expr(expr) => {
+                collect_modified_vars_in_expr(expr, inner_locals, out);
+            }
+            HirStmtKind::Return(None) => {}
         }
+    }
+}
+
+fn collect_modified_vars_in_expr(
+    expr: &HirExpr,
+    inner_locals: &BTreeSet<String>,
+    out: &mut BTreeSet<String>,
+) {
+    match &expr.kind {
+        HirExprKind::Match { scrutinee, arms } => {
+            collect_modified_vars_in_expr(scrutinee, inner_locals, out);
+            for arm in arms {
+                match &arm.body {
+                    HirMatchArmBody::Expr(e) => {
+                        collect_modified_vars_in_expr(e, inner_locals, out);
+                    }
+                    HirMatchArmBody::Block(b) => {
+                        let mut arm_locals = inner_locals.clone();
+                        collect_modified_vars(b, &mut arm_locals, out);
+                    }
+                }
+            }
+        }
+        HirExprKind::StructLit { fields, .. } => {
+            for f in fields {
+                collect_modified_vars_in_expr(&f.value, inner_locals, out);
+            }
+        }
+        HirExprKind::Call { callee, args } => {
+            collect_modified_vars_in_expr(callee, inner_locals, out);
+            for a in args {
+                collect_modified_vars_in_expr(a, inner_locals, out);
+            }
+        }
+        HirExprKind::Unary { expr, .. } => {
+            collect_modified_vars_in_expr(expr, inner_locals, out);
+        }
+        HirExprKind::Binary { left, right, .. } => {
+            collect_modified_vars_in_expr(left, inner_locals, out);
+            collect_modified_vars_in_expr(right, inner_locals, out);
+        }
+        HirExprKind::FieldAccess { object, .. } => {
+            collect_modified_vars_in_expr(object, inner_locals, out);
+        }
+        HirExprKind::ArrayLit(elems) => {
+            for e in elems {
+                collect_modified_vars_in_expr(e, inner_locals, out);
+            }
+        }
+        HirExprKind::Index { object, index } => {
+            collect_modified_vars_in_expr(object, inner_locals, out);
+            collect_modified_vars_in_expr(index, inner_locals, out);
+        }
+        HirExprKind::Range { start, end } => {
+            collect_modified_vars_in_expr(start, inner_locals, out);
+            collect_modified_vars_in_expr(end, inner_locals, out);
+        }
+        HirExprKind::Quantifier { domain, body, .. } => {
+            collect_modified_vars_in_expr(domain, inner_locals, out);
+            collect_modified_vars_in_expr(body, inner_locals, out);
+        }
+        HirExprKind::IntLit(_)
+        | HirExprKind::FloatLit(_)
+        | HirExprKind::BoolLit(_)
+        | HirExprKind::StringLit(_)
+        | HirExprKind::Ident(_)
+        | HirExprKind::Path(_) => {}
     }
 }

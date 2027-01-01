@@ -132,9 +132,10 @@ impl Verifier {
                 .with_node_id(node.id.as_str());
                 (NodeStatus::Unsupported, 0, vec![diag])
             }
-            HirNodeKind::Type(_) | HirNodeKind::Component(_) => {
-                (NodeStatus::Skipped, 0, Vec::new())
-            }
+            HirNodeKind::Type(_)
+            | HirNodeKind::Struct(_)
+            | HirNodeKind::Enum(_)
+            | HirNodeKind::Component(_) => (NodeStatus::Skipped, 0, Vec::new()),
         }
     }
 

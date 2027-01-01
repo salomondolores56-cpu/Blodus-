@@ -305,3 +305,165 @@ fn main() -> i64 uses(io) {
         "len=3\n\n16\n",
     );
 }
+
+#[test]
+fn structs_nested_mutation_and_sret_match_across_jit_aot_and_rust() {
+    let src = r#"
+struct Vec2 {
+    x: i64,
+    y: i64,
+}
+
+struct Body {
+    pos: Vec2,
+    tag: str,
+    active: bool,
+}
+
+fn translate(b: write Body, dx: i64, dy: i64) uses(none) {
+    b.pos.x += dx;
+    b.pos.y += dy;
+}
+
+fn clone_scaled(b: Body, factor: i64) -> Body uses(none) {
+    return Body {
+        pos: Vec2 { x: b.pos.x * factor, y: b.pos.y * factor },
+        tag: b.tag,
+        active: b.active,
+    };
+}
+
+fn main() -> i64 uses(io) {
+    let mut b1 = Body {
+        pos: Vec2 { x: 3, y: 4 },
+        tag: "ship",
+        active: true,
+    };
+    let b2 = b1;
+    translate(b1, 7, -1);
+    let b3 = clone_scaled(b2, 10);
+    println(b3.tag);
+    print_str("b1=");
+    println_int(b1.pos.x + b1.pos.y);
+    print_str("b3=");
+    println_int(b3.pos.x + b3.pos.y);
+    return b1.pos.x + b2.pos.y + b3.pos.x;
+}
+"#;
+    // b1.pos = (10, 3) -> 13; b2.pos = (3, 4); b3.pos = (30, 40) -> 70
+    // return = 10 + 4 + 30 = 44
+    assert_program_equivalence(
+        "structs_equiv",
+        src,
+        Some(JitValue::Int(44)),
+        "ship\nb1=13\nb3=70\n",
+    );
+}
+
+#[test]
+fn enums_payloads_equality_and_exhaustive_match_across_jit_aot_and_rust() {
+    let src = r#"
+enum State {
+    Idle,
+    Running,
+}
+
+struct Stats {
+    hits: i64,
+    misses: i64,
+}
+
+enum Msg {
+    Reset,
+    Score(i64),
+    Delta(i64, i64),
+    Report(Stats),
+}
+
+fn step(state: State, msg: Msg) -> Msg uses(io) {
+    if state == State::Idle {
+        println("idle");
+    }
+    return match msg {
+        Msg::Reset => Msg::Score(0),
+        Msg::Score(s) => Msg::Score(s + 10),
+        Msg::Delta(a, b) => Msg::Report(Stats { hits: a, misses: b }),
+        Msg::Report(st) => Msg::Score(st.hits * 3 - st.misses),
+    };
+}
+
+fn log_msg(m: Msg) uses(io) {
+    match m {
+        Msg::Reset => println("reset"),
+        Msg::Score(s) => {
+            print_str("score=");
+            println_int(s);
+        }
+        Msg::Delta(a, b) => println_int(a + b),
+        Msg::Report(st) => println_int(st.hits - st.misses),
+    }
+}
+
+fn main() -> i64 uses(io) {
+    let m1 = step(State::Idle, Msg::Delta(8, 2));
+    log_msg(m1);
+    let m2 = step(State::Running, m1);
+    log_msg(m2);
+    let m3 = step(State::Running, m2);
+    log_msg(m3);
+    return match m3 {
+        Msg::Reset => 0,
+        Msg::Score(v) => v,
+        Msg::Delta(a, b) => a + b,
+        Msg::Report(st) => st.hits,
+    };
+}
+"#;
+    // m1 = Report(8, 2) -> log "6"
+    // m2 = Score(8*3 - 2 = 22) -> log "score=22"
+    // m3 = Score(32) -> log "score=32"
+    // return 32
+    assert_program_equivalence(
+        "enums_match_equiv",
+        src,
+        Some(JitValue::Int(32)),
+        "idle\n6\nscore=22\nscore=32\n",
+    );
+}
+
+#[test]
+fn hot_module_struct_enum_and_diverging_match_across_jit_aot_and_rust() {
+    let src = r#"
+hot_module geom {
+    struct Rect {
+        w: i64,
+        h: i64,
+    }
+
+    enum Shape {
+        Empty,
+        Square(i64),
+        Box(Rect),
+    }
+
+    fn area(s: Shape) -> i64 uses(none) {
+        let bonus = match s {
+            Shape::Empty => { return 0; }
+            Shape::Square(side) => side * side,
+            Shape::Box(r) => r.w * r.h,
+        };
+        return bonus + 1;
+    }
+}
+
+fn main() -> i64 uses(io) {
+    let a = geom::area(geom::Shape::Empty);
+    let b = geom::area(geom::Shape::Square(5));
+    let c = geom::area(geom::Shape::Box(geom::Rect { w: 3, h: 4 }));
+    println_int(a + b + c);
+    return a + b + c;
+}
+"#;
+    // a = 0, b = 26, c = 13 -> 39
+    assert_program_equivalence("hot_module_agg_equiv", src, Some(JitValue::Int(39)), "39\n");
+}

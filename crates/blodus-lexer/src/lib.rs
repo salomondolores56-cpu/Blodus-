@@ -163,4 +163,29 @@ mod tests {
             TokenKind::StringLit("a\0b\nc\t\"\\".to_string())
         );
     }
+
+    #[test]
+    fn scans_enum_match_and_wildcard_underscore() {
+        let res = tokenize("match_enum.bld", "enum Event { Ping } match ev { _ => 0 }");
+        assert!(res.is_ok(), "diagnósticos: {:?}", res.diagnostics);
+        let kinds: Vec<_> = res.tokens.iter().map(|t| &t.kind).collect();
+        assert_eq!(
+            kinds,
+            vec![
+                &TokenKind::Enum,
+                &TokenKind::Ident("Event".to_string()),
+                &TokenKind::LBrace,
+                &TokenKind::Ident("Ping".to_string()),
+                &TokenKind::RBrace,
+                &TokenKind::Match,
+                &TokenKind::Ident("ev".to_string()),
+                &TokenKind::LBrace,
+                &TokenKind::Ident("_".to_string()),
+                &TokenKind::FatArrow,
+                &TokenKind::IntLit(0),
+                &TokenKind::RBrace,
+                &TokenKind::Eof,
+            ]
+        );
+    }
 }

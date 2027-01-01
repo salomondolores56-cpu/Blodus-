@@ -381,7 +381,20 @@ pub(crate) fn define_c_entry_point(
         .declare_function("main", Linkage::Export, &entry_sig)
         .map_err(|e| CraneliftError::Codegen(format!("{e:?}")))?;
 
-    let puts_id = if user_main.sig.ret.is_some() {
+    let main_ret = match &user_main.sig.ret {
+        None => None,
+        Some(ty) => {
+            let Some(scalar) = ty.as_scalar() else {
+                return Err(CraneliftError::Unsupported(format!(
+                    "devolver tipo '{}' desde 'main' en modo ejecutable no está soportado",
+                    ty.name()
+                )));
+            };
+            Some(scalar)
+        }
+    };
+
+    let puts_id = if main_ret.is_some() {
         let mut puts_sig = module.make_signature();
         puts_sig.params.push(AbiParam::new(ptr_ty));
         puts_sig.returns.push(AbiParam::new(clif_types::I32));
@@ -406,7 +419,7 @@ pub(crate) fn define_c_entry_point(
         let user_ref = module.declare_func_in_func(user_main.func_id, builder.func);
         let call = builder.ins().call(user_ref, &[]);
 
-        if let (Some(ret_ty), Some(puts_fn)) = (user_main.sig.ret, puts_id) {
+        if let (Some(ret_ty), Some(puts_fn)) = (main_ret, puts_id) {
             let ret_val = builder.inst_results(call)[0];
             let puts_ref = module.declare_func_in_func(puts_fn, builder.func);
             let slot = builder.create_sized_stack_slot(StackSlotData::new(

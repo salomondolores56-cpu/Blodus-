@@ -8,8 +8,9 @@ use blodus_hir::{lower_and_check, HirModule};
 use blodus_parser::parse;
 
 use crate::{
-    build_executable, emit_object, object_file_extension, run_main_jit, run_main_jit_with_stdout,
-    CompileMode, CraneliftError, JitProgram, JitValue, ObjectKind, CRATE_NAME,
+    build_executable, compute_enum_layout, compute_struct_layout, compute_type_layout, emit_object,
+    object_file_extension, run_main_jit, run_main_jit_with_stdout, CompileMode, CraneliftError,
+    IrTy, JitProgram, JitValue, ObjectKind, ScalarTy, TypeLayout, CRATE_NAME,
 };
 
 static TEMP_COUNTER: AtomicU64 = AtomicU64::new(0);
@@ -328,15 +329,28 @@ fn builtins_i32(a: i32, b: i32) -> i32 uses(none) {
 
 #[test]
 fn reports_expected_unsupported_and_type_errors() {
-    let struct_hir = build_hir(
-        "struct_err.bld",
+    let struct_ok_hir = build_hir(
+        "struct_ok.bld",
         r#"
 type P = struct { x: i32 };
-fn f(p: P) -> i32 uses(none) { return 0; }
+fn f(p: P) -> i32 uses(none) { return p.x; }
+"#,
+    );
+    assert!(JitProgram::compile(&struct_ok_hir, CompileMode::Library).is_ok());
+
+    let system_err_hir = build_hir(
+        "system_err.bld",
+        r#"
+component Pos { x: i64 }
+system move_sys(query: [read Pos]) uses(none) {
+    parallel for e in query {
+        let _x = e.Pos.x;
+    }
+}
 "#,
     );
     assert!(matches!(
-        JitProgram::compile(&struct_hir, CompileMode::Library),
+        JitProgram::compile(&system_err_hir, CompileMode::Library),
         Err(CraneliftError::Unsupported(_))
     ));
 
@@ -799,4 +813,396 @@ fn main() -> i64 uses(none) {
         !out_neg.status.success(),
         "expected negative OOB access to trap abnormally"
     );
+}
+
+#[test]
+fn type_layout_calculates_uniform_8byte_offsets_and_enum_payload() {
+    let hir = build_hir(
+        "layout.bld",
+        r#"
+struct Inner {
+    flag: bool,
+    val: i32,
+}
+
+struct Outer {
+    inner: Inner,
+    label: str,
+    items: [i32],
+    tail: i64,
+}
+
+enum Event {
+    Ping,
+    Code(i32),
+    Data(Inner, str),
+}
+
+fn main() -> i64 uses(none) { return 0; }
+"#,
+    );
+
+    let inner_id = blodus_hir::NodeId::from("Inner");
+    let inner_layout = compute_struct_layout(&inner_id, &hir).expect("Inner layout");
+    assert_eq!(inner_layout.align, 8);
+    assert_eq!(inner_layout.size, 16);
+    assert_eq!(inner_layout.fields[0].offset, 0);
+    assert_eq!(inner_layout.fields[1].offset, 8);
+
+    let outer_id = blodus_hir::NodeId::from("Outer");
+    let outer_layout = compute_struct_layout(&outer_id, &hir).expect("Outer layout");
+    assert_eq!(outer_layout.align, 8);
+    // Inner(16) + str(16) + [i32](16) + i64(8) = 56
+    assert_eq!(outer_layout.size, 56);
+    assert_eq!(outer_layout.fields[0].offset, 0);
+    assert_eq!(outer_layout.fields[1].offset, 16);
+    assert_eq!(outer_layout.fields[2].offset, 32);
+    assert_eq!(outer_layout.fields[3].offset, 48);
+
+    let event_id = blodus_hir::NodeId::from("Event");
+    let event_layout = compute_enum_layout(&event_id, &hir).expect("Event layout");
+    assert_eq!(event_layout.align, 8);
+    // tag(8) + max_payload(Inner(16) + str(16) = 32) = 40
+    assert_eq!(event_layout.size, 40);
+    assert_eq!(event_layout.variants[0].tag, 0);
+    assert!(event_layout.variants[0].fields.is_empty());
+    assert_eq!(event_layout.variants[1].tag, 1);
+    assert_eq!(event_layout.variants[1].fields[0].0, 0);
+    assert_eq!(event_layout.variants[2].tag, 2);
+    assert_eq!(event_layout.variants[2].fields[0].0, 0);
+    assert_eq!(event_layout.variants[2].fields[1].0, 16);
+
+    assert!(matches!(
+        compute_type_layout(&IrTy::Scalar(ScalarTy::Bool), &hir).unwrap(),
+        TypeLayout::Scalar { size: 8, align: 8 }
+    ));
+    assert!(matches!(
+        compute_type_layout(&IrTy::Str, &hir).unwrap(),
+        TypeLayout::Fat { size: 16, align: 8 }
+    ));
+}
+
+#[test]
+fn structs_nested_field_mutation_value_copy_and_sret_jit_and_aot() {
+    let hir = build_hir(
+        "structs.bld",
+        r#"
+struct Inner {
+    a: i32,
+    ok: bool,
+}
+
+struct Outer {
+    inner: Inner,
+    label: str,
+    count: i64,
+}
+
+fn make_outer(a: i32, count: i64, label: str) -> Outer uses(none) {
+    return Outer {
+        inner: Inner { a: a, ok: a > 0 },
+        label: label,
+        count: count,
+    };
+}
+
+fn bump_by_value(o_in: Outer) -> i64 uses(none) {
+    let mut o = o_in;
+    o.inner.a += 100;
+    o.count += 50;
+    return o.count;
+}
+
+fn bump_in_place(o: write Outer, delta: i32) uses(none) {
+    o.inner.a += delta;
+    o.count += 1;
+}
+
+fn main() -> i64 uses(io) {
+    let mut o = make_outer(10, 5, "alpha");
+    let copy = o;
+    o.inner.a = 22;
+    o.count += 3;
+
+    let mut via_val = bump_by_value(copy);
+    // `copy` must stay isolated from `bump_by_value` and `o` mutations.
+    bump_in_place(o, 8);
+    // Now o.inner.a = 30, o.count = 9; copy.inner.a = 10, copy.count = 5; via_val = 55.
+    let direct_read = make_outer(7, 2, "beta").inner.a;
+    println(o.label);
+    let mut ok_bonus = 0;
+    if copy.inner.ok {
+        ok_bonus = 1;
+    }
+    via_val += o.count + copy.count + ok_bonus;
+    let total = via_val + 1000;
+    println_int(direct_read);
+    return total + 100;
+}
+"#,
+    );
+
+    // via_val = 55 + 9 + 5 + 1 = 70 -> total = 1070 -> ret = 1170
+    // direct_read = 7, o.label = "alpha"
+    let (val, stdout) = run_main_jit_with_stdout(&hir).expect("jit structs");
+    assert_eq!(val, Some(JitValue::Int(1170)));
+    assert_eq!(stdout, "alpha\n7\n");
+
+    let aot_out = run_with_cranelift_aot(&hir, "structs_aot");
+    assert!(
+        aot_out.status.success(),
+        "AOT failed: stderr={}",
+        String::from_utf8_lossy(&aot_out.stderr)
+    );
+    assert_eq!(
+        normalize_newlines(&String::from_utf8_lossy(&aot_out.stdout)),
+        "alpha\n7\n1170\n"
+    );
+}
+
+#[test]
+fn enums_unit_payload_match_expr_and_stmt_jit_and_aot() {
+    let hir = build_hir(
+        "enums_match.bld",
+        r#"
+enum Mode {
+    Fast,
+    Safe,
+}
+
+struct Point {
+    x: i64,
+    y: i64,
+}
+
+enum Event {
+    Ping,
+    Value(i32),
+    Pair(i64, i64),
+    Moved(Point),
+    Tagged(str, [i64]),
+}
+
+fn make_event(kind: i64, items: read [i64]) -> Event uses(none) {
+    return match kind {
+        0 => Event::Ping,
+        1 => Event::Value(-7),
+        2 => Event::Pair(12, 30),
+        3 => Event::Moved(Point { x: 4, y: 9 }),
+        _ => Event::Tagged("ev", items),
+    };
+}
+
+fn eval_event(ev: Event) -> i64 uses(none) {
+    let bonus = match ev {
+        Event::Ping => { return 100; }
+        Event::Value(v) => {
+            let mut acc: i64 = 0;
+            if v < 0 {
+                acc = -10;
+            }
+            return acc;
+        }
+        Event::Pair(a, b) => a + b,
+        Event::Moved(p) => p.x + 1 + p.y,
+        Event::Tagged(label, nums) => len(label) + nums[0] + nums[2],
+    };
+    return bonus + 1;
+}
+
+fn log_event(ev: Event) uses(io) {
+    match ev {
+        Event::Ping => println("ping"),
+        Event::Value(v) => {
+            print_str("val=");
+            println_int(v);
+        }
+        Event::Pair(a, b) => println_int(a * b),
+        Event::Moved(p) => println_int(p.x + p.y),
+        Event::Tagged(label, nums) => {
+            print_str(label);
+            print_str(":");
+            println_int(len(nums));
+        }
+    }
+}
+
+fn classify_int_and_bool(n: i64, flag: bool) -> i64 uses(none) {
+    let a = match n {
+        -5 => 50,
+        0 => 10,
+        _ => 1,
+    };
+    let b = match flag {
+        true => 2,
+        false => 0,
+    };
+    return a + b;
+}
+
+fn main() -> i64 uses(io) {
+    let m1 = Mode::Fast;
+    let m2 = Mode::Safe;
+    let mut eq_score: i64 = 0;
+    if m1 == Mode::Fast && m1 != m2 {
+        eq_score = 5;
+    }
+
+    let items = [1, 2, 3];
+    let e0 = make_event(0, items);
+    let e1 = make_event(1, items);
+    let e2 = make_event(2, items);
+    let e3 = make_event(3, items);
+    let e4 = make_event(4, items);
+
+    log_event(e0);
+    log_event(e1);
+    log_event(e2);
+    log_event(e3);
+    log_event(e4);
+
+    // eval: 100 + (-10) + 43 + 15 + 7 = 155
+    // eq_score = 5
+    // classify(-5, true) = 52
+    return eq_score
+        + eval_event(e0)
+        + eval_event(e1)
+        + eval_event(e2)
+        + eval_event(e3)
+        + eval_event(e4)
+        + classify_int_and_bool(-5, true);
+}
+"#,
+    );
+
+    // 5 + 155 + 52 = 212
+    let expected_stdout = "ping\nval=-7\n360\n13\nev:3\n";
+    let (val, stdout) = run_main_jit_with_stdout(&hir).expect("jit enums_match");
+    assert_eq!(val, Some(JitValue::Int(212)));
+    assert_eq!(stdout, expected_stdout);
+
+    let aot_out = run_with_cranelift_aot(&hir, "enums_match_aot");
+    assert!(
+        aot_out.status.success(),
+        "AOT failed: stderr={}",
+        String::from_utf8_lossy(&aot_out.stderr)
+    );
+    assert_eq!(
+        normalize_newlines(&String::from_utf8_lossy(&aot_out.stdout)),
+        format!("{expected_stdout}212\n")
+    );
+}
+
+#[test]
+fn non_scalar_slices_struct_enum_str_work_in_jit_and_aot() {
+    let hir = build_hir(
+        "agg_slices.bld",
+        r#"
+struct Point {
+    x: i64,
+    y: i64,
+}
+
+enum Op {
+    Add(i64),
+    Mul(i64),
+}
+
+fn apply_all(pts: read [Point], ops: read [Op]) -> i64 uses(none) {
+    let mut acc: i64 = 0;
+    for i in 0..len(pts) {
+        let p = pts[i];
+        acc += p.x + p.y;
+    }
+    for i in 0..len(ops) {
+        let step = match ops[i] {
+            Op::Add(v) => v,
+            Op::Mul(v) => v * 2,
+        };
+        acc += step;
+    }
+    return acc;
+}
+
+fn main() -> i64 uses(io) {
+    let mut pts = [Point { x: 1, y: 2 }, Point { x: 3, y: 4 }];
+    pts[1].x = 10;
+    let ops = [Op::Add(5), Op::Mul(3)];
+    let labels = ["uno", "dos"];
+    println(labels[1]);
+    return apply_all(pts, ops) + len(labels);
+}
+"#,
+    );
+
+    // pts = [(1,2), (10,4)] -> 17; ops = 5 + 6 = 11; len(labels) = 2 -> 30
+    let (val, stdout) = run_main_jit_with_stdout(&hir).expect("jit non_scalar_slices");
+    assert_eq!(val, Some(JitValue::Int(30)));
+    assert_eq!(stdout, "dos\n");
+
+    let aot_out = run_with_cranelift_aot(&hir, "agg_slices_aot");
+    assert!(aot_out.status.success());
+    assert_eq!(
+        normalize_newlines(&String::from_utf8_lossy(&aot_out.stdout)),
+        "dos\n30\n"
+    );
+}
+
+#[test]
+fn rejects_aggregate_main_direct_aggregate_jit_call_and_immut_struct_write() {
+    let main_struct_hir = build_hir(
+        "main_struct.bld",
+        r#"
+struct Point { x: i64 }
+fn main() -> Point uses(none) {
+    return Point { x: 1 };
+}
+"#,
+    );
+    assert!(matches!(
+        run_main_jit(&main_struct_hir),
+        Err(CraneliftError::Unsupported(_))
+    ));
+    assert!(matches!(
+        emit_object(&main_struct_hir, ObjectKind::Executable),
+        Err(CraneliftError::Unsupported(_))
+    ));
+
+    let helper_hir = build_hir(
+        "helper_agg.bld",
+        r#"
+struct Point { x: i64 }
+fn make_point(x: i64) -> Point uses(none) {
+    return Point { x: x };
+}
+fn main() -> i64 uses(none) {
+    return make_point(42).x;
+}
+"#,
+    );
+    let jit = JitProgram::compile(&helper_hir, CompileMode::Program).expect("compile jit");
+    assert_eq!(jit.run_main().expect("run_main"), Some(JitValue::Int(42)));
+    assert!(matches!(
+        jit.call("make_point", &[42]),
+        Err(CraneliftError::Unsupported(_))
+    ));
+
+    // Bypass HIR typecheck via `lower_program` to confirm Cranelift itself enforces struct mutability.
+    let parsed = parse(
+        "immut_struct_write.bld",
+        r#"
+struct Point { x: i64 }
+fn f() -> i64 uses(none) {
+    let p = Point { x: 1 };
+    p.x = 2;
+    return p.x;
+}
+"#,
+    );
+    assert!(parsed.is_ok());
+    let lowered = blodus_hir::lower_program(&parsed.program);
+    assert!(matches!(
+        JitProgram::compile(&lowered.module, CompileMode::Library),
+        Err(CraneliftError::Type(_))
+    ));
 }

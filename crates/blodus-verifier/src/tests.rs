@@ -1184,3 +1184,60 @@ fn multiple_quantified_calls_on_array_literal_terminate_quickly() {
         );
     }
 }
+
+#[test]
+fn handles_struct_enum_match_and_str_without_panics() {
+    let src = r#"
+        struct Point { x: i64, y: i64 }
+        enum Color { Red, Blue }
+        enum Event { Ping, Value(i64) }
+
+        fn id_str(s: str) -> str uses(none) {
+            return s;
+        }
+
+        fn unit_enum_check(c: Color) -> bool
+            uses(none)
+            ensures c == Color::Red ==> result
+        {
+            return c == Color::Red;
+        }
+
+        fn use_struct_lit() -> i64 uses(none) {
+            let p = Point { x: 1, y: 2 };
+            return p.x + p.y;
+        }
+
+        fn use_match(ev: Event) -> i64 uses(none) {
+            return match ev {
+                Event::Ping => 0,
+                Event::Value(v) => v,
+            };
+        }
+    "#;
+    let hir = build_hir("v_new.bld", src);
+    let verifier = builtin_verifier();
+
+    let (s_point, _, d_point) = verifier.verify_function(&hir, &NodeId::from("Point"));
+    assert_eq!(s_point, NodeStatus::Skipped);
+    assert!(d_point.is_empty());
+
+    let (s_event, _, d_event) = verifier.verify_function(&hir, &NodeId::from("Event"));
+    assert_eq!(s_event, NodeStatus::Skipped);
+    assert!(d_event.is_empty());
+
+    let (s_str, _, d_str) = verifier.verify_function(&hir, &NodeId::from("id_str"));
+    assert_eq!(s_str, NodeStatus::Unsupported);
+    assert!(d_str.iter().any(|d| d.code == "W4003"));
+
+    let (s_unit, _, d_unit) = verifier.verify_function(&hir, &NodeId::from("unit_enum_check"));
+    assert_eq!(s_unit, NodeStatus::Verified, "diags: {d_unit:?}");
+
+    let (s_lit, _, d_lit) = verifier.verify_function(&hir, &NodeId::from("use_struct_lit"));
+    assert_eq!(s_lit, NodeStatus::Unsupported);
+    assert!(d_lit.iter().any(|d| d.code == "W4003"));
+
+    let (s_match, _, d_match) = verifier.verify_function(&hir, &NodeId::from("use_match"));
+    assert_eq!(s_match, NodeStatus::Unsupported);
+    assert!(d_match.iter().any(|d| d.code == "W4003"));
+}

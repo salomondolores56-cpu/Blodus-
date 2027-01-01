@@ -332,12 +332,17 @@ pub fn resolve_type(
                 refinements: Vec::new(),
             });
         }
+        "str" | "Arena" => {
+            return Err(EncodeError::unsupported(format!(
+                "Tipo '{name}' aún no soportado por el verificador"
+            )));
+        }
         _ => {}
     }
 
     if let Some(node) = lookup_type_node(module, caller_mod, name) {
-        if let HirNodeKind::Type(t) = &node.kind {
-            match &t.base_type {
+        match &node.kind {
+            HirNodeKind::Type(t) => match &t.base_type {
                 BaseType::Named(base_name) => {
                     let mut base =
                         resolve_type(module, node.hot_module.as_deref(), base_name, depth + 1)?;
@@ -356,38 +361,37 @@ pub fn resolve_type(
                     return Ok(base);
                 }
                 BaseType::Struct(fields) => {
-                    let mut resolved_fields = Vec::with_capacity(fields.len());
-                    for field in fields {
-                        let mut fty = resolve_type_expr(
-                            module,
-                            node.hot_module.as_deref(),
-                            &field.ty,
-                            depth + 1,
-                        )?;
-                        if matches!(
-                            fty,
-                            ResolvedType::Struct { .. } | ResolvedType::Array { .. }
-                        ) {
-                            return Err(EncodeError::unsupported(format!(
-                                "Campo compuesto '{}' en struct '{name}' no soportado",
-                                field.name
-                            )));
-                        }
-                        if let Some(r) = &field.ty.refinement {
-                            if let ResolvedType::Scalar { refinements, .. } = &mut fty {
-                                refinements.push(lower_expr(r));
-                            }
-                        }
-                        resolved_fields.push(ResolvedField {
-                            name: field.name.clone(),
-                            ty: fty,
-                        });
-                    }
-                    return Ok(ResolvedType::Struct {
-                        fields: resolved_fields,
-                    });
+                    return resolve_struct_fields(
+                        module,
+                        node.hot_module.as_deref(),
+                        name,
+                        fields,
+                        depth,
+                    );
                 }
+            },
+            HirNodeKind::Struct(s) => {
+                return resolve_struct_fields(
+                    module,
+                    node.hot_module.as_deref(),
+                    name,
+                    &s.fields,
+                    depth,
+                );
             }
+            HirNodeKind::Enum(e) => {
+                if e.variants.iter().any(|v| !v.fields.is_empty()) {
+                    return Err(EncodeError::unsupported(format!(
+                        "Enum con payload '{name}' aún no soportado por el verificador"
+                    )));
+                }
+                return Ok(ResolvedType::Scalar {
+                    sort: Sort::Enum(name.to_string()),
+                    bounds: None,
+                    refinements: Vec::new(),
+                });
+            }
+            HirNodeKind::Component(_) | HirNodeKind::Function(_) | HirNodeKind::System(_) => {}
         }
     }
 
@@ -396,6 +400,40 @@ pub fn resolve_type(
         sort: Sort::Enum(name.to_string()),
         bounds: None,
         refinements: Vec::new(),
+    })
+}
+
+fn resolve_struct_fields(
+    module: &HirModule,
+    caller_mod: Option<&str>,
+    name: &str,
+    fields: &[blodus_ast::Field],
+    depth: usize,
+) -> Result<ResolvedType, EncodeError> {
+    let mut resolved_fields = Vec::with_capacity(fields.len());
+    for field in fields {
+        let mut fty = resolve_type_expr(module, caller_mod, &field.ty, depth + 1)?;
+        if matches!(
+            fty,
+            ResolvedType::Struct { .. } | ResolvedType::Array { .. }
+        ) {
+            return Err(EncodeError::unsupported(format!(
+                "Campo compuesto '{}' en struct '{name}' no soportado",
+                field.name
+            )));
+        }
+        if let Some(r) = &field.ty.refinement {
+            if let ResolvedType::Scalar { refinements, .. } = &mut fty {
+                refinements.push(lower_expr(r));
+            }
+        }
+        resolved_fields.push(ResolvedField {
+            name: field.name.clone(),
+            ty: fty,
+        });
+    }
+    Ok(ResolvedType::Struct {
+        fields: resolved_fields,
     })
 }
 
@@ -419,15 +457,21 @@ fn lookup_type_node<'a>(
     if let Some(mod_name) = caller_mod {
         let qualified = NodeId::new(format!("{mod_name}::{name}"));
         if let Some(node) = module.get(&qualified) {
-            if matches!(node.kind, HirNodeKind::Type(_)) {
+            if matches!(
+                node.kind,
+                HirNodeKind::Type(_) | HirNodeKind::Struct(_) | HirNodeKind::Enum(_)
+            ) {
                 return Some(node);
             }
         }
     }
     let top = NodeId::new(name);
-    module
-        .get(&top)
-        .filter(|n| matches!(n.kind, HirNodeKind::Type(_)))
+    module.get(&top).filter(|n| {
+        matches!(
+            n.kind,
+            HirNodeKind::Type(_) | HirNodeKind::Struct(_) | HirNodeKind::Enum(_)
+        )
+    })
 }
 
 /// Construye la conjunción de cotas implícitas para `var`.
@@ -715,6 +759,12 @@ fn infer_hir_expr_sort(expr: &HirExpr, ctx: &EncodeCtx<'_>) -> Result<Sort, Enco
             _ => Ok(Sort::Int),
         },
         HirExprKind::Quantifier { .. } => Ok(Sort::Bool),
+        HirExprKind::StructLit { .. } => Err(EncodeError::unsupported(
+            "Literales 'struct' aún no soportados por el verificador".to_string(),
+        )),
+        HirExprKind::Match { .. } => Err(EncodeError::unsupported(
+            "Expresión 'match' aún no soportada por el verificador".to_string(),
+        )),
         HirExprKind::Range { .. } => Err(EncodeError::unsupported(
             "Rango 'start..end' solo válido dentro de 'for' o cuantificadores".to_string(),
         )),
@@ -854,6 +904,12 @@ pub fn encode_expr(
         }
         HirExprKind::Range { .. } => Err(EncodeError::unsupported(
             "Expresión de rango 'start..end' solo válida en 'for' o cuantificadores".to_string(),
+        )),
+        HirExprKind::StructLit { .. } => Err(EncodeError::unsupported(
+            "Literales 'struct' aún no soportados por el verificador".to_string(),
+        )),
+        HirExprKind::Match { .. } => Err(EncodeError::unsupported(
+            "Expresión 'match' aún no soportada por el verificador".to_string(),
         )),
         HirExprKind::Quantifier {
             kind,

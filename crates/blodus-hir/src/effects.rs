@@ -3,7 +3,8 @@
 use blodus_ast::{Diagnostic, DiagnosticPhase};
 
 use crate::hir::{
-    EffectSet, HirBlock, HirExpr, HirExprKind, HirModule, HirNodeKind, HirStmtKind, NodeId,
+    EffectSet, HirBlock, HirExpr, HirExprKind, HirMatchArmBody, HirModule, HirNodeKind,
+    HirStmtKind, NodeId,
 };
 
 /// Resuelve el `NodeId` declarado de una expresión invocada (`callee`), si existe en el módulo.
@@ -81,7 +82,10 @@ pub fn check_effects(module: &HirModule) -> Vec<Diagnostic> {
                     &mut diagnostics,
                 );
             }
-            HirNodeKind::Type(_) | HirNodeKind::Component(_) => {}
+            HirNodeKind::Type(_)
+            | HirNodeKind::Struct(_)
+            | HirNodeKind::Enum(_)
+            | HirNodeKind::Component(_) => {}
         }
     }
 
@@ -106,6 +110,7 @@ fn check_block(
                     caller_mod,
                     caller_effects,
                     value,
+                    for_bindings,
                     diagnostics,
                 );
             }
@@ -131,6 +136,7 @@ fn check_block(
                     caller_mod,
                     caller_effects,
                     target,
+                    for_bindings,
                     diagnostics,
                 );
                 check_expr(
@@ -139,6 +145,7 @@ fn check_block(
                     caller_mod,
                     caller_effects,
                     value,
+                    for_bindings,
                     diagnostics,
                 );
             }
@@ -153,6 +160,7 @@ fn check_block(
                     caller_mod,
                     caller_effects,
                     condition,
+                    for_bindings,
                     diagnostics,
                 );
                 check_block(
@@ -185,6 +193,7 @@ fn check_block(
                     caller_mod,
                     caller_effects,
                     condition,
+                    for_bindings,
                     diagnostics,
                 );
                 check_block(
@@ -210,6 +219,7 @@ fn check_block(
                     caller_mod,
                     caller_effects,
                     start,
+                    for_bindings,
                     diagnostics,
                 );
                 check_expr(
@@ -218,6 +228,7 @@ fn check_block(
                     caller_mod,
                     caller_effects,
                     end,
+                    for_bindings,
                     diagnostics,
                 );
                 for_bindings.push(binding.clone());
@@ -250,6 +261,7 @@ fn check_block(
                     caller_mod,
                     caller_effects,
                     expr,
+                    for_bindings,
                     diagnostics,
                 );
             }
@@ -264,6 +276,7 @@ fn check_expr(
     caller_mod: Option<&str>,
     caller_effects: &EffectSet,
     expr: &HirExpr,
+    for_bindings: &mut Vec<String>,
     diagnostics: &mut Vec<Diagnostic>,
 ) {
     match &expr.kind {
@@ -316,6 +329,7 @@ fn check_expr(
                 caller_mod,
                 caller_effects,
                 callee,
+                for_bindings,
                 diagnostics,
             );
             for arg in args {
@@ -325,6 +339,7 @@ fn check_expr(
                     caller_mod,
                     caller_effects,
                     arg,
+                    for_bindings,
                     diagnostics,
                 );
             }
@@ -336,6 +351,7 @@ fn check_expr(
                 caller_mod,
                 caller_effects,
                 expr,
+                for_bindings,
                 diagnostics,
             );
         }
@@ -346,6 +362,7 @@ fn check_expr(
                 caller_mod,
                 caller_effects,
                 left,
+                for_bindings,
                 diagnostics,
             );
             check_expr(
@@ -354,6 +371,7 @@ fn check_expr(
                 caller_mod,
                 caller_effects,
                 right,
+                for_bindings,
                 diagnostics,
             );
         }
@@ -364,6 +382,7 @@ fn check_expr(
                 caller_mod,
                 caller_effects,
                 object,
+                for_bindings,
                 diagnostics,
             );
         }
@@ -375,6 +394,7 @@ fn check_expr(
                     caller_mod,
                     caller_effects,
                     elem,
+                    for_bindings,
                     diagnostics,
                 );
             }
@@ -386,6 +406,7 @@ fn check_expr(
                 caller_mod,
                 caller_effects,
                 object,
+                for_bindings,
                 diagnostics,
             );
             check_expr(
@@ -394,6 +415,7 @@ fn check_expr(
                 caller_mod,
                 caller_effects,
                 index,
+                for_bindings,
                 diagnostics,
             );
         }
@@ -404,6 +426,7 @@ fn check_expr(
                 caller_mod,
                 caller_effects,
                 start,
+                for_bindings,
                 diagnostics,
             );
             check_expr(
@@ -412,6 +435,7 @@ fn check_expr(
                 caller_mod,
                 caller_effects,
                 end,
+                for_bindings,
                 diagnostics,
             );
         }
@@ -422,6 +446,7 @@ fn check_expr(
                 caller_mod,
                 caller_effects,
                 domain,
+                for_bindings,
                 diagnostics,
             );
             check_expr(
@@ -430,8 +455,59 @@ fn check_expr(
                 caller_mod,
                 caller_effects,
                 body,
+                for_bindings,
                 diagnostics,
             );
+        }
+        HirExprKind::StructLit { fields, .. } => {
+            for field in fields {
+                check_expr(
+                    module,
+                    caller_id,
+                    caller_mod,
+                    caller_effects,
+                    &field.value,
+                    for_bindings,
+                    diagnostics,
+                );
+            }
+        }
+        HirExprKind::Match { scrutinee, arms } => {
+            check_expr(
+                module,
+                caller_id,
+                caller_mod,
+                caller_effects,
+                scrutinee,
+                for_bindings,
+                diagnostics,
+            );
+            for arm in arms {
+                match &arm.body {
+                    HirMatchArmBody::Expr(e) => {
+                        check_expr(
+                            module,
+                            caller_id,
+                            caller_mod,
+                            caller_effects,
+                            e,
+                            for_bindings,
+                            diagnostics,
+                        );
+                    }
+                    HirMatchArmBody::Block(b) => {
+                        check_block(
+                            module,
+                            caller_id,
+                            caller_mod,
+                            caller_effects,
+                            b,
+                            for_bindings,
+                            diagnostics,
+                        );
+                    }
+                }
+            }
         }
         HirExprKind::IntLit(_)
         | HirExprKind::FloatLit(_)
@@ -451,6 +527,9 @@ fn node_effects<'a>(module: &'a HirModule, id: &NodeId) -> Option<&'a EffectSet>
     match &node.kind {
         HirNodeKind::Function(f) => Some(&f.effects),
         HirNodeKind::System(s) => Some(&s.effects),
-        HirNodeKind::Type(_) | HirNodeKind::Component(_) => None,
+        HirNodeKind::Type(_)
+        | HirNodeKind::Struct(_)
+        | HirNodeKind::Enum(_)
+        | HirNodeKind::Component(_) => None,
     }
 }

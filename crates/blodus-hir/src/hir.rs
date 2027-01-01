@@ -4,8 +4,8 @@ use std::collections::{BTreeMap, BTreeSet};
 use std::fmt::{self, Write as _};
 
 use blodus_ast::{
-    AccessMode, BaseType, BinaryOp, ContractKind, Effects, Field, Param, QuantifierKind, QueryItem,
-    Span, TypeExpr, UnaryOp,
+    AccessMode, BaseType, BinaryOp, ContractKind, Effects, EnumVariant, Field, Param, Pattern,
+    PatternBindingKind, PatternKind, QuantifierKind, QueryItem, Span, TypeExpr, UnaryOp,
 };
 
 /// Identificador canónico y cualificado de un nodo en el HIR/SMG (p.ej. `modulo::fn`).
@@ -155,6 +155,16 @@ impl HirNode {
                 write_fields(&c.fields, &mut out);
                 out.push('}');
             }
+            HirNodeKind::Struct(s) => {
+                let _ = write!(out, "struct:{}{{", self.id);
+                write_fields(&s.fields, &mut out);
+                out.push('}');
+            }
+            HirNodeKind::Enum(e) => {
+                let _ = write!(out, "enum:{}{{", self.id);
+                write_enum_variants(&e.variants, &mut out);
+                out.push('}');
+            }
             HirNodeKind::Function(f) => {
                 let _ = write!(out, "fn:{}(", self.id);
                 write_params(&f.params, &mut out);
@@ -217,6 +227,16 @@ impl HirNode {
                     }
                 }
             }
+            HirNodeKind::Struct(s) => {
+                for f in &s.fields {
+                    if let Some(r) = &f.ty.refinement {
+                        let _ = write!(out, "field:{}:where(", f.name);
+                        write_ast_expr(r, &mut out);
+                        out.push_str(");");
+                    }
+                }
+            }
+            HirNodeKind::Enum(_) => {}
             HirNodeKind::Function(f) => {
                 for p in &f.params {
                     if let Some(r) = &p.ty.refinement {
@@ -252,7 +272,10 @@ impl HirNode {
     pub fn normalized_body(&self) -> String {
         let mut out = String::new();
         match &self.kind {
-            HirNodeKind::Type(_) | HirNodeKind::Component(_) => {}
+            HirNodeKind::Type(_)
+            | HirNodeKind::Component(_)
+            | HirNodeKind::Struct(_)
+            | HirNodeKind::Enum(_) => {}
             HirNodeKind::Function(f) => write_block(&f.body, &mut out),
             HirNodeKind::System(s) => write_block(&s.body, &mut out),
         }
@@ -264,9 +287,25 @@ impl HirNode {
 #[derive(Debug, Clone, PartialEq)]
 pub enum HirNodeKind {
     Type(HirType),
+    Struct(HirStruct),
+    Enum(HirEnum),
     Component(HirComponent),
     Function(HirFunction),
     System(HirSystem),
+}
+
+/// Declaración `struct` en el HIR.
+#[derive(Debug, Clone, PartialEq)]
+pub struct HirStruct {
+    pub name: String,
+    pub fields: Vec<Field>,
+}
+
+/// Declaración `enum` en el HIR.
+#[derive(Debug, Clone, PartialEq)]
+pub struct HirEnum {
+    pub name: String,
+    pub variants: Vec<EnumVariant>,
 }
 
 /// Declaración `type` en el HIR.
@@ -417,6 +456,37 @@ pub enum HirExprKind {
         domain: Box<HirExpr>,
         body: Box<HirExpr>,
     },
+    StructLit {
+        path: Vec<String>,
+        fields: Vec<HirStructLitField>,
+    },
+    Match {
+        scrutinee: Box<HirExpr>,
+        arms: Vec<HirMatchArm>,
+    },
+}
+
+/// Campo inicializado en un literal `struct` del HIR.
+#[derive(Debug, Clone, PartialEq)]
+pub struct HirStructLitField {
+    pub name: String,
+    pub value: HirExpr,
+    pub span: Span,
+}
+
+/// Brazo de `match` en el HIR.
+#[derive(Debug, Clone, PartialEq)]
+pub struct HirMatchArm {
+    pub pattern: Pattern,
+    pub body: HirMatchArmBody,
+    pub span: Span,
+}
+
+/// Cuerpo de un brazo de `match` en el HIR.
+#[derive(Debug, Clone, PartialEq)]
+pub enum HirMatchArmBody {
+    Expr(HirExpr),
+    Block(HirBlock),
 }
 
 // -----------------------------------------------------------------------------
@@ -431,6 +501,25 @@ fn write_fields(fields: &[Field], out: &mut String) {
         out.push_str(&f.name);
         out.push(':');
         write_type_expr(&f.ty, out);
+    }
+}
+
+fn write_enum_variants(variants: &[EnumVariant], out: &mut String) {
+    for (i, v) in variants.iter().enumerate() {
+        if i > 0 {
+            out.push(',');
+        }
+        out.push_str(&v.name);
+        if !v.fields.is_empty() {
+            out.push('(');
+            for (j, fty) in v.fields.iter().enumerate() {
+                if j > 0 {
+                    out.push(',');
+                }
+                write_type_expr(fty, out);
+            }
+            out.push(')');
+        }
     }
 }
 
@@ -678,6 +767,62 @@ fn write_hir_expr(expr: &HirExpr, out: &mut String) {
             write_hir_expr(body, out);
             out.push(')');
         }
+        HirExprKind::StructLit { path, fields } => {
+            out.push_str(&path.join("::"));
+            out.push('{');
+            for (i, f) in fields.iter().enumerate() {
+                if i > 0 {
+                    out.push(',');
+                }
+                out.push_str(&f.name);
+                out.push(':');
+                write_hir_expr(&f.value, out);
+            }
+            out.push('}');
+        }
+        HirExprKind::Match { scrutinee, arms } => {
+            out.push_str("match(");
+            write_hir_expr(scrutinee, out);
+            out.push_str("){");
+            for (i, arm) in arms.iter().enumerate() {
+                if i > 0 {
+                    out.push(',');
+                }
+                write_pattern(&arm.pattern, out);
+                out.push_str("=>");
+                match &arm.body {
+                    HirMatchArmBody::Expr(e) => write_hir_expr(e, out),
+                    HirMatchArmBody::Block(b) => write_block(b, out),
+                }
+            }
+            out.push('}');
+        }
+    }
+}
+
+fn write_pattern(pattern: &Pattern, out: &mut String) {
+    match &pattern.kind {
+        PatternKind::Wildcard => out.push('_'),
+        PatternKind::BoolLit(b) => out.push_str(if *b { "true" } else { "false" }),
+        PatternKind::IntLit(v) => {
+            let _ = write!(out, "{v}");
+        }
+        PatternKind::Variant { path, bindings } => {
+            out.push_str(&path.join("::"));
+            if !bindings.is_empty() {
+                out.push('(');
+                for (i, b) in bindings.iter().enumerate() {
+                    if i > 0 {
+                        out.push(',');
+                    }
+                    match &b.kind {
+                        PatternBindingKind::Ident(id) => out.push_str(id),
+                        PatternBindingKind::Wildcard => out.push('_'),
+                    }
+                }
+                out.push(')');
+            }
+        }
     }
 }
 
@@ -766,6 +911,40 @@ fn write_ast_expr(expr: &blodus_ast::Expr, out: &mut String) {
             out.push_str("=>");
             write_ast_expr(body, out);
             out.push(')');
+        }
+        ExprKind::StructLit { path, fields } => {
+            out.push_str(&path.join("::"));
+            out.push('{');
+            for (i, f) in fields.iter().enumerate() {
+                if i > 0 {
+                    out.push(',');
+                }
+                out.push_str(&f.name);
+                out.push(':');
+                write_ast_expr(&f.value, out);
+            }
+            out.push('}');
+        }
+        ExprKind::Match { scrutinee, arms } => {
+            out.push_str("match(");
+            write_ast_expr(scrutinee, out);
+            out.push_str("){");
+            for (i, arm) in arms.iter().enumerate() {
+                if i > 0 {
+                    out.push(',');
+                }
+                write_pattern(&arm.pattern, out);
+                out.push_str("=>");
+                match &arm.body {
+                    blodus_ast::MatchArmBody::Expr(e) => write_ast_expr(e, out),
+                    blodus_ast::MatchArmBody::Block(b) => {
+                        out.push('{');
+                        let _ = write!(out, "{}stmts", b.stmts.len());
+                        out.push('}');
+                    }
+                }
+            }
+            out.push('}');
         }
     }
 }

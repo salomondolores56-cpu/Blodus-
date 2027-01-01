@@ -20,7 +20,10 @@ pub use error::CraneliftError;
 pub use jit::{run_main_jit, run_main_jit_with_stdout, JitProgram, JitValue};
 pub use lower::CompileMode;
 pub use runtime::{register_runtime_symbols, RuntimeRegistry, RuntimeSymbol};
-pub use types::{IrTy, ScalarTy};
+pub use types::{
+    compute_enum_layout, compute_struct_layout, compute_type_layout, EnumLayout, FieldLayout, IrTy,
+    ScalarTy, StructLayout, TypeLayout, VariantLayout,
+};
 
 /// Identificador canónico de este crate dentro del workspace.
 pub const CRATE_NAME: &str = "blodus-codegen-cranelift";

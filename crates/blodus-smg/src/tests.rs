@@ -587,3 +587,109 @@ fn slice_element_type_refs_invalidate_dependents() {
         vec![NodeId::from("process")]
     );
 }
+
+#[test]
+fn struct_and_enum_layout_changes_invalidate_hash_and_dependents() {
+    let v1 = r#"
+        struct Point { x: i64, y: i64 }
+        enum Event { Ping, Value(i64) }
+
+        fn handle(ev: Event) -> i64 uses(none) {
+            let p = Point { x: 1, y: 2 };
+            return match ev {
+                Event::Ping => p.x,
+                Event::Value(v) => v + p.y,
+            };
+        }
+    "#;
+    let v2_struct_changed = r#"
+        struct Point { x: i64, y: i64, z: i64 }
+        enum Event { Ping, Value(i64) }
+
+        fn handle(ev: Event) -> i64 uses(none) {
+            let p = Point { x: 1, y: 2, z: 3 };
+            return match ev {
+                Event::Ping => p.x,
+                Event::Value(v) => v + p.y,
+            };
+        }
+    "#;
+    let v3_enum_changed = r#"
+        struct Point { x: i64, y: i64, z: i64 }
+        enum Event { Ping, Value(i32) }
+
+        fn handle(ev: Event) -> i64 uses(none) {
+            let p = Point { x: 1, y: 2, z: 3 };
+            return match ev {
+                Event::Ping => p.x,
+                Event::Value(v) => v + p.y,
+            };
+        }
+    "#;
+
+    let mut smg = SemanticGraph::in_memory();
+    let hir1 = build_hir("se.bld", v1);
+    let _ = smg.compute_diff(&hir1);
+    let h_point_1 = smg.current_hash(&NodeId::from("Point")).unwrap();
+    let h_event_1 = smg.current_hash(&NodeId::from("Event")).unwrap();
+    let h_handle_1 = smg.current_hash(&NodeId::from("handle")).unwrap();
+
+    let rep2 = smg.compute_diff_report(&build_hir("se.bld", v2_struct_changed));
+    assert!(rep2.interface_changed.contains(&NodeId::from("Point")));
+    assert_ne!(smg.current_hash(&NodeId::from("Point")).unwrap(), h_point_1);
+    assert_ne!(
+        smg.current_hash(&NodeId::from("handle")).unwrap(),
+        h_handle_1
+    );
+
+    let rep3 = smg.compute_diff_report(&build_hir("se.bld", v3_enum_changed));
+    assert!(rep3.interface_changed.contains(&NodeId::from("Event")));
+    assert_ne!(smg.current_hash(&NodeId::from("Event")).unwrap(), h_event_1);
+    assert!(rep3
+        .invalidated_by_dependency
+        .contains(&NodeId::from("handle")));
+}
+
+#[test]
+fn export_slice_includes_struct_and_enum_used_in_signature_and_body() {
+    let src = r#"
+        struct Point { x: i64, y: i64 }
+        enum Event { Ping, Value(i64) }
+        struct Unrelated { flag: bool }
+
+        fn helper(ev: Event) -> i64 uses(none) {
+            let p = Point { x: 10, y: 20 };
+            return match ev {
+                Event::Ping => p.x,
+                Event::Value(v) => v + p.y,
+            };
+        }
+
+        fn other() -> i64 uses(none) {
+            let u = Unrelated { flag: true };
+            if u.flag {
+                return 1;
+            }
+            return 0;
+        }
+    "#;
+
+    let mut smg = SemanticGraph::in_memory();
+    smg.register_source("slice_se.bld", src);
+    let _ = smg.compute_diff(&build_hir("slice_se.bld", src));
+
+    let slice = smg.export_slice(&NodeId::from("helper")).unwrap();
+    let deps_text = slice.dependency_contracts.join("\n");
+    assert!(
+        deps_text.contains("struct Point { x: i64, y: i64 }"),
+        "falta Point en slice:\n{deps_text}"
+    );
+    assert!(
+        deps_text.contains("enum Event { Ping, Value(i64) }"),
+        "falta Event en slice:\n{deps_text}"
+    );
+    assert!(
+        !deps_text.contains("Unrelated"),
+        "Unrelated se filtró en slice:\n{deps_text}"
+    );
+}

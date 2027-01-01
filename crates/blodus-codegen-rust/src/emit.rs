@@ -4,12 +4,13 @@ use std::collections::{BTreeMap, BTreeSet};
 use std::fmt::Write as _;
 
 use blodus_ast::{
-    AccessMode, BaseType, BinaryOp, ContractKind, Expr, ExprKind, Field, QuantifierKind, TypeExpr,
-    UnaryOp,
+    AccessMode, BaseType, BinaryOp, ContractKind, EnumVariant, Expr, ExprKind, Field, Pattern,
+    PatternBindingKind, PatternKind, QuantifierKind, TypeExpr, UnaryOp,
 };
 use blodus_hir::{
-    resolve_callee, HirBlock, HirComponent, HirContract, HirExpr, HirExprKind, HirFunction,
-    HirModule, HirNode, HirNodeKind, HirStmt, HirStmtKind, HirSystem, HirType, NodeId,
+    resolve_callee, HirBlock, HirComponent, HirContract, HirEnum, HirExpr, HirExprKind,
+    HirFunction, HirMatchArm, HirMatchArmBody, HirModule, HirNode, HirNodeKind, HirStmt,
+    HirStmtKind, HirStruct, HirSystem, HirType, NodeId,
 };
 
 use crate::error::CodegenError;
@@ -150,7 +151,10 @@ impl ParamKind {
 
 struct ModuleInfo {
     implicit_enums: BTreeMap<String, BTreeSet<String>>,
-    non_copy_types: BTreeSet<String>,
+    non_copy_nodes: BTreeSet<NodeId>,
+    non_copy_names: BTreeSet<String>,
+    lifetime_nodes: BTreeSet<NodeId>,
+    lifetime_names: BTreeSet<String>,
     fn_param_kinds: BTreeMap<NodeId, Vec<ParamKind>>,
     uses_max: bool,
     uses_min: bool,
@@ -175,6 +179,14 @@ impl ModuleInfo {
                     declared_names.insert(t.name.clone());
                     declared_names.insert(node.id.as_str().to_string());
                 }
+                HirNodeKind::Struct(s) => {
+                    declared_names.insert(s.name.clone());
+                    declared_names.insert(node.id.as_str().to_string());
+                }
+                HirNodeKind::Enum(e) => {
+                    declared_names.insert(e.name.clone());
+                    declared_names.insert(node.id.as_str().to_string());
+                }
                 HirNodeKind::Component(c) => {
                     declared_names.insert(c.name.clone());
                     declared_names.insert(node.id.as_str().to_string());
@@ -191,7 +203,8 @@ impl ModuleInfo {
             }
         }
 
-        let non_copy_types = compute_non_copy_types(module);
+        let (non_copy_nodes, non_copy_names) = compute_non_copy_types(module);
+        let (lifetime_nodes, lifetime_names) = compute_lifetime_types(module);
 
         let mut implicit_enums: BTreeMap<String, BTreeSet<String>> = BTreeMap::new();
         let mut uses_max = false;
@@ -249,29 +262,166 @@ impl ModuleInfo {
                         &mut uses_min,
                     );
                 }
-                HirNodeKind::Type(_) | HirNodeKind::Component(_) => {}
+                HirNodeKind::Type(_)
+                | HirNodeKind::Struct(_)
+                | HirNodeKind::Enum(_)
+                | HirNodeKind::Component(_) => {}
             }
         }
 
         Self {
             implicit_enums,
-            non_copy_types,
+            non_copy_nodes,
+            non_copy_names,
+            lifetime_nodes,
+            lifetime_names,
             fn_param_kinds,
             uses_max,
             uses_min,
         }
     }
 
-    fn is_copy_fields(&self, fields: &[Field]) -> bool {
-        fields.iter().all(|f| {
-            f.ty.access != Some(AccessMode::Write) && !self.non_copy_types.contains(&f.ty.name)
+    fn is_type_expr_copy(
+        &self,
+        module: &HirModule,
+        caller_mod: Option<&str>,
+        ty: &TypeExpr,
+    ) -> bool {
+        is_type_expr_copy_with_sets(
+            module,
+            caller_mod,
+            ty,
+            &self.non_copy_nodes,
+            &self.non_copy_names,
+        )
+    }
+
+    fn is_copy_fields(
+        &self,
+        module: &HirModule,
+        caller_mod: Option<&str>,
+        fields: &[Field],
+    ) -> bool {
+        fields
+            .iter()
+            .all(|f| self.is_type_expr_copy(module, caller_mod, &f.ty))
+    }
+
+    fn is_copy_enum(
+        &self,
+        module: &HirModule,
+        caller_mod: Option<&str>,
+        enum_decl: &HirEnum,
+    ) -> bool {
+        enum_decl.variants.iter().all(|v| {
+            v.fields
+                .iter()
+                .all(|fty| self.is_type_expr_copy(module, caller_mod, fty))
         })
+    }
+
+    fn has_lifetime_type(
+        &self,
+        module: &HirModule,
+        caller_mod: Option<&str>,
+        ty: &TypeExpr,
+    ) -> bool {
+        type_expr_has_lifetime(
+            module,
+            caller_mod,
+            ty,
+            &self.lifetime_nodes,
+            &self.lifetime_names,
+        )
+    }
+
+    fn is_nominal_lifetime(
+        &self,
+        module: &HirModule,
+        caller_mod: Option<&str>,
+        name: &str,
+    ) -> bool {
+        if let Some(id) = resolve_type_node_id(module, caller_mod, name) {
+            self.lifetime_nodes.contains(&id)
+        } else {
+            self.lifetime_names.contains(name)
+        }
     }
 }
 
-fn compute_non_copy_types(module: &HirModule) -> BTreeSet<String> {
-    let mut non_copy = BTreeSet::new();
-    non_copy.insert("String".to_string());
+fn resolve_type_node_id(
+    module: &HirModule,
+    caller_mod: Option<&str>,
+    name: &str,
+) -> Option<NodeId> {
+    if name.contains("::") {
+        let id = NodeId::new(name);
+        return module.nodes.contains_key(&id).then_some(id);
+    }
+    if let Some(mod_name) = caller_mod {
+        let qualified = NodeId::new(format!("{mod_name}::{name}"));
+        if module.nodes.contains_key(&qualified) {
+            return Some(qualified);
+        }
+    }
+    let top = NodeId::new(name);
+    module.nodes.contains_key(&top).then_some(top)
+}
+
+fn resolve_path_node_id(
+    module: &HirModule,
+    caller_mod: Option<&str>,
+    path: &[String],
+) -> Option<NodeId> {
+    if path.is_empty() {
+        return None;
+    }
+    if path.len() == 1 {
+        return resolve_type_node_id(module, caller_mod, &path[0]);
+    }
+    let joined = path.join("::");
+    let direct = NodeId::new(joined.as_str());
+    if module.nodes.contains_key(&direct) {
+        return Some(direct);
+    }
+    if let Some(mod_name) = caller_mod {
+        let qualified = NodeId::new(format!("{mod_name}::{joined}"));
+        if module.nodes.contains_key(&qualified) {
+            return Some(qualified);
+        }
+    }
+    None
+}
+
+fn is_type_expr_copy_with_sets(
+    module: &HirModule,
+    caller_mod: Option<&str>,
+    ty: &TypeExpr,
+    non_copy_nodes: &BTreeSet<NodeId>,
+    non_copy_names: &BTreeSet<String>,
+) -> bool {
+    if ty.access == Some(AccessMode::Write) {
+        return false;
+    }
+    // `&'a [T]` es siempre `Copy` en Rust.
+    if ty.slice_elem().is_some() {
+        return true;
+    }
+    // `&'a str` es `Copy` en Rust; `String` no lo es.
+    if ty.name == "str" {
+        return true;
+    }
+    if let Some(id) = resolve_type_node_id(module, caller_mod, &ty.name) {
+        !non_copy_nodes.contains(&id)
+    } else {
+        !non_copy_names.contains(&ty.name)
+    }
+}
+
+fn compute_non_copy_types(module: &HirModule) -> (BTreeSet<NodeId>, BTreeSet<String>) {
+    let mut non_copy_nodes = BTreeSet::new();
+    let mut non_copy_names = BTreeSet::new();
+    non_copy_names.insert("String".to_string());
 
     loop {
         let mut changed = false;
@@ -279,28 +429,82 @@ fn compute_non_copy_types(module: &HirModule) -> BTreeSet<String> {
             let Some(node) = module.get(id) else {
                 continue;
             };
+            let caller_mod = node.hot_module.as_deref();
             let is_non_copy = match &node.kind {
                 HirNodeKind::Type(t) => match &t.base_type {
-                    BaseType::Named(base) => non_copy.contains(base),
-                    BaseType::Struct(fields) => {
-                        fields.iter().any(|f| non_copy.contains(&f.ty.name))
+                    BaseType::Named(base) => {
+                        if let Some(target) = resolve_type_node_id(module, caller_mod, base) {
+                            non_copy_nodes.contains(&target)
+                        } else {
+                            non_copy_names.contains(base)
+                        }
                     }
+                    BaseType::Struct(fields) => fields.iter().any(|f| {
+                        !is_type_expr_copy_with_sets(
+                            module,
+                            caller_mod,
+                            &f.ty,
+                            &non_copy_nodes,
+                            &non_copy_names,
+                        )
+                    }),
                 },
-                HirNodeKind::Component(c) => c.fields.iter().any(|f| non_copy.contains(&f.ty.name)),
+                HirNodeKind::Struct(s) => s.fields.iter().any(|f| {
+                    !is_type_expr_copy_with_sets(
+                        module,
+                        caller_mod,
+                        &f.ty,
+                        &non_copy_nodes,
+                        &non_copy_names,
+                    )
+                }),
+                HirNodeKind::Enum(e) => e.variants.iter().any(|v| {
+                    v.fields.iter().any(|fty| {
+                        !is_type_expr_copy_with_sets(
+                            module,
+                            caller_mod,
+                            fty,
+                            &non_copy_nodes,
+                            &non_copy_names,
+                        )
+                    })
+                }),
+                HirNodeKind::Component(c) => c.fields.iter().any(|f| {
+                    !is_type_expr_copy_with_sets(
+                        module,
+                        caller_mod,
+                        &f.ty,
+                        &non_copy_nodes,
+                        &non_copy_names,
+                    )
+                }),
                 HirNodeKind::Function(_) | HirNodeKind::System(_) => false,
             };
             if is_non_copy {
-                if non_copy.insert(id.as_str().to_string()) {
+                if non_copy_nodes.insert(id.clone()) {
+                    changed = true;
+                }
+                if non_copy_names.insert(id.as_str().to_string()) {
                     changed = true;
                 }
                 match &node.kind {
                     HirNodeKind::Type(t) => {
-                        if non_copy.insert(t.name.clone()) {
+                        if non_copy_names.insert(t.name.clone()) {
+                            changed = true;
+                        }
+                    }
+                    HirNodeKind::Struct(s) => {
+                        if non_copy_names.insert(s.name.clone()) {
+                            changed = true;
+                        }
+                    }
+                    HirNodeKind::Enum(e) => {
+                        if non_copy_names.insert(e.name.clone()) {
                             changed = true;
                         }
                     }
                     HirNodeKind::Component(c) => {
-                        if non_copy.insert(c.name.clone()) {
+                        if non_copy_names.insert(c.name.clone()) {
                             changed = true;
                         }
                     }
@@ -313,7 +517,124 @@ fn compute_non_copy_types(module: &HirModule) -> BTreeSet<String> {
         }
     }
 
-    non_copy
+    (non_copy_nodes, non_copy_names)
+}
+
+fn type_expr_has_lifetime(
+    module: &HirModule,
+    caller_mod: Option<&str>,
+    ty: &TypeExpr,
+    lifetime_nodes: &BTreeSet<NodeId>,
+    lifetime_names: &BTreeSet<String>,
+) -> bool {
+    if ty.slice_elem().is_some() || ty.name == "str" || ty.access.is_some() {
+        return true;
+    }
+    if let Some(id) = resolve_type_node_id(module, caller_mod, &ty.name) {
+        lifetime_nodes.contains(&id)
+    } else {
+        lifetime_names.contains(&ty.name)
+    }
+}
+
+fn compute_lifetime_types(module: &HirModule) -> (BTreeSet<NodeId>, BTreeSet<String>) {
+    let mut lifetime_nodes = BTreeSet::new();
+    let mut lifetime_names = BTreeSet::new();
+
+    loop {
+        let mut changed = false;
+        for id in &module.order {
+            let Some(node) = module.get(id) else {
+                continue;
+            };
+            let caller_mod = node.hot_module.as_deref();
+            let has_lt = match &node.kind {
+                HirNodeKind::Type(t) => match &t.base_type {
+                    BaseType::Named(base) => {
+                        base == "str"
+                            || resolve_type_node_id(module, caller_mod, base)
+                                .is_some_and(|target| lifetime_nodes.contains(&target))
+                            || lifetime_names.contains(base)
+                    }
+                    BaseType::Struct(fields) => fields.iter().any(|f| {
+                        type_expr_has_lifetime(
+                            module,
+                            caller_mod,
+                            &f.ty,
+                            &lifetime_nodes,
+                            &lifetime_names,
+                        )
+                    }),
+                },
+                HirNodeKind::Struct(s) => s.fields.iter().any(|f| {
+                    type_expr_has_lifetime(
+                        module,
+                        caller_mod,
+                        &f.ty,
+                        &lifetime_nodes,
+                        &lifetime_names,
+                    )
+                }),
+                HirNodeKind::Enum(e) => e.variants.iter().any(|v| {
+                    v.fields.iter().any(|fty| {
+                        type_expr_has_lifetime(
+                            module,
+                            caller_mod,
+                            fty,
+                            &lifetime_nodes,
+                            &lifetime_names,
+                        )
+                    })
+                }),
+                HirNodeKind::Component(c) => c.fields.iter().any(|f| {
+                    type_expr_has_lifetime(
+                        module,
+                        caller_mod,
+                        &f.ty,
+                        &lifetime_nodes,
+                        &lifetime_names,
+                    )
+                }),
+                HirNodeKind::Function(_) | HirNodeKind::System(_) => false,
+            };
+            if has_lt {
+                if lifetime_nodes.insert(id.clone()) {
+                    changed = true;
+                }
+                if lifetime_names.insert(id.as_str().to_string()) {
+                    changed = true;
+                }
+                match &node.kind {
+                    HirNodeKind::Type(t) => {
+                        if lifetime_names.insert(t.name.clone()) {
+                            changed = true;
+                        }
+                    }
+                    HirNodeKind::Struct(s) => {
+                        if lifetime_names.insert(s.name.clone()) {
+                            changed = true;
+                        }
+                    }
+                    HirNodeKind::Enum(e) => {
+                        if lifetime_names.insert(e.name.clone()) {
+                            changed = true;
+                        }
+                    }
+                    HirNodeKind::Component(c) => {
+                        if lifetime_names.insert(c.name.clone()) {
+                            changed = true;
+                        }
+                    }
+                    HirNodeKind::Function(_) | HirNodeKind::System(_) => {}
+                }
+            }
+        }
+        if !changed {
+            break;
+        }
+    }
+
+    (lifetime_nodes, lifetime_names)
 }
 
 fn scan_block(
@@ -707,6 +1028,59 @@ fn scan_expr(
                 uses_min,
             );
         }
+        HirExprKind::StructLit { fields, .. } => {
+            for f in fields {
+                scan_expr(
+                    module,
+                    caller_mod,
+                    &f.value,
+                    declared_names,
+                    enums,
+                    check_builtins,
+                    uses_max,
+                    uses_min,
+                );
+            }
+        }
+        HirExprKind::Match { scrutinee, arms } => {
+            scan_expr(
+                module,
+                caller_mod,
+                scrutinee,
+                declared_names,
+                enums,
+                check_builtins,
+                uses_max,
+                uses_min,
+            );
+            for arm in arms {
+                match &arm.body {
+                    HirMatchArmBody::Expr(e) => {
+                        scan_expr(
+                            module,
+                            caller_mod,
+                            e,
+                            declared_names,
+                            enums,
+                            check_builtins,
+                            uses_max,
+                            uses_min,
+                        );
+                    }
+                    HirMatchArmBody::Block(b) => {
+                        scan_block(
+                            module,
+                            caller_mod,
+                            b,
+                            declared_names,
+                            enums,
+                            uses_max,
+                            uses_min,
+                        );
+                    }
+                }
+            }
+        }
         HirExprKind::IntLit(_)
         | HirExprKind::FloatLit(_)
         | HirExprKind::BoolLit(_)
@@ -755,23 +1129,29 @@ impl<'a> EmitCtx<'a> {
         indent: usize,
         out: &mut String,
     ) -> Result<(), CodegenError> {
+        let caller_mod = node.hot_module.as_deref();
         match &node.kind {
-            HirNodeKind::Type(t) => self.emit_type_decl(t, indent, out),
-            HirNodeKind::Component(c) => self.emit_component(c, indent, out),
-            HirNodeKind::Function(f) => {
-                self.emit_function(node.hot_module.as_deref(), f, indent, out)
-            }
-            HirNodeKind::System(s) => self.emit_system(node.hot_module.as_deref(), s, indent, out),
+            HirNodeKind::Type(t) => self.emit_type_decl(node, t, indent, out),
+            HirNodeKind::Struct(s) => self.emit_struct_decl(node, s, indent, out),
+            HirNodeKind::Enum(e) => self.emit_enum_decl(node, e, indent, out),
+            HirNodeKind::Component(c) => self.emit_component(node, c, indent, out),
+            HirNodeKind::Function(f) => self.emit_function(caller_mod, f, indent, out),
+            HirNodeKind::System(s) => self.emit_system(caller_mod, s, indent, out),
         }
     }
 
     fn emit_type_decl(
         &self,
+        node: &HirNode,
         ty: &HirType,
         indent: usize,
         out: &mut String,
     ) -> Result<(), CodegenError> {
         let pad = "    ".repeat(indent);
+        let caller_mod = node.hot_module.as_deref();
+        let has_lt = self.info.lifetime_nodes.contains(&node.id);
+        let lt_param = if has_lt { "<'a>" } else { "" };
+
         if self.opts.include_proof_comments {
             if let Some(refinement) = &ty.refinement {
                 let _ = writeln!(out, "{pad}/// where {}", format_hir_expr(refinement));
@@ -780,43 +1160,125 @@ impl<'a> EmitCtx<'a> {
 
         match &ty.base_type {
             BaseType::Named(base) => {
-                let _ = writeln!(out, "{pad}pub type {} = {base};", ty.name);
+                let formatted_base = if base == "str" {
+                    "&'a str".to_string()
+                } else if self.info.is_nominal_lifetime(self.module, caller_mod, base) {
+                    format!("{base}<'a>")
+                } else {
+                    base.clone()
+                };
+                let _ = writeln!(
+                    out,
+                    "{pad}pub type {}{lt_param} = {formatted_base};",
+                    ty.name
+                );
             }
             BaseType::Struct(fields) => {
-                let derive = if self.info.is_copy_fields(fields) {
+                let derive = if self.info.is_copy_fields(self.module, caller_mod, fields) {
                     "#[derive(Debug, Clone, Copy, PartialEq)]"
                 } else {
                     "#[derive(Debug, Clone, PartialEq)]"
                 };
                 let _ = writeln!(out, "{pad}{derive}");
-                let _ = writeln!(out, "{pad}pub struct {} {{", ty.name);
-                self.emit_fields(fields, indent + 1, out);
+                let _ = writeln!(out, "{pad}pub struct {}{lt_param} {{", ty.name);
+                self.emit_fields(fields, caller_mod, indent + 1, out);
                 let _ = writeln!(out, "{pad}}}");
             }
         }
         Ok(())
     }
 
-    fn emit_component(
+    fn emit_struct_decl(
         &self,
-        comp: &HirComponent,
+        node: &HirNode,
+        s: &HirStruct,
         indent: usize,
         out: &mut String,
     ) -> Result<(), CodegenError> {
         let pad = "    ".repeat(indent);
-        let derive = if self.info.is_copy_fields(&comp.fields) {
+        let caller_mod = node.hot_module.as_deref();
+        let has_lt = self.info.lifetime_nodes.contains(&node.id);
+        let lt_param = if has_lt { "<'a>" } else { "" };
+        let derive = if self.info.is_copy_fields(self.module, caller_mod, &s.fields) {
             "#[derive(Debug, Clone, Copy, PartialEq)]"
         } else {
             "#[derive(Debug, Clone, PartialEq)]"
         };
         let _ = writeln!(out, "{pad}{derive}");
-        let _ = writeln!(out, "{pad}pub struct {} {{", comp.name);
-        self.emit_fields(&comp.fields, indent + 1, out);
+        let _ = writeln!(out, "{pad}pub struct {}{lt_param} {{", s.name);
+        self.emit_fields(&s.fields, caller_mod, indent + 1, out);
         let _ = writeln!(out, "{pad}}}");
         Ok(())
     }
 
-    fn emit_fields(&self, fields: &[Field], indent: usize, out: &mut String) {
+    fn emit_enum_decl(
+        &self,
+        node: &HirNode,
+        e: &HirEnum,
+        indent: usize,
+        out: &mut String,
+    ) -> Result<(), CodegenError> {
+        let pad = "    ".repeat(indent);
+        let inner_pad = "    ".repeat(indent + 1);
+        let caller_mod = node.hot_module.as_deref();
+        let has_lt = self.info.lifetime_nodes.contains(&node.id);
+        let lt_param = if has_lt { "<'a>" } else { "" };
+        let derive = if self.info.is_copy_enum(self.module, caller_mod, e) {
+            "#[derive(Debug, Clone, Copy, PartialEq)]"
+        } else {
+            "#[derive(Debug, Clone, PartialEq)]"
+        };
+        let _ = writeln!(out, "{pad}{derive}");
+        let _ = writeln!(out, "{pad}pub enum {}{lt_param} {{", e.name);
+        for v in &e.variants {
+            if v.fields.is_empty() {
+                let _ = writeln!(out, "{inner_pad}{},", v.name);
+            } else {
+                let field_tys: Vec<String> = v
+                    .fields
+                    .iter()
+                    .map(|fty| self.format_def_type(fty, caller_mod))
+                    .collect();
+                let _ = writeln!(out, "{inner_pad}{}({}),", v.name, field_tys.join(", "));
+            }
+        }
+        let _ = writeln!(out, "{pad}}}");
+        Ok(())
+    }
+
+    fn emit_component(
+        &self,
+        node: &HirNode,
+        comp: &HirComponent,
+        indent: usize,
+        out: &mut String,
+    ) -> Result<(), CodegenError> {
+        let pad = "    ".repeat(indent);
+        let caller_mod = node.hot_module.as_deref();
+        let has_lt = self.info.lifetime_nodes.contains(&node.id);
+        let lt_param = if has_lt { "<'a>" } else { "" };
+        let derive = if self
+            .info
+            .is_copy_fields(self.module, caller_mod, &comp.fields)
+        {
+            "#[derive(Debug, Clone, Copy, PartialEq)]"
+        } else {
+            "#[derive(Debug, Clone, PartialEq)]"
+        };
+        let _ = writeln!(out, "{pad}{derive}");
+        let _ = writeln!(out, "{pad}pub struct {}{lt_param} {{", comp.name);
+        self.emit_fields(&comp.fields, caller_mod, indent + 1, out);
+        let _ = writeln!(out, "{pad}}}");
+        Ok(())
+    }
+
+    fn emit_fields(
+        &self,
+        fields: &[Field],
+        caller_mod: Option<&str>,
+        indent: usize,
+        out: &mut String,
+    ) {
         let pad = "    ".repeat(indent);
         for f in fields {
             if self.opts.include_proof_comments {
@@ -824,7 +1286,12 @@ impl<'a> EmitCtx<'a> {
                     let _ = writeln!(out, "{pad}/// where {}", format_ast_expr(refinement));
                 }
             }
-            let _ = writeln!(out, "{pad}pub {}: {},", f.name, format_field_type(&f.ty));
+            let _ = writeln!(
+                out,
+                "{pad}pub {}: {},",
+                f.name,
+                self.format_def_type(&f.ty, caller_mod)
+            );
         }
     }
 
@@ -866,6 +1333,39 @@ impl<'a> EmitCtx<'a> {
         }
     }
 
+    fn fn_lifetime_mode(&self, caller_mod: Option<&str>, func: &HirFunction) -> FnLifetimeMode {
+        let ref_param_count = func
+            .params
+            .iter()
+            .filter(|p| {
+                p.ty.name == "Arena" || self.info.has_lifetime_type(self.module, caller_mod, &p.ty)
+            })
+            .count();
+        let ret_has_lifetime = func
+            .return_type
+            .as_ref()
+            .is_some_and(|rt| self.info.has_lifetime_type(self.module, caller_mod, rt));
+        if ret_has_lifetime {
+            if ref_param_count == 0 {
+                FnLifetimeMode::StaticReturn
+            } else {
+                FnLifetimeMode::ExplicitA
+            }
+        } else {
+            let has_write_lifetime_nominal = func.params.iter().any(|p| {
+                p.ty.access == Some(AccessMode::Write)
+                    && self
+                        .info
+                        .is_nominal_lifetime(self.module, caller_mod, &p.ty.name)
+            });
+            if has_write_lifetime_nominal && ref_param_count >= 2 {
+                FnLifetimeMode::ExplicitA
+            } else {
+                FnLifetimeMode::Elided
+            }
+        }
+    }
+
     fn emit_function(
         &self,
         caller_mod: Option<&str>,
@@ -882,25 +1382,52 @@ impl<'a> EmitCtx<'a> {
             out,
         );
 
+        let lt_mode = self.fn_lifetime_mode(caller_mod, func);
+        let fn_generics = match lt_mode {
+            FnLifetimeMode::ExplicitA => "<'a>",
+            FnLifetimeMode::Elided | FnLifetimeMode::StaticReturn => "",
+        };
+        let param_lt = match lt_mode {
+            FnLifetimeMode::ExplicitA => Some("'a"),
+            FnLifetimeMode::Elided | FnLifetimeMode::StaticReturn => None,
+        };
+        let ret_lt = match lt_mode {
+            FnLifetimeMode::ExplicitA => Some("'a"),
+            FnLifetimeMode::StaticReturn => Some("'static"),
+            FnLifetimeMode::Elided => None,
+        };
+
         let params: Vec<String> = func
             .params
             .iter()
-            .map(|p| format!("{}: {}", p.name, format_type_expr(&p.ty)))
+            .map(|p| {
+                format!(
+                    "{}: {}",
+                    p.name,
+                    self.format_fn_type_expr(&p.ty, caller_mod, param_lt)
+                )
+            })
             .collect();
         let ret = func
             .return_type
             .as_ref()
-            .map(|t| format!(" -> {}", format_return_type(t, &func.params)))
+            .map(|t| format!(" -> {}", self.format_fn_type_expr(t, caller_mod, ret_lt)))
             .unwrap_or_default();
 
         let _ = writeln!(
             out,
-            "{pad}pub fn {}({}){ret} {{",
+            "{pad}pub fn {}{fn_generics}({}){ret} {{",
             func.name,
             params.join(", ")
         );
 
-        let mut scope = Scope::from_params(caller_mod, &func.params, BTreeMap::new());
+        let mut scope = Scope::from_params(
+            caller_mod,
+            &func.params,
+            BTreeMap::new(),
+            func.return_type.as_ref(),
+            self.module,
+        );
         self.emit_block_stmts(&func.body, indent + 1, &mut scope, out)?;
         let _ = writeln!(out, "{pad}}}");
         Ok(())
@@ -919,15 +1446,29 @@ impl<'a> EmitCtx<'a> {
         let mut params: Vec<String> = sys
             .params
             .iter()
-            .map(|p| format!("{}: {}", p.name, format_type_expr(&p.ty)))
+            .map(|p| {
+                format!(
+                    "{}: {}",
+                    p.name,
+                    self.format_fn_type_expr(&p.ty, caller_mod, None)
+                )
+            })
             .collect();
 
         let mut query_slices = BTreeMap::new();
         for q in &sys.query {
             let slice_name = to_snake_case(&q.component);
+            let comp_ty = if self
+                .info
+                .is_nominal_lifetime(self.module, caller_mod, &q.component)
+            {
+                format!("{}<'_>", q.component)
+            } else {
+                q.component.clone()
+            };
             let slice_ty = match q.access {
-                AccessMode::Read => format!("&[{}]", q.component),
-                AccessMode::Write => format!("&mut [{}]", q.component),
+                AccessMode::Read => format!("&[{comp_ty}]"),
+                AccessMode::Write => format!("&mut [{comp_ty}]"),
             };
             params.push(format!("{slice_name}: {slice_ty}"));
             query_slices.insert(q.component.clone(), slice_name);
@@ -935,7 +1476,8 @@ impl<'a> EmitCtx<'a> {
 
         let _ = writeln!(out, "{pad}pub fn {}({}) {{", sys.name, params.join(", "));
 
-        let mut scope = Scope::from_params(caller_mod, &sys.params, query_slices);
+        let mut scope =
+            Scope::from_params(caller_mod, &sys.params, query_slices, None, self.module);
         self.emit_block_stmts(&sys.body, indent + 1, &mut scope, out)?;
         let _ = writeln!(out, "{pad}}}");
         Ok(())
@@ -972,13 +1514,86 @@ impl<'a> EmitCtx<'a> {
         }
     }
 
+    fn format_def_type(&self, ty: &TypeExpr, caller_mod: Option<&str>) -> String {
+        self.format_type_expr_with_lifetime(ty, caller_mod, Some("'a"))
+    }
+
+    fn format_fn_type_expr(
+        &self,
+        ty: &TypeExpr,
+        caller_mod: Option<&str>,
+        lt: Option<&str>,
+    ) -> String {
+        self.format_type_expr_with_lifetime(ty, caller_mod, lt)
+    }
+
+    fn format_local_type_expr(&self, ty: &TypeExpr, caller_mod: Option<&str>) -> String {
+        self.format_type_expr_with_lifetime(ty, caller_mod, Some("'_"))
+    }
+
+    fn format_type_expr_with_lifetime(
+        &self,
+        ty: &TypeExpr,
+        caller_mod: Option<&str>,
+        lt: Option<&str>,
+    ) -> String {
+        if let Some(elem) = ty.slice_elem() {
+            let elem_lt = match lt {
+                Some("'a") | Some("'static") => lt,
+                _ => Some("'_"),
+            };
+            let elem_str = self.format_type_expr_with_lifetime(elem, caller_mod, elem_lt);
+            let mode = ty.access.unwrap_or(AccessMode::Read);
+            let lt_prefix = match lt {
+                Some("'a") => "'a ",
+                Some("'static") => "'static ",
+                _ => "",
+            };
+            return match mode {
+                AccessMode::Write => format!("&{lt_prefix}mut [{elem_str}]"),
+                AccessMode::Read => format!("&{lt_prefix}[{elem_str}]"),
+            };
+        }
+        if ty.name == "str" {
+            let lt_prefix = match lt {
+                Some("'a") => "'a ",
+                Some("'static") => "'static ",
+                _ => "",
+            };
+            return match ty.access {
+                Some(AccessMode::Write) => format!("&{lt_prefix}mut str"),
+                None | Some(AccessMode::Read) => format!("&{lt_prefix}str"),
+            };
+        }
+        let base = if self
+            .info
+            .is_nominal_lifetime(self.module, caller_mod, &ty.name)
+        {
+            let nominal_lt = lt.unwrap_or("'_");
+            format!("{}<{nominal_lt}>", ty.name)
+        } else {
+            ty.name.clone()
+        };
+        let lt_prefix = match lt {
+            Some("'a") => "'a ",
+            Some("'static") => "'static ",
+            _ => "",
+        };
+        match ty.access {
+            Some(AccessMode::Read) => format!("&{lt_prefix}{base}"),
+            Some(AccessMode::Write) => format!("&{lt_prefix}mut {base}"),
+            None => base,
+        }
+    }
+
     fn emit_slice_init(
         &self,
         value: &HirExpr,
         target_mode: AccessMode,
         scope: &Scope<'_>,
+        indent: usize,
     ) -> Result<String, CodegenError> {
-        let base = self.emit_expr(value, scope, 0)?;
+        let base = self.emit_expr_with_indent(value, scope, 0, indent)?;
         match &value.kind {
             HirExprKind::ArrayLit(_) => Ok(match target_mode {
                 AccessMode::Read => format!("&{base}"),
@@ -998,8 +1613,54 @@ impl<'a> EmitCtx<'a> {
                     })
                 }
             }
-            _ => Ok(base),
+            _ => {
+                let inferred = self.infer_expr_type(value, scope);
+                if matches!(inferred, InferTy::Slice(_, AccessMode::Write))
+                    && target_mode == AccessMode::Read
+                {
+                    Ok(format!("&*{base}"))
+                } else {
+                    Ok(base)
+                }
+            }
         }
+    }
+
+    fn emit_value_for_type(
+        &self,
+        value: &HirExpr,
+        expected: Option<(Option<&str>, &TypeExpr)>,
+        scope: &Scope<'_>,
+        indent: usize,
+    ) -> Result<String, CodegenError> {
+        let Some((_, exp_ty)) = expected else {
+            return self.emit_expr_with_indent(value, scope, 0, indent);
+        };
+        if exp_ty.slice_elem().is_some() {
+            let mode = exp_ty.access.unwrap_or(AccessMode::Read);
+            return self.emit_slice_init(value, mode, scope, indent);
+        }
+        let base = self.emit_expr_with_indent(value, scope, 0, indent)?;
+        if exp_ty.name == "String" && matches!(value.kind, HirExprKind::StringLit(_)) {
+            return Ok(format!("{base}.to_string()"));
+        }
+        if exp_ty.access.is_none() && exp_ty.name != "str" {
+            if let HirExprKind::Ident(name) = &value.kind {
+                if let Some(Some(_)) = scope.param_modes.get(name) {
+                    if !scope.slice_vars.contains(name) && !scope.str_vars.contains(name) {
+                        let is_copy =
+                            self.info
+                                .is_type_expr_copy(self.module, scope.caller_mod, exp_ty);
+                        if is_copy {
+                            return Ok(format!("*{base}"));
+                        } else {
+                            return Ok(format!("{base}.clone()"));
+                        }
+                    }
+                }
+            }
+        }
+        Ok(base)
     }
 
     fn emit_stmt(
@@ -1036,61 +1697,69 @@ impl<'a> EmitCtx<'a> {
                 let ty_ann = match (ty.as_ref(), slice_mode) {
                     (Some(t), Some(mode)) => {
                         let elem = t.slice_elem().expect("slice_elem checked");
-                        format!(": {}", format_slice_type(elem, mode))
+                        let elem_str =
+                            self.format_type_expr_with_lifetime(elem, scope.caller_mod, Some("'_"));
+                        format!(": {}", format_slice_type_str(&elem_str, mode))
                     }
-                    (Some(t), None) => format!(": {}", format_type_expr(t)),
+                    (Some(t), None) => {
+                        format!(": {}", self.format_local_type_expr(t, scope.caller_mod))
+                    }
                     (None, _) => String::new(),
                 };
 
                 let val_str = if let Some(mode) = slice_mode {
-                    self.emit_slice_init(value, mode, scope)?
+                    self.emit_slice_init(value, mode, scope, indent)?
                 } else {
-                    self.emit_expr(value, scope, 0)?
+                    self.emit_value_for_type(
+                        value,
+                        ty.as_ref().map(|t| (scope.caller_mod, t)),
+                        scope,
+                        indent,
+                    )?
                 };
 
                 if let Some(t) = ty {
-                    if let Some(mode) = slice_mode {
-                        scope.slice_vars.insert(name.clone());
-                        scope.str_vars.remove(name);
-                        scope.param_modes.insert(name.clone(), Some(mode));
-                    } else if t.name == "str" {
-                        scope.str_vars.insert(name.clone());
-                        scope.slice_vars.remove(name);
-                        scope
-                            .param_modes
-                            .insert(name.clone(), Some(t.access.unwrap_or(AccessMode::Read)));
-                    } else {
-                        scope.slice_vars.remove(name);
-                        scope.str_vars.remove(name);
-                        scope.param_modes.insert(name.clone(), t.access);
-                    }
+                    scope.set_var_from_type_expr(
+                        name,
+                        t,
+                        scope.caller_mod,
+                        self.module,
+                        slice_mode.or(t.access),
+                    );
                 } else {
                     match &value.kind {
                         HirExprKind::Ident(src) => {
-                            if scope.slice_vars.contains(src) {
-                                scope.slice_vars.insert(name.clone());
-                            } else {
-                                scope.slice_vars.remove(name);
-                            }
-                            if scope.str_vars.contains(src) {
-                                scope.str_vars.insert(name.clone());
-                            } else {
-                                scope.str_vars.remove(name);
-                            }
-                            let mode = scope.param_modes.get(src).copied().flatten();
-                            scope.param_modes.insert(name.clone(), mode);
+                            scope.copy_var_tracking(src, name);
+                        }
+                        HirExprKind::ArrayLit(elems) => {
+                            scope.slice_vars.remove(name);
+                            scope.str_vars.remove(name);
+                            scope.struct_vars.remove(name);
+                            scope.enum_vars.remove(name);
+                            scope.param_modes.insert(name.clone(), None);
+                            let elem_ty = elems
+                                .first()
+                                .map(|e| self.infer_expr_type(e, scope))
+                                .unwrap_or(InferTy::Unknown);
+                            scope
+                                .var_types
+                                .insert(name.clone(), InferTy::Array(Box::new(elem_ty)));
                         }
                         HirExprKind::StringLit(_) => {
                             scope.slice_vars.remove(name);
+                            scope.struct_vars.remove(name);
+                            scope.enum_vars.remove(name);
                             scope.str_vars.insert(name.clone());
                             scope
                                 .param_modes
                                 .insert(name.clone(), Some(AccessMode::Read));
+                            scope
+                                .var_types
+                                .insert(name.clone(), InferTy::Str(AccessMode::Read));
                         }
                         _ => {
-                            scope.slice_vars.remove(name);
-                            scope.str_vars.remove(name);
-                            scope.param_modes.insert(name.clone(), None);
+                            let inferred = self.infer_expr_type(value, scope);
+                            scope.set_var_from_inferred(name, inferred);
                         }
                     }
                 }
@@ -1098,8 +1767,9 @@ impl<'a> EmitCtx<'a> {
                 let _ = writeln!(out, "{pad}let {mut_kw}{name}{ty_ann} = {val_str};");
             }
             HirStmtKind::Assign { target, value } => {
-                let tgt = self.emit_expr(target, scope, 0)?;
-                let val = self.emit_expr(value, scope, 0)?;
+                let tgt = self.emit_expr_with_indent(target, scope, 0, indent)?;
+                let target_ty = self.infer_expr_type_expr(target, scope);
+                let val = self.emit_value_for_type(value, target_ty, scope, indent)?;
                 let _ = writeln!(out, "{pad}{tgt} = {val};");
             }
             HirStmtKind::If {
@@ -1151,9 +1821,10 @@ impl<'a> EmitCtx<'a> {
                 let end_str = self.emit_expr(end, scope, 0)?;
                 let _ = writeln!(out, "{pad}for {binding} in ({start_str})..({end_str}) {{");
                 let mut loop_scope = scope.clone();
-                loop_scope.slice_vars.remove(binding);
-                loop_scope.str_vars.remove(binding);
-                loop_scope.param_modes.insert(binding.clone(), None);
+                loop_scope.clear_var(binding);
+                loop_scope
+                    .var_types
+                    .insert(binding.clone(), InferTy::Scalar("i64".to_string()));
                 self.emit_block_stmts(body, indent + 1, &mut loop_scope, out)?;
                 let _ = writeln!(out, "{pad}}}");
             }
@@ -1183,14 +1854,19 @@ impl<'a> EmitCtx<'a> {
                 let _ = writeln!(out, "{pad}}}");
             }
             HirStmtKind::Return(Some(expr)) => {
-                let e = self.emit_expr(expr, scope, 0)?;
+                let e = self.emit_value_for_type(
+                    expr,
+                    scope.expected_ret.map(|t| (scope.caller_mod, t)),
+                    scope,
+                    indent,
+                )?;
                 let _ = writeln!(out, "{pad}return {e};");
             }
             HirStmtKind::Return(None) => {
                 let _ = writeln!(out, "{pad}return;");
             }
             HirStmtKind::Expr(expr) => {
-                let e = self.emit_expr(expr, scope, 0)?;
+                let e = self.emit_expr_with_indent(expr, scope, 0, indent)?;
                 let _ = writeln!(out, "{pad}{e};");
             }
         }
@@ -1256,6 +1932,16 @@ impl<'a> EmitCtx<'a> {
         scope: &Scope<'_>,
         parent_prec: u8,
     ) -> Result<String, CodegenError> {
+        self.emit_expr_with_indent(expr, scope, parent_prec, 1)
+    }
+
+    fn emit_expr_with_indent(
+        &self,
+        expr: &HirExpr,
+        scope: &Scope<'_>,
+        parent_prec: u8,
+        indent: usize,
+    ) -> Result<String, CodegenError> {
         match &expr.kind {
             HirExprKind::IntLit(v) => Ok(v.to_string()),
             HirExprKind::FloatLit(v) => format_float(*v),
@@ -1273,7 +1959,7 @@ impl<'a> EmitCtx<'a> {
                         }
                     }
                 }
-                let obj = self.emit_expr(object, scope, 8)?;
+                let obj = self.emit_expr_with_indent(object, scope, 8, indent)?;
                 Ok(format!("{obj}.{field}"))
             }
             HirExprKind::Unary { op, expr: inner } => {
@@ -1281,14 +1967,14 @@ impl<'a> EmitCtx<'a> {
                     UnaryOp::Not => "!",
                     UnaryOp::Neg => "-",
                 };
-                let inner_str = self.emit_expr(inner, scope, 7)?;
+                let inner_str = self.emit_expr_with_indent(inner, scope, 7, indent)?;
                 let rendered = format!("{sym}{inner_str}");
                 Ok(maybe_wrap(rendered, 7 < parent_prec))
             }
             HirExprKind::Binary { left, op, right } => {
                 if *op == BinaryOp::Implies {
-                    let l = self.emit_expr(left, scope, 0)?;
-                    let r = self.emit_expr(right, scope, 0)?;
+                    let l = self.emit_expr_with_indent(left, scope, 0, indent)?;
+                    let r = self.emit_expr_with_indent(right, scope, 0, indent)?;
                     return Ok(format!("(!({l}) || ({r}))"));
                 }
                 let prec = bin_prec(*op);
@@ -1298,8 +1984,8 @@ impl<'a> EmitCtx<'a> {
                 } else {
                     prec
                 };
-                let l = self.emit_expr(left, scope, l_prec)?;
-                let r = self.emit_expr(right, scope, r_prec)?;
+                let l = self.emit_expr_with_indent(left, scope, l_prec, indent)?;
+                let r = self.emit_expr_with_indent(right, scope, r_prec, indent)?;
                 let rendered = format!("{l} {} {r}", bin_op_str(*op));
                 Ok(maybe_wrap(rendered, prec < parent_prec))
             }
@@ -1309,53 +1995,66 @@ impl<'a> EmitCtx<'a> {
                 if resolved.is_none() {
                     if let HirExprKind::Ident(name) = &callee.kind {
                         if name == "max" && args.len() == 2 {
-                            let a = self.emit_expr(&args[0], scope, 0)?;
-                            let b = self.emit_expr(&args[1], scope, 0)?;
+                            let a = self.emit_expr_with_indent(&args[0], scope, 0, indent)?;
+                            let b = self.emit_expr_with_indent(&args[1], scope, 0, indent)?;
                             return Ok(format!("__blodus_max({a}, {b})"));
                         }
                         if name == "min" && args.len() == 2 {
-                            let a = self.emit_expr(&args[0], scope, 0)?;
-                            let b = self.emit_expr(&args[1], scope, 0)?;
+                            let a = self.emit_expr_with_indent(&args[0], scope, 0, indent)?;
+                            let b = self.emit_expr_with_indent(&args[1], scope, 0, indent)?;
                             return Ok(format!("__blodus_min({a}, {b})"));
                         }
                         if name == "abs" && args.len() == 1 {
-                            let a = self.emit_expr(&args[0], scope, 0)?;
+                            let a = self.emit_expr_with_indent(&args[0], scope, 0, indent)?;
                             return Ok(format!("({a}).abs()"));
                         }
                         if name == "len" && args.len() == 1 {
-                            let arr = self.emit_expr(&args[0], scope, 8)?;
+                            let arr = self.emit_expr_with_indent(&args[0], scope, 8, indent)?;
                             return Ok(format!("({arr}.len() as i64)"));
                         }
                         if name == "print_int" && args.len() == 1 {
-                            let x = self.emit_expr(&args[0], scope, 0)?;
+                            let x = self.emit_expr_with_indent(&args[0], scope, 0, indent)?;
                             return Ok(format!("print!(\"{{}}\", ({x}) as i64)"));
                         }
                         if name == "println_int" && args.len() == 1 {
-                            let x = self.emit_expr(&args[0], scope, 0)?;
+                            let x = self.emit_expr_with_indent(&args[0], scope, 0, indent)?;
                             return Ok(format!("println!(\"{{}}\", ({x}) as i64)"));
                         }
                         if name == "print_str" && args.len() == 1 {
-                            let s = self.emit_expr(&args[0], scope, 0)?;
+                            let s = self.emit_expr_with_indent(&args[0], scope, 0, indent)?;
                             return Ok(format!("print!(\"{{}}\", {s})"));
                         }
                         if name == "println" && args.len() == 1 {
-                            let s = self.emit_expr(&args[0], scope, 0)?;
+                            let s = self.emit_expr_with_indent(&args[0], scope, 0, indent)?;
                             return Ok(format!("println!(\"{{}}\", {s})"));
                         }
                         if name == "println" && args.is_empty() {
                             return Ok("println!()".to_string());
                         }
                     }
+
+                    if let Some((enum_mod, variant)) =
+                        self.resolve_enum_variant_callee(callee, scope.caller_mod)
+                    {
+                        let callee_str = self.emit_expr_with_indent(callee, scope, 8, indent)?;
+                        let mut rendered_args = Vec::with_capacity(args.len());
+                        for (i, arg) in args.iter().enumerate() {
+                            let expected = variant.fields.get(i).map(|fty| (enum_mod, fty));
+                            let arg_str = self.emit_value_for_type(arg, expected, scope, indent)?;
+                            rendered_args.push(arg_str);
+                        }
+                        return Ok(format!("{callee_str}({})", rendered_args.join(", ")));
+                    }
                 }
 
                 let param_kinds = resolved
                     .as_ref()
                     .and_then(|id| self.info.fn_param_kinds.get(id));
-                let callee_str = self.emit_expr(callee, scope, 8)?;
+                let callee_str = self.emit_expr_with_indent(callee, scope, 8, indent)?;
                 let mut rendered_args = Vec::with_capacity(args.len());
                 for (i, arg) in args.iter().enumerate() {
                     let expected = param_kinds.and_then(|kinds| kinds.get(i)).copied();
-                    let arg_str = self.emit_call_arg(arg, expected, scope)?;
+                    let arg_str = self.emit_call_arg(arg, expected, scope, indent)?;
                     rendered_args.push(arg_str);
                 }
                 Ok(format!("{callee_str}({})", rendered_args.join(", ")))
@@ -1363,14 +2062,37 @@ impl<'a> EmitCtx<'a> {
             HirExprKind::ArrayLit(elems) => {
                 let mut items = Vec::with_capacity(elems.len());
                 for elem in elems {
-                    items.push(self.emit_expr(elem, scope, 0)?);
+                    items.push(self.emit_expr_with_indent(elem, scope, 0, indent)?);
                 }
                 Ok(format!("[{}]", items.join(", ")))
             }
             HirExprKind::Index { object, index } => {
-                let obj = self.emit_expr(object, scope, 8)?;
-                let idx = self.emit_expr(index, scope, 0)?;
+                let obj = self.emit_expr_with_indent(object, scope, 8, indent)?;
+                let idx = self.emit_expr_with_indent(index, scope, 0, indent)?;
                 Ok(format!("{obj}[({idx}) as usize]"))
+            }
+            HirExprKind::StructLit { path, fields } => {
+                let struct_info = self.lookup_struct_fields_by_path(scope.caller_mod, path);
+                let mut rendered_fields = Vec::with_capacity(fields.len());
+                for f in fields {
+                    let expected = struct_info.as_ref().and_then(|(s_mod, decl_fields)| {
+                        decl_fields
+                            .iter()
+                            .find(|df| df.name == f.name)
+                            .map(|df| (*s_mod, &df.ty))
+                    });
+                    let val = self.emit_value_for_type(&f.value, expected, scope, indent)?;
+                    rendered_fields.push(format!("{}: {val}", f.name));
+                }
+                Ok(format!(
+                    "{} {{ {} }}",
+                    path.join("::"),
+                    rendered_fields.join(", ")
+                ))
+            }
+            HirExprKind::Match { scrutinee, arms } => {
+                let rendered = self.emit_match_expr(scrutinee, arms, scope, indent)?;
+                Ok(maybe_wrap(rendered, parent_prec > 0))
             }
             HirExprKind::Range { .. } => Err(CodegenError::Unsupported(
                 "rangos solo están permitidos en bucles 'for' y cuantificadores".to_string(),
@@ -1381,18 +2103,109 @@ impl<'a> EmitCtx<'a> {
         }
     }
 
+    fn emit_match_expr(
+        &self,
+        scrutinee: &HirExpr,
+        arms: &[HirMatchArm],
+        scope: &Scope<'_>,
+        indent: usize,
+    ) -> Result<String, CodegenError> {
+        let pad = "    ".repeat(indent);
+        let arm_pad = "    ".repeat(indent + 1);
+        let mut scrut_str = self.emit_expr_with_indent(scrutinee, scope, 0, indent)?;
+        let scrut_ty = self.infer_expr_type(scrutinee, scope);
+
+        if let HirExprKind::Ident(name) = &scrutinee.kind {
+            if let Some(Some(_)) = scope.param_modes.get(name) {
+                if !scope.slice_vars.contains(name) && !scope.str_vars.contains(name) {
+                    let is_copy = match &scrut_ty {
+                        InferTy::Enum(id) | InferTy::Struct(id) => {
+                            !self.info.non_copy_nodes.contains(id)
+                        }
+                        InferTy::Scalar(_) => true,
+                        _ => false,
+                    };
+                    if is_copy {
+                        scrut_str = format!("*{scrut_str}");
+                    }
+                }
+            }
+        }
+
+        let mut out = String::new();
+        let _ = writeln!(out, "match {scrut_str} {{");
+
+        for arm in arms {
+            let pat_str = format_pattern(&arm.pattern);
+            let mut arm_scope = scope.clone();
+
+            if let PatternKind::Variant { path, bindings } = &arm.pattern.kind {
+                if let Some((enum_mod, variant)) =
+                    self.resolve_enum_variant_pattern(path, &scrut_ty, scope.caller_mod)
+                {
+                    for (b, fty) in bindings.iter().zip(variant.fields.iter()) {
+                        if let PatternBindingKind::Ident(b_name) = &b.kind {
+                            arm_scope.set_var_from_type_expr(
+                                b_name,
+                                fty,
+                                enum_mod,
+                                self.module,
+                                fty.access,
+                            );
+                        }
+                    }
+                }
+            }
+
+            match &arm.body {
+                HirMatchArmBody::Expr(e) => {
+                    let body_str = self.emit_expr_with_indent(e, &arm_scope, 0, indent + 1)?;
+                    let _ = writeln!(out, "{arm_pad}{pat_str} => {body_str},");
+                }
+                HirMatchArmBody::Block(b) => {
+                    let _ = writeln!(out, "{arm_pad}{pat_str} => {{");
+                    self.emit_block_stmts(b, indent + 2, &mut arm_scope, &mut out)?;
+                    let _ = writeln!(out, "{arm_pad}}}");
+                }
+            }
+        }
+
+        let _ = write!(out, "{pad}}}");
+        Ok(out)
+    }
+
     fn emit_call_arg(
         &self,
         arg: &HirExpr,
         expected: Option<ParamKind>,
         scope: &Scope<'_>,
+        indent: usize,
     ) -> Result<String, CodegenError> {
-        let base = self.emit_expr(arg, scope, 0)?;
+        let base = self.emit_expr_with_indent(arg, scope, 0, indent)?;
         let Some(kind) = expected else {
             return Ok(base);
         };
         match kind {
-            ParamKind::Value(None) => Ok(base),
+            ParamKind::Value(None) => {
+                if let HirExprKind::Ident(name) = &arg.kind {
+                    if let Some(Some(_)) = scope.param_modes.get(name) {
+                        if !scope.slice_vars.contains(name) && !scope.str_vars.contains(name) {
+                            let is_copy = match self.infer_expr_type(arg, scope) {
+                                InferTy::Struct(id) | InferTy::Enum(id) => {
+                                    !self.info.non_copy_nodes.contains(&id)
+                                }
+                                _ => true,
+                            };
+                            return Ok(if is_copy {
+                                format!("*{base}")
+                            } else {
+                                format!("{base}.clone()")
+                            });
+                        }
+                    }
+                }
+                Ok(base)
+            }
             ParamKind::Value(Some(mode)) => {
                 if let HirExprKind::Ident(name) = &arg.kind {
                     let current = scope.param_modes.get(name).copied().flatten();
@@ -1423,14 +2236,318 @@ impl<'a> EmitCtx<'a> {
                         AccessMode::Write => format!("&mut {base}"),
                     });
                 }
-                Ok(match mode {
-                    AccessMode::Read => format!("&{base}"),
-                    AccessMode::Write => format!("&mut {base}"),
-                })
+                match self.infer_expr_type(arg, scope) {
+                    InferTy::Slice(_, current_mode) => Ok(match (mode, current_mode) {
+                        (AccessMode::Read, AccessMode::Write) => format!("&*{base}"),
+                        _ => base,
+                    }),
+                    _ => Ok(match mode {
+                        AccessMode::Read => format!("&{base}"),
+                        AccessMode::Write => format!("&mut {base}"),
+                    }),
+                }
             }
             ParamKind::Str(_) => Ok(base),
         }
     }
+
+    fn lookup_struct_fields_by_path(
+        &self,
+        caller_mod: Option<&str>,
+        path: &[String],
+    ) -> Option<(Option<&'a str>, &'a [Field])> {
+        let id = resolve_path_node_id(self.module, caller_mod, path)?;
+        let node = self.module.get(&id)?;
+        let node_mod = node.hot_module.as_deref();
+        match &node.kind {
+            HirNodeKind::Struct(s) => Some((node_mod, &s.fields)),
+            HirNodeKind::Type(t) => match &t.base_type {
+                BaseType::Struct(fields) => Some((node_mod, fields)),
+                BaseType::Named(_) => None,
+            },
+            HirNodeKind::Component(c) => Some((node_mod, &c.fields)),
+            _ => None,
+        }
+    }
+
+    fn lookup_struct_fields_by_id(&self, id: &NodeId) -> Option<(Option<&'a str>, &'a [Field])> {
+        let node = self.module.get(id)?;
+        let node_mod = node.hot_module.as_deref();
+        match &node.kind {
+            HirNodeKind::Struct(s) => Some((node_mod, &s.fields)),
+            HirNodeKind::Type(t) => match &t.base_type {
+                BaseType::Struct(fields) => Some((node_mod, fields)),
+                BaseType::Named(_) => None,
+            },
+            HirNodeKind::Component(c) => Some((node_mod, &c.fields)),
+            _ => None,
+        }
+    }
+
+    fn resolve_enum_variant_callee(
+        &self,
+        callee: &HirExpr,
+        caller_mod: Option<&str>,
+    ) -> Option<(Option<&'a str>, &'a EnumVariant)> {
+        let HirExprKind::Path(segs) = &callee.kind else {
+            return None;
+        };
+        if segs.len() < 2 {
+            return None;
+        }
+        let enum_path = &segs[..segs.len() - 1];
+        let variant_name = segs.last()?;
+        let id = resolve_path_node_id(self.module, caller_mod, enum_path)?;
+        let node = self.module.get(&id)?;
+        let HirNodeKind::Enum(e) = &node.kind else {
+            return None;
+        };
+        let variant = e.variants.iter().find(|v| &v.name == variant_name)?;
+        Some((node.hot_module.as_deref(), variant))
+    }
+
+    fn resolve_enum_variant_pattern(
+        &self,
+        path: &[String],
+        scrut_ty: &InferTy,
+        caller_mod: Option<&str>,
+    ) -> Option<(Option<&'a str>, &'a EnumVariant)> {
+        if path.len() < 2 {
+            return None;
+        }
+        let variant_name = path.last()?;
+        let enum_id = if let InferTy::Enum(id) = scrut_ty {
+            Some(id.clone())
+        } else {
+            resolve_path_node_id(self.module, caller_mod, &path[..path.len() - 1])
+        }?;
+        let node = self.module.get(&enum_id)?;
+        let HirNodeKind::Enum(e) = &node.kind else {
+            return None;
+        };
+        let variant = e.variants.iter().find(|v| &v.name == variant_name)?;
+        Some((node.hot_module.as_deref(), variant))
+    }
+
+    fn infer_expr_type(&self, expr: &HirExpr, scope: &Scope<'_>) -> InferTy {
+        match &expr.kind {
+            HirExprKind::IntLit(_) => InferTy::Scalar("i64".to_string()),
+            HirExprKind::FloatLit(_) => InferTy::Scalar("f64".to_string()),
+            HirExprKind::BoolLit(_) => InferTy::Scalar("bool".to_string()),
+            HirExprKind::StringLit(_) => InferTy::Str(AccessMode::Read),
+            HirExprKind::Ident(name) => scope
+                .var_types
+                .get(name)
+                .cloned()
+                .unwrap_or(InferTy::Unknown),
+            HirExprKind::Path(segs) => {
+                if segs.len() >= 2 {
+                    if let Some(id) =
+                        resolve_path_node_id(self.module, scope.caller_mod, &segs[..segs.len() - 1])
+                    {
+                        if let Some(node) = self.module.get(&id) {
+                            if matches!(node.kind, HirNodeKind::Enum(_)) {
+                                return InferTy::Enum(id);
+                            }
+                        }
+                    }
+                }
+                InferTy::Unknown
+            }
+            HirExprKind::StructLit { path, .. } => {
+                if let Some(id) = resolve_path_node_id(self.module, scope.caller_mod, path) {
+                    InferTy::Struct(id)
+                } else {
+                    InferTy::Unknown
+                }
+            }
+            HirExprKind::FieldAccess { object, field } => {
+                if let (Some(binding), HirExprKind::Ident(obj_name)) =
+                    (&scope.active_loop_binding, &object.kind)
+                {
+                    if obj_name == binding {
+                        if let Some(id) = resolve_type_node_id(self.module, scope.caller_mod, field)
+                        {
+                            return InferTy::Struct(id);
+                        }
+                    }
+                }
+                match self.infer_expr_type(object, scope) {
+                    InferTy::Struct(id) => {
+                        let Some((s_mod, fields)) = self.lookup_struct_fields_by_id(&id) else {
+                            return InferTy::Unknown;
+                        };
+                        let Some(f) = fields.iter().find(|f| f.name == *field) else {
+                            return InferTy::Unknown;
+                        };
+                        infer_type_from_type_expr(&f.ty, s_mod, self.module, f.ty.access)
+                    }
+                    _ => InferTy::Unknown,
+                }
+            }
+            HirExprKind::Index { object, .. } => match self.infer_expr_type(object, scope) {
+                InferTy::Slice(elem, _) | InferTy::Array(elem) => *elem,
+                _ => InferTy::Unknown,
+            },
+            HirExprKind::ArrayLit(elems) => {
+                let elem = elems
+                    .first()
+                    .map(|e| self.infer_expr_type(e, scope))
+                    .unwrap_or(InferTy::Unknown);
+                InferTy::Array(Box::new(elem))
+            }
+            HirExprKind::Call { callee, .. } => {
+                if let Some(id) = resolve_callee(self.module, scope.caller_mod, callee) {
+                    if let Some(node) = self.module.get(&id) {
+                        if let HirNodeKind::Function(f) = &node.kind {
+                            if let Some(rt) = &f.return_type {
+                                return infer_type_from_type_expr(
+                                    rt,
+                                    node.hot_module.as_deref(),
+                                    self.module,
+                                    rt.access,
+                                );
+                            }
+                        }
+                    }
+                } else if let HirExprKind::Path(segs) = &callee.kind {
+                    if segs.len() >= 2 {
+                        if let Some(id) = resolve_path_node_id(
+                            self.module,
+                            scope.caller_mod,
+                            &segs[..segs.len() - 1],
+                        ) {
+                            if let Some(node) = self.module.get(&id) {
+                                if matches!(node.kind, HirNodeKind::Enum(_)) {
+                                    return InferTy::Enum(id);
+                                }
+                            }
+                        }
+                    }
+                }
+                InferTy::Unknown
+            }
+            HirExprKind::Match { scrutinee, arms } => {
+                let scrut_ty = self.infer_expr_type(scrutinee, scope);
+                for arm in arms {
+                    if let HirMatchArmBody::Expr(e) = &arm.body {
+                        let mut arm_scope = scope.clone();
+                        if let PatternKind::Variant { path, bindings } = &arm.pattern.kind {
+                            if let Some((enum_mod, variant)) =
+                                self.resolve_enum_variant_pattern(path, &scrut_ty, scope.caller_mod)
+                            {
+                                for (b, fty) in bindings.iter().zip(variant.fields.iter()) {
+                                    if let PatternBindingKind::Ident(b_name) = &b.kind {
+                                        arm_scope.set_var_from_type_expr(
+                                            b_name,
+                                            fty,
+                                            enum_mod,
+                                            self.module,
+                                            fty.access,
+                                        );
+                                    }
+                                }
+                            }
+                        }
+                        let t = self.infer_expr_type(e, &arm_scope);
+                        if t != InferTy::Unknown {
+                            return t;
+                        }
+                    }
+                }
+                InferTy::Unknown
+            }
+            _ => InferTy::Unknown,
+        }
+    }
+
+    fn infer_expr_type_expr(
+        &self,
+        expr: &HirExpr,
+        scope: &Scope<'_>,
+    ) -> Option<(Option<&'a str>, &'a TypeExpr)> {
+        if let HirExprKind::FieldAccess { object, field } = &expr.kind {
+            if let InferTy::Struct(id) = self.infer_expr_type(object, scope) {
+                let (s_mod, fields) = self.lookup_struct_fields_by_id(&id)?;
+                let f = fields.iter().find(|f| f.name == *field)?;
+                return Some((s_mod, &f.ty));
+            }
+        }
+        None
+    }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum FnLifetimeMode {
+    Elided,
+    StaticReturn,
+    ExplicitA,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+enum InferTy {
+    Slice(Box<InferTy>, AccessMode),
+    Array(Box<InferTy>),
+    Str(AccessMode),
+    Struct(NodeId),
+    Enum(NodeId),
+    Scalar(String),
+    Unknown,
+}
+
+fn infer_type_from_type_expr(
+    ty: &TypeExpr,
+    caller_mod: Option<&str>,
+    module: &HirModule,
+    effective_mode: Option<AccessMode>,
+) -> InferTy {
+    if let Some(elem) = ty.slice_elem() {
+        let mode = effective_mode.unwrap_or(AccessMode::Read);
+        return InferTy::Slice(
+            Box::new(infer_type_from_type_expr(
+                elem,
+                caller_mod,
+                module,
+                elem.access,
+            )),
+            mode,
+        );
+    }
+    if ty.name == "str" {
+        return InferTy::Str(effective_mode.unwrap_or(AccessMode::Read));
+    }
+    if let Some(id) = resolve_type_node_id(module, caller_mod, &ty.name) {
+        if let Some(node) = module.get(&id) {
+            match &node.kind {
+                HirNodeKind::Struct(_) | HirNodeKind::Component(_) => return InferTy::Struct(id),
+                HirNodeKind::Type(t) => match &t.base_type {
+                    BaseType::Struct(_) => return InferTy::Struct(id),
+                    BaseType::Named(base) => {
+                        if base == "str" {
+                            return InferTy::Str(effective_mode.unwrap_or(AccessMode::Read));
+                        }
+                        if let Some(base_id) =
+                            resolve_type_node_id(module, node.hot_module.as_deref(), base)
+                        {
+                            if let Some(base_node) = module.get(&base_id) {
+                                match base_node.kind {
+                                    HirNodeKind::Struct(_) | HirNodeKind::Component(_) => {
+                                        return InferTy::Struct(base_id);
+                                    }
+                                    HirNodeKind::Enum(_) => return InferTy::Enum(base_id),
+                                    _ => {}
+                                }
+                            }
+                        }
+                        return InferTy::Scalar(base.clone());
+                    }
+                },
+                HirNodeKind::Enum(_) => return InferTy::Enum(id),
+                _ => {}
+            }
+        }
+    }
+    InferTy::Scalar(ty.name.clone())
 }
 
 #[derive(Clone)]
@@ -1439,8 +2556,12 @@ struct Scope<'a> {
     param_modes: BTreeMap<String, Option<AccessMode>>,
     slice_vars: BTreeSet<String>,
     str_vars: BTreeSet<String>,
+    struct_vars: BTreeMap<String, NodeId>,
+    enum_vars: BTreeMap<String, NodeId>,
+    var_types: BTreeMap<String, InferTy>,
     query_slices: BTreeMap<String, String>,
     active_loop_binding: Option<String>,
+    expected_ret: Option<&'a TypeExpr>,
 }
 
 impl<'a> Scope<'a> {
@@ -1448,80 +2569,144 @@ impl<'a> Scope<'a> {
         caller_mod: Option<&'a str>,
         params: &[blodus_ast::Param],
         query_slices: BTreeMap<String, String>,
+        expected_ret: Option<&'a TypeExpr>,
+        module: &HirModule,
     ) -> Self {
-        let mut param_modes = BTreeMap::new();
-        let mut slice_vars = BTreeSet::new();
-        let mut str_vars = BTreeSet::new();
-        for p in params {
-            if p.ty.slice_elem().is_some() {
-                slice_vars.insert(p.name.clone());
-                param_modes.insert(
-                    p.name.clone(),
-                    Some(p.ty.access.unwrap_or(AccessMode::Read)),
-                );
-            } else if p.ty.name == "str" {
-                str_vars.insert(p.name.clone());
-                param_modes.insert(
-                    p.name.clone(),
-                    Some(p.ty.access.unwrap_or(AccessMode::Read)),
-                );
-            } else {
-                param_modes.insert(p.name.clone(), p.ty.access);
-            }
-        }
-        Self {
+        let mut scope = Self {
             caller_mod,
-            param_modes,
-            slice_vars,
-            str_vars,
+            param_modes: BTreeMap::new(),
+            slice_vars: BTreeSet::new(),
+            str_vars: BTreeSet::new(),
+            struct_vars: BTreeMap::new(),
+            enum_vars: BTreeMap::new(),
+            var_types: BTreeMap::new(),
             query_slices,
             active_loop_binding: None,
+            expected_ret,
+        };
+        for p in params {
+            scope.set_var_from_type_expr(&p.name, &p.ty, caller_mod, module, p.ty.access);
         }
+        scope
+    }
+
+    fn clear_var(&mut self, name: &str) {
+        self.slice_vars.remove(name);
+        self.str_vars.remove(name);
+        self.struct_vars.remove(name);
+        self.enum_vars.remove(name);
+        self.param_modes.insert(name.to_string(), None);
+        self.var_types.remove(name);
+    }
+
+    fn copy_var_tracking(&mut self, src: &str, dst: &str) {
+        if self.slice_vars.contains(src) {
+            self.slice_vars.insert(dst.to_string());
+        } else {
+            self.slice_vars.remove(dst);
+        }
+        if self.str_vars.contains(src) {
+            self.str_vars.insert(dst.to_string());
+        } else {
+            self.str_vars.remove(dst);
+        }
+        if let Some(id) = self.struct_vars.get(src).cloned() {
+            self.struct_vars.insert(dst.to_string(), id);
+        } else {
+            self.struct_vars.remove(dst);
+        }
+        if let Some(id) = self.enum_vars.get(src).cloned() {
+            self.enum_vars.insert(dst.to_string(), id);
+        } else {
+            self.enum_vars.remove(dst);
+        }
+        let mode = self.param_modes.get(src).copied().flatten();
+        self.param_modes.insert(dst.to_string(), mode);
+        if let Some(ty) = self.var_types.get(src).cloned() {
+            self.var_types.insert(dst.to_string(), ty);
+        } else {
+            self.var_types.remove(dst);
+        }
+    }
+
+    fn set_var_from_type_expr(
+        &mut self,
+        name: &str,
+        ty: &TypeExpr,
+        caller_mod: Option<&str>,
+        module: &HirModule,
+        effective_mode: Option<AccessMode>,
+    ) {
+        let inferred = infer_type_from_type_expr(ty, caller_mod, module, effective_mode);
+        self.set_var_from_inferred(name, inferred);
+        if ty.slice_elem().is_some() || ty.name == "str" {
+            self.param_modes.insert(
+                name.to_string(),
+                Some(effective_mode.unwrap_or(AccessMode::Read)),
+            );
+        } else {
+            self.param_modes.insert(name.to_string(), effective_mode);
+        }
+    }
+
+    fn set_var_from_inferred(&mut self, name: &str, inferred: InferTy) {
+        self.slice_vars.remove(name);
+        self.str_vars.remove(name);
+        self.struct_vars.remove(name);
+        self.enum_vars.remove(name);
+        match &inferred {
+            InferTy::Slice(_, mode) => {
+                self.slice_vars.insert(name.to_string());
+                self.param_modes.insert(name.to_string(), Some(*mode));
+            }
+            InferTy::Str(mode) => {
+                self.str_vars.insert(name.to_string());
+                self.param_modes.insert(name.to_string(), Some(*mode));
+            }
+            InferTy::Struct(id) => {
+                self.struct_vars.insert(name.to_string(), id.clone());
+                self.param_modes.insert(name.to_string(), None);
+            }
+            InferTy::Enum(id) => {
+                self.enum_vars.insert(name.to_string(), id.clone());
+                self.param_modes.insert(name.to_string(), None);
+            }
+            _ => {
+                self.param_modes.insert(name.to_string(), None);
+            }
+        }
+        self.var_types.insert(name.to_string(), inferred);
     }
 }
 
-fn format_slice_type(elem: &TypeExpr, mode: AccessMode) -> String {
-    let elem_str = format_type_expr(elem);
+fn format_slice_type_str(elem_str: &str, mode: AccessMode) -> String {
     match mode {
         AccessMode::Write => format!("&mut [{elem_str}]"),
         AccessMode::Read => format!("&[{elem_str}]"),
     }
 }
 
-fn format_type_expr(ty: &TypeExpr) -> String {
-    if let Some(elem) = ty.slice_elem() {
-        return format_slice_type(elem, ty.access.unwrap_or(AccessMode::Read));
-    }
-    if ty.name == "str" {
-        return match ty.access {
-            Some(AccessMode::Write) => "&mut str".to_string(),
-            None | Some(AccessMode::Read) => "&str".to_string(),
-        };
-    }
-    match ty.access {
-        Some(AccessMode::Read) => format!("&{}", ty.name),
-        Some(AccessMode::Write) => format!("&mut {}", ty.name),
-        None => ty.name.clone(),
-    }
-}
-
-fn format_field_type(ty: &TypeExpr) -> String {
-    if ty.slice_elem().is_none() && ty.name == "str" {
-        return "&'static str".to_string();
-    }
-    format_type_expr(ty)
-}
-
-fn format_return_type(ty: &TypeExpr, params: &[blodus_ast::Param]) -> String {
-    if ty.slice_elem().is_none() && ty.name == "str" {
-        let has_ref_param = params
-            .iter()
-            .any(|p| p.ty.access.is_some() || p.ty.slice_elem().is_some() || p.ty.name == "str");
-        if !has_ref_param {
-            return "&'static str".to_string();
+fn format_pattern(pat: &Pattern) -> String {
+    match &pat.kind {
+        PatternKind::Wildcard => "_".to_string(),
+        PatternKind::BoolLit(b) => if *b { "true" } else { "false" }.to_string(),
+        PatternKind::IntLit(v) => v.to_string(),
+        PatternKind::Variant { path, bindings } => {
+            let p = path.join("::");
+            if bindings.is_empty() {
+                p
+            } else {
+                let args: Vec<String> = bindings
+                    .iter()
+                    .map(|b| match &b.kind {
+                        PatternBindingKind::Ident(id) => id.clone(),
+                        PatternBindingKind::Wildcard => "_".to_string(),
+                    })
+                    .collect();
+                format!("{p}({})", args.join(", "))
+            }
         }
     }
-    format_type_expr(ty)
 }
 
 fn format_float(v: f64) -> Result<String, CodegenError> {
@@ -1671,6 +2856,31 @@ fn format_hir_expr(expr: &HirExpr) -> String {
                 format_hir_expr(body)
             )
         }
+        HirExprKind::StructLit { path, fields } => {
+            let fs: Vec<String> = fields
+                .iter()
+                .map(|f| format!("{}: {}", f.name, format_hir_expr(&f.value)))
+                .collect();
+            format!("{} {{ {} }}", path.join("::"), fs.join(", "))
+        }
+        HirExprKind::Match { scrutinee, arms } => {
+            let arm_strs: Vec<String> = arms
+                .iter()
+                .map(|arm| {
+                    let pat = format_pattern(&arm.pattern);
+                    let body = match &arm.body {
+                        HirMatchArmBody::Expr(e) => format_hir_expr(e),
+                        HirMatchArmBody::Block(_) => "{ ... }".to_string(),
+                    };
+                    format!("{pat} => {body}")
+                })
+                .collect();
+            format!(
+                "match {} {{ {} }}",
+                format_hir_expr(scrutinee),
+                arm_strs.join(", ")
+            )
+        }
     }
 }
 
@@ -1728,6 +2938,31 @@ fn format_ast_expr(expr: &Expr) -> String {
                 "{q} {binding} in {} => {}",
                 format_ast_expr(domain),
                 format_ast_expr(body)
+            )
+        }
+        ExprKind::StructLit { path, fields } => {
+            let fs: Vec<String> = fields
+                .iter()
+                .map(|f| format!("{}: {}", f.name, format_ast_expr(&f.value)))
+                .collect();
+            format!("{} {{ {} }}", path.join("::"), fs.join(", "))
+        }
+        ExprKind::Match { scrutinee, arms } => {
+            let arm_strs: Vec<String> = arms
+                .iter()
+                .map(|arm| {
+                    let pat = format_pattern(&arm.pattern);
+                    let body = match &arm.body {
+                        blodus_ast::MatchArmBody::Expr(e) => format_ast_expr(e),
+                        blodus_ast::MatchArmBody::Block(_) => "{ ... }".to_string(),
+                    };
+                    format!("{pat} => {body}")
+                })
+                .collect();
+            format!(
+                "match {} {{ {} }}",
+                format_ast_expr(scrutinee),
+                arm_strs.join(", ")
             )
         }
     }

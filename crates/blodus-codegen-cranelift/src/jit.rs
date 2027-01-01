@@ -86,7 +86,7 @@ impl fmt::Display for JitValue {
 }
 
 struct JitEntry {
-    trampoline: *const u8,
+    trampoline: Option<*const u8>,
     arity: usize,
     ret: Option<ScalarTy>,
 }
@@ -124,20 +124,17 @@ impl JitProgram {
             Linkage::Import,
         )?;
 
-        // Generar trampolines `extern "C" fn(*const i64) -> i64` para invocar cualquier
-        // firma de forma portable y ABI-segura en System V, Win64 y Apple arm64.
+        // Generar trampolines `extern "C" fn(*const i64) -> i64` para invocar firmas
+        // escalares/slice de forma portable y ABI-segura en System V, Win64 y Apple arm64.
+        // Las funciones auxiliares con agregados (`struct`/`enum`) o retornos no escalares
+        // omiten el trampolín directo y son invocables desde `main()` dentro del módulo JIT.
         let mut tramp_ids = Vec::with_capacity(lowered.declared.len());
         let mut ctx = module.make_context();
         let mut fb_ctx = FunctionBuilderContext::new();
         for (node_id, decl) in &lowered.declared {
-            let (tramp_id, abi_arity) =
-                define_trampoline(&mut module, &mut ctx, &mut fb_ctx, decl)?;
-            tramp_ids.push((
-                node_id.as_str().to_string(),
-                tramp_id,
-                abi_arity,
-                decl.sig.ret,
-            ));
+            let tramp = define_trampoline(&mut module, &mut ctx, &mut fb_ctx, decl)?;
+            let ret_scalar = decl.sig.ret.as_ref().and_then(IrTy::as_scalar);
+            tramp_ids.push((node_id.as_str().to_string(), tramp, ret_scalar));
         }
 
         module
@@ -145,13 +142,18 @@ impl JitProgram {
             .map_err(|e| CraneliftError::Codegen(format!("{e:?}")))?;
 
         let mut entries = BTreeMap::new();
-        for (name, tramp_id, abi_arity, ret) in tramp_ids {
-            let trampoline = module.get_finalized_function(tramp_id);
+        for (name, tramp, ret) in tramp_ids {
+            let (trampoline, arity) = match tramp {
+                Some((tramp_id, abi_arity)) => {
+                    (Some(module.get_finalized_function(tramp_id)), abi_arity)
+                }
+                None => (None, 0),
+            };
             entries.insert(
                 name,
                 JitEntry {
                     trampoline,
-                    arity: abi_arity,
+                    arity,
                     ret,
                 },
             );
@@ -181,6 +183,11 @@ impl JitProgram {
                 "función '{function}' no encontrada en el programa JIT"
             ))
         })?;
+        let Some(trampoline) = entry.trampoline else {
+            return Err(CraneliftError::Unsupported(format!(
+                "invocación directa JIT a '{function}' con parámetros o retorno agregado no soportada"
+            )));
+        };
         if args.len() != entry.arity {
             return Err(CraneliftError::Type(format!(
                 "aridad incorrecta al invocar '{function}': esperados {}, recibidos {}",
@@ -192,11 +199,11 @@ impl JitProgram {
         JIT_STDOUT.with(|buf| buf.borrow_mut().clear());
         let _guard = StdoutResetGuard;
 
-        // SAFETY: `entry.trampoline` apunta a un trampolín recién finalizado dentro de
+        // SAFETY: `trampoline` apunta a un trampolín recién finalizado dentro de
         // `self.module` (todavía vivo) con firma `extern "C" fn(*const i64) -> i64`, y el
         // trampolín lee exactamente `entry.arity` elementos de `args`.
         let func: extern "C" fn(*const i64) -> i64 = unsafe {
-            std::mem::transmute::<*const u8, extern "C" fn(*const i64) -> i64>(entry.trampoline)
+            std::mem::transmute::<*const u8, extern "C" fn(*const i64) -> i64>(trampoline)
         };
         let raw = func(args.as_ptr());
 
@@ -258,7 +265,13 @@ fn define_trampoline(
     ctx: &mut cranelift_codegen::Context,
     fb_ctx: &mut FunctionBuilderContext,
     decl: &DeclaredFn,
-) -> Result<(cranelift_module::FuncId, usize), CraneliftError> {
+) -> Result<Option<(cranelift_module::FuncId, usize)>, CraneliftError> {
+    if decl.sig.ret.as_ref().is_some_and(|t| !t.is_scalar())
+        || decl.sig.params.iter().any(IrTy::is_aggregate)
+    {
+        return Ok(None);
+    }
+
     let ptr_ty = module.target_config().pointer_type();
     let mut sig = module.make_signature();
     sig.params.push(AbiParam::new(ptr_ty));
@@ -316,13 +329,16 @@ fn define_trampoline(
                     call_args.push(coerced_ptr);
                     call_args.push(loaded_len);
                 }
+                IrTy::Struct(_) | IrTy::Enum(_) => {
+                    unreachable!("los parámetros agregados omiten el trampolín directo")
+                }
             }
         }
 
         let user_ref = module.declare_func_in_func(decl.func_id, builder.func);
         let call = builder.ins().call(user_ref, &call_args);
 
-        let ret_val = match decl.sig.ret {
+        let ret_val = match decl.sig.ret.as_ref().and_then(IrTy::as_scalar) {
             None => builder.ins().iconst(clif_types::I64, 0),
             Some(ret_ty) => {
                 let raw = builder.inst_results(call)[0];
@@ -346,5 +362,5 @@ fn define_trampoline(
         .define_function(tramp_id, ctx)
         .map_err(|e| CraneliftError::Codegen(format!("{e:?}")))?;
     module.clear_context(ctx);
-    Ok((tramp_id, abi_arity))
+    Ok(Some((tramp_id, abi_arity)))
 }

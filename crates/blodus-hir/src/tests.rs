@@ -443,3 +443,262 @@ fn io_builtins_require_io_effect_while_pure_builtins_need_none() {
     let res_good = parse_and_check("good_io.bld", good);
     assert!(res_good.is_ok(), "diagnósticos: {:?}", res_good.diagnostics);
 }
+
+#[test]
+fn typechecks_struct_chained_read_and_mutable_field_write() {
+    let src = r#"
+        struct Point { x: i64, y: i64 }
+        struct Rect { top_left: Point, label: str }
+
+        fn translate(p: write Point, dx: i64) uses(none) {
+            p.x += dx;
+        }
+
+        fn demo() -> i64 uses(none) {
+            let mut p = Point { x: 10, y: 20 };
+            p.x = 30;
+            translate(p, 5);
+            let mut r = Rect { top_left: p, label: "box" };
+            let x0 = r.top_left.x;
+            r.top_left.y = 99;
+            return x0 + r.top_left.y;
+        }
+    "#;
+    let res = parse_and_check("struct_ok.bld", src);
+    assert!(res.is_ok(), "diagnósticos: {:?}", res.diagnostics);
+}
+
+#[test]
+fn rejects_struct_field_errors_and_immutable_or_non_lvalue_writes_e3007() {
+    let src = r#"
+        struct Point { x: i64, y: i64 }
+        struct Dup { a: i64, a: i64 }
+
+        fn make_point() -> Point uses(none) {
+            return Point { x: 1, y: 2 };
+        }
+
+        fn immut_local() uses(none) {
+            let p = Point { x: 1, y: 2 };
+            p.x = 30;
+        }
+
+        fn read_param(p: read Point) uses(none) {
+            p.x = 30;
+        }
+
+        fn non_lvalue() uses(none) {
+            make_point().x = 30;
+        }
+
+        fn bad_literals() uses(none) {
+            let a = Point { x: 1, x: 2, y: 3 };
+            let b = Point { x: 1 };
+            let c = Point { x: 1, y: 2, z: 3 };
+            let d = Point { x: true, y: 2 };
+            let eq = make_point() == make_point();
+        }
+    "#;
+    let res = parse_and_check("struct_err.bld", src);
+    assert!(!res.is_ok());
+    assert!(
+        res.diagnostics.iter().all(|d| d.code == "E3007"),
+        "diags: {:?}",
+        res.diagnostics
+    );
+    assert!(
+        res.diagnostics.len() >= 8,
+        "esperados >= 8 errores E3007, obtenidos {}: {:?}",
+        res.diagnostics.len(),
+        res.diagnostics
+    );
+}
+
+#[test]
+fn typechecks_enum_payloads_and_exhaustive_match_expr_and_stmt() {
+    let src = r#"
+        struct Point { x: i64, y: i64 }
+        enum Color { Red, Blue }
+        enum Event {
+            Ping,
+            Value(i64),
+            Pair(i64, i64),
+            At(Point),
+            Tag(str, [i64]),
+        }
+
+        fn process(ev: Event, c: Color, b: bool, n: i64) -> i64 uses(io) {
+            let same_color = c == Color::Red;
+            let from_ev = match ev {
+                Event::Ping => 0,
+                Event::Value(v) => v,
+                Event::Pair(x, y) => x + y,
+                Event::At(p) => p.x + p.y,
+                Event::Tag(s, xs) => len(s) + len(xs),
+            };
+            match ev {
+                Event::Ping => { println("ping"); }
+                _ => { println("other"); },
+            }
+            let from_bool = match b {
+                true => 1,
+                false => 0,
+            };
+            let from_int = match n {
+                -1 => 10,
+                0 => 20,
+                _ => 30,
+            };
+            if same_color {
+                return from_ev + from_bool + from_int;
+            }
+            return from_ev;
+        }
+    "#;
+    let res = parse_and_check("enum_ok.bld", src);
+    assert!(res.is_ok(), "diagnósticos: {:?}", res.diagnostics);
+}
+
+#[test]
+fn rejects_non_exhaustive_match_with_deterministic_e3005_and_json() {
+    let src = r#"
+        enum Event { Ping, Value(i64), Pair(i64, i64) }
+
+        fn miss_enum(ev: Event) -> i64 uses(none) {
+            return match ev {
+                Event::Ping => 1,
+            };
+        }
+
+        fn miss_bool(b: bool) -> i64 uses(none) {
+            return match b {
+                true => 1,
+            };
+        }
+
+        fn miss_int(n: i64) -> i64 uses(none) {
+            return match n {
+                0 => 1,
+                1 => 2,
+            };
+        }
+    "#;
+    let res = parse_and_check("e3005.bld", src);
+    assert!(!res.is_ok());
+    assert_eq!(res.diagnostics.len(), 3, "diags: {:?}", res.diagnostics);
+
+    let d_enum = &res.diagnostics[0];
+    assert_eq!(d_enum.code, "E3005");
+    assert_eq!(d_enum.kind.as_deref(), Some("non_exhaustive_match"));
+    assert_eq!(d_enum.node_id.as_deref(), Some("miss_enum"));
+    assert!(
+        d_enum.message.contains("Event::Value") && d_enum.message.contains("Event::Pair"),
+        "msg: {}",
+        d_enum.message
+    );
+    let json = d_enum.to_json();
+    assert!(json.contains("\"code\":\"E3005\""), "{json}");
+    assert!(json.contains("\"kind\":\"non_exhaustive_match\""), "{json}");
+
+    let d_bool = &res.diagnostics[1];
+    assert_eq!(d_bool.code, "E3005");
+    assert!(d_bool.message.contains("false"), "msg: {}", d_bool.message);
+
+    let d_int = &res.diagnostics[2];
+    assert_eq!(d_int.code, "E3005");
+    assert!(d_int.message.contains("'_'"), "msg: {}", d_int.message);
+}
+
+#[test]
+fn rejects_enum_arity_payload_eq_and_match_type_errors_e3007() {
+    let src = r#"
+        enum Event { Ping, Value(i64), Pair(i64, i64) }
+
+        fn bad_calls() uses(none) {
+            let a = Event::Value;
+            let b = Event::Ping(1);
+            let c = Event::Pair(1);
+            let d = Event::Value("nope");
+            let e = Event::Ping == Event::Value(1);
+        }
+
+        fn bad_match(ev: Event) -> i64 uses(none) {
+            return match ev {
+                Event::Ping => { let _x = 1; },
+                Event::Value(v, extra) => v,
+                Event::Pair(a, a) => a,
+                _ => "bad",
+            };
+        }
+    "#;
+    let res = parse_and_check("enum_err.bld", src);
+    assert!(!res.is_ok());
+    assert!(
+        res.diagnostics.iter().all(|d| d.code == "E3007"),
+        "diags: {:?}",
+        res.diagnostics
+    );
+    assert!(res.diagnostics.len() >= 8, "diags: {:?}", res.diagnostics);
+}
+
+#[test]
+fn detects_recursive_type_cycles_e3006_while_allowing_slice_indirection() {
+    let bad_direct = r#"
+        struct Node { val: i64, next: Node }
+    "#;
+    let res_direct = parse_and_check("cycle_direct.bld", bad_direct);
+    assert!(!res_direct.is_ok());
+    assert_eq!(res_direct.diagnostics.len(), 1);
+    assert_eq!(res_direct.diagnostics[0].code, "E3006");
+    assert_eq!(
+        res_direct.diagnostics[0].kind.as_deref(),
+        Some("recursive_type_cycle")
+    );
+    assert!(
+        res_direct.diagnostics[0].message.contains("Node -> Node"),
+        "msg: {}",
+        res_direct.diagnostics[0].message
+    );
+
+    let bad_indirect = r#"
+        struct A { b: B }
+        enum B { Wrap(A), Empty }
+    "#;
+    let res_indirect = parse_and_check("cycle_indirect.bld", bad_indirect);
+    assert!(!res_indirect.is_ok());
+    assert_eq!(res_indirect.diagnostics.len(), 1);
+    assert_eq!(res_indirect.diagnostics[0].code, "E3006");
+    assert!(
+        res_indirect.diagnostics[0].message.contains("A -> B -> A"),
+        "msg: {}",
+        res_indirect.diagnostics[0].message
+    );
+
+    let ok_indirect = r#"
+        struct ListNode { val: i64, children: [ListNode] }
+        enum Tree { Leaf(i64), Branch([Tree]) }
+    "#;
+    let res_ok = parse_and_check("cycle_ok.bld", ok_indirect);
+    assert!(res_ok.is_ok(), "diagnósticos: {:?}", res_ok.diagnostics);
+}
+
+#[test]
+fn checks_effects_and_for_immutability_inside_match_arms() {
+    let src = r#"
+        enum Mode { Fast, Safe }
+
+        fn bad(m: Mode, n: i64) uses(none) {
+            for i in 0..n {
+                match m {
+                    Mode::Fast => { i = 10; }
+                    Mode::Safe => { println("safe"); }
+                }
+            }
+        }
+    "#;
+    let res = parse_and_check("match_effects.bld", src);
+    assert!(!res.is_ok());
+    let codes: Vec<&str> = res.diagnostics.iter().map(|d| d.code.as_str()).collect();
+    assert!(codes.contains(&"E3004"), "diags: {:?}", res.diagnostics);
+    assert!(codes.contains(&"E3001"), "diags: {:?}", res.diagnostics);
+}

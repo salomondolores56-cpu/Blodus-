@@ -712,3 +712,164 @@ fn parses_path_and_module_imports_and_string_literals() {
         } if t.name == "str" && s == "hola\0mundo\n"
     ));
 }
+
+#[test]
+fn parses_struct_decl_literal_chained_field_access_and_disambiguation() {
+    let src = r#"
+        struct Point { x: i64, y: i64 }
+        struct Boxed { origin: Point, label: str }
+
+        fn demo(flag: bool, limit: i64) -> i64
+            uses(none)
+            requires limit >= 0
+            decreases limit
+        {
+            let mut p = Point { x: 10, y: 20 };
+            let b = Boxed { origin: Point { x: 1, y: 2 }, label: "ok" };
+            let px = b.origin.x;
+            p.x = 30;
+            if flag {
+                return px;
+            }
+            let mut i = 0;
+            while i < limit
+                invariant i >= 0
+                decreases limit
+            {
+                i += 1;
+            }
+            for k in 0..limit {
+                p.y += k;
+            }
+            return p.x + p.y;
+        }
+    "#;
+    let res = parse("structs.bld", src);
+    assert!(res.is_ok(), "diagnósticos: {:?}", res.diagnostics);
+    assert_eq!(res.program.items.len(), 3);
+    assert!(matches!(
+        &res.program.items[0],
+        Item::Struct(s) if s.name == "Point" && s.fields.len() == 2
+    ));
+    let Item::Fn(f) = &res.program.items[2] else {
+        panic!("se esperaba Fn");
+    };
+    assert!(matches!(
+        &f.body.stmts[0].kind,
+        StmtKind::Let {
+            mutable: true,
+            value: Expr { kind: ExprKind::StructLit { path, fields }, .. },
+            ..
+        } if path == &vec!["Point".to_string()] && fields.len() == 2
+    ));
+    assert!(matches!(
+        &f.body.stmts[2].kind,
+        StmtKind::Let {
+            value: Expr {
+                kind: ExprKind::FieldAccess {
+                    object,
+                    field
+                },
+                ..
+            },
+            ..
+        } if field == "x" && matches!(&object.kind, ExprKind::FieldAccess { field: f2, .. } if f2 == "origin")
+    ));
+}
+
+#[test]
+fn parses_enum_decl_and_match_as_expr_and_stmt_with_all_patterns() {
+    let src = r#"
+        enum Event {
+            Ping,
+            Value(i64),
+            Pair(i64, i64),
+            Msg(str, [i64]),
+        }
+
+        fn eval(ev: Event, flag: bool, code: i64) -> i64 uses(none) {
+            let v = match ev {
+                Event::Ping => 0,
+                Event::Value(x) => x,
+                Event::Pair(a, _) => a + 1,
+                Event::Msg(_, xs) => len(xs)
+            };
+
+            match ev {
+                Event::Ping => {
+                    let _tmp = 1;
+                }
+                _ => {
+                    let _tmp2 = 2;
+                },
+            }
+
+            let b = match flag {
+                true => 1,
+                false => 0,
+            };
+
+            let c = match code {
+                -1 => 10,
+                0 => 20,
+                _ => 30,
+            };
+
+            return v + b + c;
+        }
+    "#;
+    let res = parse("enums_match.bld", src);
+    assert!(res.is_ok(), "diagnósticos: {:?}", res.diagnostics);
+    let Item::Enum(e) = &res.program.items[0] else {
+        panic!("se esperaba Enum");
+    };
+    assert_eq!(e.name, "Event");
+    assert_eq!(e.variants.len(), 4);
+    assert_eq!(e.variants[0].fields.len(), 0);
+    assert_eq!(e.variants[1].fields.len(), 1);
+    assert_eq!(e.variants[2].fields.len(), 2);
+    assert_eq!(e.variants[3].fields.len(), 2);
+
+    let Item::Fn(f) = &res.program.items[1] else {
+        panic!("se esperaba Fn");
+    };
+    assert_eq!(f.body.stmts.len(), 5);
+    assert!(matches!(
+        &f.body.stmts[0].kind,
+        StmtKind::Let {
+            value: Expr { kind: ExprKind::Match { arms, .. }, .. },
+            ..
+        } if arms.len() == 4
+    ));
+    assert!(matches!(
+        &f.body.stmts[1].kind,
+        StmtKind::Expr(Expr { kind: ExprKind::Match { arms, .. }, .. })
+            if arms.len() == 2
+            && matches!(arms[0].body, MatchArmBody::Block(_))
+            && matches!(arms[1].pattern.kind, PatternKind::Wildcard)
+    ));
+    assert!(matches!(
+        &f.body.stmts[3].kind,
+        StmtKind::Let {
+            value: Expr { kind: ExprKind::Match { arms, .. }, .. },
+            ..
+        } if matches!(arms[0].pattern.kind, PatternKind::IntLit(-1))
+            && matches!(arms[1].pattern.kind, PatternKind::IntLit(0))
+            && matches!(arms[2].pattern.kind, PatternKind::Wildcard)
+    ));
+}
+
+#[test]
+fn reports_invalid_match_pattern_syntax() {
+    let src = r#"
+        fn bad(x: i64) -> i64 uses(none) {
+            return match x {
+                foo => 1,
+                _ => 0,
+            };
+        }
+    "#;
+    let res = parse("bad_pat.bld", src);
+    assert!(!res.is_ok());
+    assert!(res.diagnostics.iter().any(|d| d.code == "E2001"));
+}

@@ -47,9 +47,35 @@ pub struct Program {
 pub enum Item {
     Fn(FnDecl),
     Type(TypeDecl),
+    Struct(StructDecl),
+    Enum(EnumDecl),
     Component(ComponentDecl),
     System(SystemDecl),
     HotModule(HotModuleDecl),
+}
+
+/// Declaración de estructura de datos nominal (`struct Name { ... }`).
+#[derive(Debug, Clone, PartialEq)]
+pub struct StructDecl {
+    pub name: String,
+    pub fields: Vec<Field>,
+    pub span: Span,
+}
+
+/// Declaración de unión etiquetada (`enum Name { ... }`).
+#[derive(Debug, Clone, PartialEq)]
+pub struct EnumDecl {
+    pub name: String,
+    pub variants: Vec<EnumVariant>,
+    pub span: Span,
+}
+
+/// Variante individual dentro de un `enum`.
+#[derive(Debug, Clone, PartialEq)]
+pub struct EnumVariant {
+    pub name: String,
+    pub fields: Vec<TypeExpr>,
+    pub span: Span,
 }
 
 /// Declaración de tipo alias o struct con refinamiento opcional.
@@ -341,4 +367,68 @@ pub enum ExprKind {
         domain: Box<Expr>,
         body: Box<Expr>,
     },
+    StructLit {
+        path: Vec<String>,
+        fields: Vec<StructLitField>,
+    },
+    Match {
+        scrutinee: Box<Expr>,
+        arms: Vec<MatchArm>,
+    },
+}
+
+/// Campo inicializado en un literal de `struct`.
+#[derive(Debug, Clone, PartialEq)]
+pub struct StructLitField {
+    pub name: String,
+    pub value: Expr,
+    pub span: Span,
+}
+
+/// Brazo individual de una expresión/sentencia `match`.
+#[derive(Debug, Clone, PartialEq)]
+pub struct MatchArm {
+    pub pattern: Pattern,
+    pub body: MatchArmBody,
+    pub span: Span,
+}
+
+/// Cuerpo de un brazo `match`: expresión o bloque de sentencias.
+#[derive(Debug, Clone, PartialEq)]
+pub enum MatchArmBody {
+    Expr(Expr),
+    Block(Block),
+}
+
+/// Patrón en un brazo `match`.
+#[derive(Debug, Clone, PartialEq)]
+pub struct Pattern {
+    pub kind: PatternKind,
+    pub span: Span,
+}
+
+/// Formas de patrón soportadas por `match`.
+#[derive(Debug, Clone, PartialEq)]
+pub enum PatternKind {
+    Wildcard,
+    BoolLit(bool),
+    IntLit(i64),
+    Variant {
+        path: Vec<String>,
+        bindings: Vec<PatternBinding>,
+    },
+}
+
+/// Binding individual en un patrón de variante `Enum::Variant(a, _)`.
+#[derive(Debug, Clone, PartialEq)]
+pub struct PatternBinding {
+    pub kind: PatternBindingKind,
+    pub span: Span,
+}
+
+/// Forma de binding en un patrón de variante.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum PatternBindingKind {
+    Ident(String),
+    Wildcard,
 }

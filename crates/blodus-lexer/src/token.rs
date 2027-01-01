@@ -28,6 +28,8 @@ pub enum TokenKind {
     Fn,
     Type,
     Struct,
+    Enum,
+    Match,
     Component,
     System,
     HotModule,

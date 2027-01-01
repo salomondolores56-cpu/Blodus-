@@ -374,6 +374,62 @@ fn scan_block(
                     );
                 }
             }
+            HirStmtKind::While {
+                condition, body, ..
+            } => {
+                scan_expr(
+                    module,
+                    caller_mod,
+                    condition,
+                    declared_names,
+                    enums,
+                    true,
+                    uses_max,
+                    uses_min,
+                );
+                scan_block(
+                    module,
+                    caller_mod,
+                    body,
+                    declared_names,
+                    enums,
+                    uses_max,
+                    uses_min,
+                );
+            }
+            HirStmtKind::For {
+                start, end, body, ..
+            } => {
+                scan_expr(
+                    module,
+                    caller_mod,
+                    start,
+                    declared_names,
+                    enums,
+                    true,
+                    uses_max,
+                    uses_min,
+                );
+                scan_expr(
+                    module,
+                    caller_mod,
+                    end,
+                    declared_names,
+                    enums,
+                    true,
+                    uses_max,
+                    uses_min,
+                );
+                scan_block(
+                    module,
+                    caller_mod,
+                    body,
+                    declared_names,
+                    enums,
+                    uses_max,
+                    uses_min,
+                );
+            }
             HirStmtKind::ParallelFor { body, .. } => {
                 scan_block(
                     module,
@@ -507,6 +563,64 @@ fn scan_expr(
                 module,
                 caller_mod,
                 body,
+                declared_names,
+                enums,
+                check_builtins,
+                uses_max,
+                uses_min,
+            );
+        }
+        HirExprKind::ArrayLit(elems) => {
+            for elem in elems {
+                scan_expr(
+                    module,
+                    caller_mod,
+                    elem,
+                    declared_names,
+                    enums,
+                    check_builtins,
+                    uses_max,
+                    uses_min,
+                );
+            }
+        }
+        HirExprKind::Index { object, index } => {
+            scan_expr(
+                module,
+                caller_mod,
+                object,
+                declared_names,
+                enums,
+                check_builtins,
+                uses_max,
+                uses_min,
+            );
+            scan_expr(
+                module,
+                caller_mod,
+                index,
+                declared_names,
+                enums,
+                check_builtins,
+                uses_max,
+                uses_min,
+            );
+        }
+        HirExprKind::Range { start, end } => {
+            scan_expr(
+                module,
+                caller_mod,
+                start,
+                declared_names,
+                enums,
+                check_builtins,
+                uses_max,
+                uses_min,
+            );
+            scan_expr(
+                module,
+                caller_mod,
+                end,
                 declared_names,
                 enums,
                 check_builtins,
@@ -831,6 +945,11 @@ impl<'a> EmitCtx<'a> {
                 }
                 let _ = writeln!(out, "{pad}}}");
             }
+            HirStmtKind::While { .. } | HirStmtKind::For { .. } => {
+                return Err(CodegenError::Unsupported(
+                    "bucles while/for: pendiente Hito C".to_string(),
+                ));
+            }
             HirStmtKind::ParallelFor {
                 binding,
                 iterable,
@@ -1012,6 +1131,11 @@ impl<'a> EmitCtx<'a> {
                 }
                 Ok(format!("{callee_str}({})", rendered_args.join(", ")))
             }
+            HirExprKind::ArrayLit(_) | HirExprKind::Index { .. } | HirExprKind::Range { .. } => {
+                Err(CodegenError::Unsupported(
+                    "arrays/indexación/rangos: pendiente Hito C".to_string(),
+                ))
+            }
             HirExprKind::Quantifier { .. } => Err(CodegenError::Unsupported(
                 "cuantificadores lógicos solo están permitidos en contratos".to_string(),
             )),
@@ -1181,6 +1305,16 @@ fn format_hir_expr(expr: &HirExpr) -> String {
         HirExprKind::FieldAccess { object, field } => {
             format!("{}.{field}", format_hir_expr(object))
         }
+        HirExprKind::ArrayLit(elems) => {
+            let items: Vec<String> = elems.iter().map(format_hir_expr).collect();
+            format!("[{}]", items.join(", "))
+        }
+        HirExprKind::Index { object, index } => {
+            format!("{}[{}]", format_hir_expr(object), format_hir_expr(index))
+        }
+        HirExprKind::Range { start, end } => {
+            format!("{}..{}", format_hir_expr(start), format_hir_expr(end))
+        }
         HirExprKind::Quantifier {
             kind,
             binding,
@@ -1229,6 +1363,16 @@ fn format_ast_expr(expr: &Expr) -> String {
         }
         ExprKind::FieldAccess { object, field } => {
             format!("{}.{field}", format_ast_expr(object))
+        }
+        ExprKind::ArrayLit(elems) => {
+            let items: Vec<String> = elems.iter().map(format_ast_expr).collect();
+            format!("[{}]", items.join(", "))
+        }
+        ExprKind::Index { object, index } => {
+            format!("{}[{}]", format_ast_expr(object), format_ast_expr(index))
+        }
+        ExprKind::Range { start, end } => {
+            format!("{}..{}", format_ast_expr(start), format_ast_expr(end))
         }
         ExprKind::Quantifier {
             kind,

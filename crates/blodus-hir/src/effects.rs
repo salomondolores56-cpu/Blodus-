@@ -44,12 +44,14 @@ pub fn check_effects(module: &HirModule) -> Vec<Diagnostic> {
 
         match &node.kind {
             HirNodeKind::Function(func) => {
+                let mut for_bindings = Vec::new();
                 check_block(
                     module,
                     &node.id,
                     caller_mod,
                     &func.effects,
                     &func.body,
+                    &mut for_bindings,
                     &mut diagnostics,
                 );
             }
@@ -68,12 +70,14 @@ pub fn check_effects(module: &HirModule) -> Vec<Diagnostic> {
                         .with_node_id(node.id.as_str()),
                     );
                 }
+                let mut for_bindings = Vec::new();
                 check_block(
                     module,
                     &node.id,
                     caller_mod,
                     &sys.effects,
                     &sys.body,
+                    &mut for_bindings,
                     &mut diagnostics,
                 );
             }
@@ -90,6 +94,7 @@ fn check_block(
     caller_mod: Option<&str>,
     caller_effects: &EffectSet,
     block: &HirBlock,
+    for_bindings: &mut Vec<String>,
     diagnostics: &mut Vec<Diagnostic>,
 ) {
     for stmt in &block.stmts {
@@ -105,6 +110,21 @@ fn check_block(
                 );
             }
             HirStmtKind::Assign { target, value } => {
+                if let HirExprKind::Ident(name) = &target.kind {
+                    if for_bindings.iter().any(|b| b == name) {
+                        diagnostics.push(
+                            Diagnostic::error(
+                                DiagnosticPhase::Hir,
+                                "E3004",
+                                stmt.span.clone(),
+                                format!(
+                                    "No se puede reasignar la variable inmutable de bucle 'for' '{name}'"
+                                ),
+                            )
+                            .with_node_id(caller_id.as_str()),
+                        );
+                    }
+                }
                 check_expr(
                     module,
                     caller_id,
@@ -141,6 +161,7 @@ fn check_block(
                     caller_mod,
                     caller_effects,
                     then_branch,
+                    for_bindings,
                     diagnostics,
                 );
                 if let Some(els) = else_branch {
@@ -150,9 +171,66 @@ fn check_block(
                         caller_mod,
                         caller_effects,
                         els,
+                        for_bindings,
                         diagnostics,
                     );
                 }
+            }
+            HirStmtKind::While {
+                condition, body, ..
+            } => {
+                check_expr(
+                    module,
+                    caller_id,
+                    caller_mod,
+                    caller_effects,
+                    condition,
+                    diagnostics,
+                );
+                check_block(
+                    module,
+                    caller_id,
+                    caller_mod,
+                    caller_effects,
+                    body,
+                    for_bindings,
+                    diagnostics,
+                );
+            }
+            HirStmtKind::For {
+                binding,
+                start,
+                end,
+                body,
+                ..
+            } => {
+                check_expr(
+                    module,
+                    caller_id,
+                    caller_mod,
+                    caller_effects,
+                    start,
+                    diagnostics,
+                );
+                check_expr(
+                    module,
+                    caller_id,
+                    caller_mod,
+                    caller_effects,
+                    end,
+                    diagnostics,
+                );
+                for_bindings.push(binding.clone());
+                check_block(
+                    module,
+                    caller_id,
+                    caller_mod,
+                    caller_effects,
+                    body,
+                    for_bindings,
+                    diagnostics,
+                );
+                for_bindings.pop();
             }
             HirStmtKind::ParallelFor { body, .. } => {
                 check_block(
@@ -161,6 +239,7 @@ fn check_block(
                     caller_mod,
                     caller_effects,
                     body,
+                    for_bindings,
                     diagnostics,
                 );
             }
@@ -269,6 +348,54 @@ fn check_expr(
                 caller_mod,
                 caller_effects,
                 object,
+                diagnostics,
+            );
+        }
+        HirExprKind::ArrayLit(elems) => {
+            for elem in elems {
+                check_expr(
+                    module,
+                    caller_id,
+                    caller_mod,
+                    caller_effects,
+                    elem,
+                    diagnostics,
+                );
+            }
+        }
+        HirExprKind::Index { object, index } => {
+            check_expr(
+                module,
+                caller_id,
+                caller_mod,
+                caller_effects,
+                object,
+                diagnostics,
+            );
+            check_expr(
+                module,
+                caller_id,
+                caller_mod,
+                caller_effects,
+                index,
+                diagnostics,
+            );
+        }
+        HirExprKind::Range { start, end } => {
+            check_expr(
+                module,
+                caller_id,
+                caller_mod,
+                caller_effects,
+                start,
+                diagnostics,
+            );
+            check_expr(
+                module,
+                caller_id,
+                caller_mod,
+                caller_effects,
+                end,
                 diagnostics,
             );
         }

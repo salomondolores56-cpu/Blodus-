@@ -222,6 +222,32 @@ fn lower_stmt(stmt: &Stmt) -> HirStmt {
                 else_branch: lowered_else,
             }
         }
+        StmtKind::While {
+            condition,
+            invariants,
+            decreases,
+            body,
+        } => HirStmtKind::While {
+            condition: lower_expr(condition),
+            invariants: invariants.iter().map(lower_expr).collect(),
+            decreases: decreases.as_ref().map(lower_expr),
+            body: lower_block(body),
+        },
+        StmtKind::For {
+            binding,
+            start,
+            end,
+            invariants,
+            decreases,
+            body,
+        } => HirStmtKind::For {
+            binding: binding.clone(),
+            start: lower_expr(start),
+            end: lower_expr(end),
+            invariants: invariants.iter().map(lower_expr).collect(),
+            decreases: decreases.as_ref().map(lower_expr),
+            body: lower_block(body),
+        },
         StmtKind::ParallelFor {
             binding,
             iterable,
@@ -269,13 +295,40 @@ pub fn lower_expr(expr: &Expr) -> HirExpr {
             op: *op,
             right: Box::new(lower_expr(right)),
         },
-        ExprKind::Call { callee, args } => HirExprKind::Call {
-            callee: Box::new(lower_expr(callee)),
-            args: args.iter().map(lower_expr).collect(),
-        },
+        ExprKind::Call { callee, args } => {
+            if args.is_empty() {
+                if let ExprKind::FieldAccess { object, field } = &callee.kind {
+                    if field == "len" {
+                        return HirExpr {
+                            kind: HirExprKind::Call {
+                                callee: Box::new(HirExpr {
+                                    kind: HirExprKind::Ident("len".to_string()),
+                                    span: callee.span.clone(),
+                                }),
+                                args: vec![lower_expr(object)],
+                            },
+                            span: expr.span.clone(),
+                        };
+                    }
+                }
+            }
+            HirExprKind::Call {
+                callee: Box::new(lower_expr(callee)),
+                args: args.iter().map(lower_expr).collect(),
+            }
+        }
         ExprKind::FieldAccess { object, field } => HirExprKind::FieldAccess {
             object: Box::new(lower_expr(object)),
             field: field.clone(),
+        },
+        ExprKind::Range { start, end } => HirExprKind::Range {
+            start: Box::new(lower_expr(start)),
+            end: Box::new(lower_expr(end)),
+        },
+        ExprKind::ArrayLit(elems) => HirExprKind::ArrayLit(elems.iter().map(lower_expr).collect()),
+        ExprKind::Index { object, index } => HirExprKind::Index {
+            object: Box::new(lower_expr(object)),
+            index: Box::new(lower_expr(index)),
         },
         ExprKind::Quantifier {
             kind,
@@ -363,6 +416,39 @@ fn collect_deps_in_block(
                     collect_deps_in_block(module, caller_mod, els, out);
                 }
             }
+            HirStmtKind::While {
+                condition,
+                invariants,
+                decreases,
+                body,
+            } => {
+                collect_deps_in_expr(module, caller_mod, condition, out);
+                for inv in invariants {
+                    collect_deps_in_expr(module, caller_mod, inv, out);
+                }
+                if let Some(dec) = decreases {
+                    collect_deps_in_expr(module, caller_mod, dec, out);
+                }
+                collect_deps_in_block(module, caller_mod, body, out);
+            }
+            HirStmtKind::For {
+                start,
+                end,
+                invariants,
+                decreases,
+                body,
+                ..
+            } => {
+                collect_deps_in_expr(module, caller_mod, start, out);
+                collect_deps_in_expr(module, caller_mod, end, out);
+                for inv in invariants {
+                    collect_deps_in_expr(module, caller_mod, inv, out);
+                }
+                if let Some(dec) = decreases {
+                    collect_deps_in_expr(module, caller_mod, dec, out);
+                }
+                collect_deps_in_block(module, caller_mod, body, out);
+            }
             HirStmtKind::ParallelFor { body, .. } => {
                 collect_deps_in_block(module, caller_mod, body, out);
             }
@@ -397,6 +483,19 @@ fn collect_deps_in_expr(
         }
         HirExprKind::FieldAccess { object, .. } => {
             collect_deps_in_expr(module, caller_mod, object, out);
+        }
+        HirExprKind::ArrayLit(elems) => {
+            for elem in elems {
+                collect_deps_in_expr(module, caller_mod, elem, out);
+            }
+        }
+        HirExprKind::Index { object, index } => {
+            collect_deps_in_expr(module, caller_mod, object, out);
+            collect_deps_in_expr(module, caller_mod, index, out);
+        }
+        HirExprKind::Range { start, end } => {
+            collect_deps_in_expr(module, caller_mod, start, out);
+            collect_deps_in_expr(module, caller_mod, end, out);
         }
         HirExprKind::Quantifier { domain, body, .. } => {
             collect_deps_in_expr(module, caller_mod, domain, out);

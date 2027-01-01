@@ -82,4 +82,18 @@ mod tests {
         assert!(json.contains("\"file\":\"a\\\\b.bld\""));
         assert!(json.contains("\"message\":\"token \\\"x\\\"\\nline2\\t\\u0007\""));
     }
+
+    #[test]
+    fn includes_kind_in_json_only_when_present() {
+        let base = Diagnostic::error(
+            DiagnosticPhase::Verifier,
+            "E4001",
+            Span::new("loop.bld", 0, 1, 1, 1),
+            "Postcondición fallida",
+        );
+        assert!(!base.to_json().contains("\"kind\""));
+
+        let with_kind = base.with_kind("postcondition");
+        assert!(with_kind.to_json().contains("\"kind\":\"postcondition\""));
+    }
 }

@@ -456,3 +456,134 @@ fn redb_persistence_round_trip_preserves_hashes_and_verified_cache() {
 
     let _ = fs::remove_file(&path);
 }
+
+#[test]
+fn loop_invariant_decreases_and_quantifier_changes_invalidate_redb_cache() {
+    let path = temp_redb_path("loop_inv_cache");
+    let _ = fs::remove_file(&path);
+
+    let v1 = r#"
+        fn sum_to(n: i64) -> i64
+            uses(none)
+            requires n >= 0
+            ensures forall k in 0..n => k >= 0
+        {
+            let mut i = 0;
+            let mut acc = 0;
+            while i < n
+                invariant i >= 0
+                decreases n - i
+            {
+                acc += i;
+                i += 1;
+            }
+            return acc;
+        }
+    "#;
+    let v2_inv = r#"
+        fn sum_to(n: i64) -> i64
+            uses(none)
+            requires n >= 0
+            ensures forall k in 0..n => k >= 0
+        {
+            let mut i = 0;
+            let mut acc = 0;
+            while i < n
+                invariant i >= 1
+                decreases n - i
+            {
+                acc += i;
+                i += 1;
+            }
+            return acc;
+        }
+    "#;
+    let v3_dec = r#"
+        fn sum_to(n: i64) -> i64
+            uses(none)
+            requires n >= 0
+            ensures forall k in 0..n => k >= 0
+        {
+            let mut i = 0;
+            let mut acc = 0;
+            while i < n
+                invariant i >= 1
+                decreases n - i + 1
+            {
+                acc += i;
+                i += 1;
+            }
+            return acc;
+        }
+    "#;
+
+    let id = NodeId::from("sum_to");
+    let hir1 = build_hir("loop.bld", v1);
+    let hir2 = build_hir("loop.bld", v2_inv);
+    let hir3 = build_hir("loop.bld", v3_dec);
+
+    let h1 = {
+        let mut smg = SemanticGraph::open(&path).unwrap();
+        let _ = smg.compute_diff(&hir1);
+        let h = smg.current_hash(&id).unwrap();
+        smg.mark_verified(id.clone(), h);
+        smg.save().unwrap();
+        h
+    };
+
+    // Modificar `invariant` debe cambiar local_hash / full hash e invalidar la caché redb.
+    let h2 = {
+        let mut reopened = SemanticGraph::open(&path).unwrap();
+        assert!(reopened.is_verified_cached(&id, &h1));
+        let report = reopened.compute_diff_report(&hir2);
+        assert_eq!(report.body_changed, vec![id.clone()]);
+        let h = reopened.current_hash(&id).unwrap();
+        assert_ne!(h1, h);
+        assert!(!reopened.is_verified_cached(&id, &h));
+        reopened.mark_verified(id.clone(), h);
+        reopened.save().unwrap();
+        h
+    };
+
+    // Modificar `decreases` también invalida la caché redb.
+    {
+        let mut reopened = SemanticGraph::open(&path).unwrap();
+        let report = reopened.compute_diff_report(&hir3);
+        assert_eq!(report.body_changed, vec![id.clone()]);
+        let h3 = reopened.current_hash(&id).unwrap();
+        assert_ne!(h2, h3);
+        assert!(!reopened.is_verified_cached(&id, &h3));
+    }
+
+    let _ = fs::remove_file(&path);
+}
+
+#[test]
+fn slice_element_type_refs_invalidate_dependents() {
+    let v1 = r#"
+        type Item = i64 where self >= 0;
+        fn process(xs: read [Item]) -> i64 uses(none) {
+            return len(xs);
+        }
+    "#;
+    let v2 = r#"
+        type Item = i64 where self >= 1;
+        fn process(xs: read [Item]) -> i64 uses(none) {
+            return len(xs);
+        }
+    "#;
+
+    let mut smg = SemanticGraph::in_memory();
+    let _ = smg.compute_diff(&build_hir("slice_ref.bld", v1));
+    assert!(smg
+        .semantic_deps()
+        .deps_of(&NodeId::from("process"))
+        .contains(&NodeId::from("Item")));
+
+    let report = smg.compute_diff_report(&build_hir("slice_ref.bld", v2));
+    assert_eq!(report.interface_changed, vec![NodeId::from("Item")]);
+    assert_eq!(
+        report.invalidated_by_dependency,
+        vec![NodeId::from("process")]
+    );
+}

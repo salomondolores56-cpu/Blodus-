@@ -2,7 +2,7 @@
 
 use std::collections::BTreeMap;
 
-use blodus_ast::{BaseType, BinaryOp, ContractKind, Span, TypeExpr, UnaryOp};
+use blodus_ast::{BaseType, BinaryOp, ContractKind, QuantifierKind, Span, TypeExpr, UnaryOp};
 use blodus_hir::{
     lower_expr, resolve_callee, HirBlock, HirExpr, HirExprKind, HirFunction, HirModule, HirNode,
     HirNodeKind, HirStmtKind, NodeId,
@@ -83,6 +83,11 @@ pub enum ResolvedType {
         /// Expresiones HIR de refinamiento (usan `self`).
         refinements: Vec<HirExpr>,
     },
+    Array {
+        elem_sort: Sort,
+        elem_bounds: Option<(Option<i128>, Option<i128>)>,
+        elem_refinements: Vec<HirExpr>,
+    },
     Struct {
         fields: Vec<ResolvedField>,
     },
@@ -92,7 +97,46 @@ impl ResolvedType {
     pub fn scalar_sort(&self) -> Option<&Sort> {
         match self {
             Self::Scalar { sort, .. } => Some(sort),
+            Self::Array { .. } | Self::Struct { .. } => None,
+        }
+    }
+
+    pub fn to_sort(&self) -> Option<Sort> {
+        match self {
+            Self::Scalar { sort, .. } => Some(sort.clone()),
+            Self::Array { elem_sort, .. } => Some(Sort::Array(Box::new(elem_sort.clone()))),
             Self::Struct { .. } => None,
+        }
+    }
+}
+
+/// Sitio de acceso a array (`arr[idx]`) con su guarda sensible al camino.
+#[derive(Clone, Debug)]
+pub struct BoundsSite {
+    pub index: usize,
+    pub idx: Term,
+    pub len: Term,
+    pub guard: Term,
+    pub span: Span,
+}
+
+#[derive(Clone, Debug)]
+pub struct PendingBoundsSite {
+    pub index: usize,
+    pub idx: Term,
+    pub len: Term,
+    pub guards: Vec<Term>,
+    pub span: Span,
+}
+
+impl PendingBoundsSite {
+    pub fn into_bounds_site(self) -> BoundsSite {
+        BoundsSite {
+            index: self.index,
+            idx: self.idx,
+            len: self.len,
+            guard: Term::and_all(self.guards),
+            span: self.span,
         }
     }
 }
@@ -114,13 +158,21 @@ pub struct EncodeCtx<'a> {
     pub caller_mod: Option<&'a str>,
     pub enums: &'a mut EnumTable,
     pub sorts: &'a mut BTreeMap<String, Sort>,
-    /// Tipo resuelto de parámetros declarados (escalares o structs).
+    /// Tipo resuelto de parámetros declarados (escalares, arrays o structs).
     pub param_types: BTreeMap<String, ResolvedType>,
-    /// Sorts de variables locales introducidas con `let`.
+    /// Sorts de variables locales introducidas con `let` o `for`.
     pub local_sorts: BTreeMap<String, Sort>,
+    /// Tipos resueltos de variables locales con anotación explícita.
+    pub local_types: BTreeMap<String, ResolvedType>,
     pub allow_result: bool,
     pub self_var: Option<Term>,
     pub call_counter: usize,
+    pub bounds_counter: usize,
+    pub bounds_var_counter: usize,
+    pub array_lit_counter: usize,
+    pub array_lit_lens: BTreeMap<String, usize>,
+    pub guards: Vec<Term>,
+    pub recorded_bounds: Vec<PendingBoundsSite>,
 }
 
 impl<'a> EncodeCtx<'a> {
@@ -137,9 +189,16 @@ impl<'a> EncodeCtx<'a> {
             sorts,
             param_types: BTreeMap::new(),
             local_sorts: BTreeMap::new(),
+            local_types: BTreeMap::new(),
             allow_result: false,
             self_var: None,
             call_counter: 0,
+            bounds_counter: 0,
+            bounds_var_counter: 0,
+            array_lit_counter: 0,
+            array_lit_lens: BTreeMap::new(),
+            guards: Vec::new(),
+            recorded_bounds: Vec::new(),
         }
     }
 
@@ -152,10 +211,64 @@ impl<'a> EncodeCtx<'a> {
             return Some(s.clone());
         }
         if let Some(ty) = self.param_types.get(name) {
-            return ty.scalar_sort().cloned();
+            return ty.to_sort();
         }
         None
     }
+
+    pub fn lookup_var_resolved_type(&self, name: &str) -> Option<&ResolvedType> {
+        self.local_types
+            .get(name)
+            .or_else(|| self.param_types.get(name))
+    }
+
+    pub fn reset_pass_counters(&mut self) {
+        self.call_counter = 0;
+        self.bounds_counter = 0;
+        self.guards.clear();
+        self.recorded_bounds.clear();
+    }
+}
+
+/// Resuelve una `TypeExpr` (incluyendo slices `[T]`).
+pub fn resolve_type_expr(
+    module: &HirModule,
+    caller_mod: Option<&str>,
+    ty: &TypeExpr,
+    depth: usize,
+) -> Result<ResolvedType, EncodeError> {
+    if depth > MAX_TYPE_DEPTH {
+        return Err(EncodeError::unsupported(format!(
+            "Recursión excesiva resolviendo el tipo '{}'",
+            ty.name
+        )));
+    }
+    if let Some(elem) = ty.slice_elem() {
+        let resolved_elem = resolve_type_expr(module, caller_mod, elem, depth + 1)?;
+        match resolved_elem {
+            ResolvedType::Scalar {
+                sort,
+                bounds,
+                mut refinements,
+            } => {
+                if let Some(r) = &elem.refinement {
+                    refinements.push(lower_expr(r));
+                }
+                return Ok(ResolvedType::Array {
+                    elem_sort: sort,
+                    elem_bounds: bounds,
+                    elem_refinements: refinements,
+                });
+            }
+            ResolvedType::Array { .. } | ResolvedType::Struct { .. } => {
+                return Err(EncodeError::unsupported(format!(
+                    "Tipo de elemento '{}' en slice no soportado por el verificador",
+                    elem.name
+                )));
+            }
+        }
+    }
+    resolve_type(module, caller_mod, &ty.name, depth)
 }
 
 /// Resuelve un nombre de tipo (`u8`, `f32`, `Porcentaje`, `Paquete`, `Accion`, etc.).
@@ -233,9 +346,9 @@ pub fn resolve_type(
                             ResolvedType::Scalar { refinements, .. } => {
                                 refinements.push(ref_expr.clone());
                             }
-                            ResolvedType::Struct { .. } => {
+                            ResolvedType::Array { .. } | ResolvedType::Struct { .. } => {
                                 return Err(EncodeError::unsupported(format!(
-                                    "Refinamiento directo sobre struct '{name}' no soportado"
+                                    "Refinamiento directo sobre tipo compuesto '{name}' no soportado"
                                 )));
                             }
                         }
@@ -245,15 +358,18 @@ pub fn resolve_type(
                 BaseType::Struct(fields) => {
                     let mut resolved_fields = Vec::with_capacity(fields.len());
                     for field in fields {
-                        let mut fty = resolve_type(
+                        let mut fty = resolve_type_expr(
                             module,
                             node.hot_module.as_deref(),
-                            &field.ty.name,
+                            &field.ty,
                             depth + 1,
                         )?;
-                        if matches!(fty, ResolvedType::Struct { .. }) {
+                        if matches!(
+                            fty,
+                            ResolvedType::Struct { .. } | ResolvedType::Array { .. }
+                        ) {
                             return Err(EncodeError::unsupported(format!(
-                                "Struct anidado en campo '{}' de '{name}' no soportado",
+                                "Campo compuesto '{}' en struct '{name}' no soportado",
                                 field.name
                             )));
                         }
@@ -329,9 +445,9 @@ pub fn bounds_term(var: &Term, bounds: Option<(Option<i128>, Option<i128>)>) -> 
     Term::and_all(parts)
 }
 
-/// Registra un parámetro (escalar o struct) en `sorts` y `param_types`, y devuelve sus asunciones.
+/// Registra un parámetro (escalar, array o struct) en `sorts` y `param_types`, y devuelve sus asunciones.
 pub fn bind_param(name: &str, ty: &TypeExpr, ctx: &mut EncodeCtx<'_>) -> Result<Term, EncodeError> {
-    let resolved = resolve_type(ctx.module, ctx.caller_mod, &ty.name, 0)?;
+    let resolved = resolve_type_expr(ctx.module, ctx.caller_mod, ty, 0)?;
     let mut assumptions = Vec::new();
 
     match &resolved {
@@ -348,6 +464,51 @@ pub fn bind_param(name: &str, ty: &TypeExpr, ctx: &mut EncodeCtx<'_>) -> Result<
                 let encoded = encode_expr(r, ctx, false);
                 ctx.self_var = prev;
                 assumptions.push(encoded?.0);
+            }
+        }
+        ResolvedType::Array {
+            elem_sort,
+            elem_bounds,
+            elem_refinements,
+        } => {
+            ctx.sorts
+                .insert(name.to_string(), Sort::Array(Box::new(elem_sort.clone())));
+            let v = Term::Var(name.to_string());
+            assumptions.push(Term::and(
+                Term::cmp(CmpOp::Ge, Term::ArrayLen(Box::new(v.clone())), Term::Int(0)),
+                Term::cmp(
+                    CmpOp::Le,
+                    Term::ArrayLen(Box::new(v.clone())),
+                    Term::Int(i64::MAX as i128),
+                ),
+            ));
+            if elem_bounds.is_some() || !elem_refinements.is_empty() {
+                let k_name = format!("__elem#{name}");
+                let k_var = Term::Var(k_name.clone());
+                let prev_sort = ctx.sorts.insert(k_name.clone(), Sort::Int);
+                let sel = Term::Select(Box::new(v.clone()), Box::new(k_var));
+                let mut body_parts = vec![bounds_term(&sel, *elem_bounds)];
+                for r in elem_refinements {
+                    let prev_self = ctx.self_var.replace(sel.clone());
+                    let enc = encode_expr(r, ctx, false);
+                    ctx.self_var = prev_self;
+                    body_parts.push(enc?.0);
+                }
+                match prev_sort {
+                    Some(s) => {
+                        ctx.sorts.insert(k_name.clone(), s);
+                    }
+                    None => {
+                        ctx.sorts.remove(&k_name);
+                    }
+                }
+                assumptions.push(Term::Quantifier {
+                    kind: QuantifierKind::ForAll,
+                    var: k_name,
+                    start: Box::new(Term::Int(0)),
+                    end: Box::new(Term::ArrayLen(Box::new(v))),
+                    body: Box::new(Term::and_all(body_parts)),
+                });
             }
         }
         ResolvedType::Struct { fields } => {
@@ -385,7 +546,7 @@ pub fn bind_param(name: &str, ty: &TypeExpr, ctx: &mut EncodeCtx<'_>) -> Result<
     Ok(Term::and_all(assumptions))
 }
 
-/// Recorre el cuerpo hacia adelante para registrar los `Sort` de las variables locales `let`.
+/// Recorre el cuerpo hacia adelante para registrar los `Sort` de las variables locales `let` y `for`.
 pub fn collect_local_sorts(block: &HirBlock, ctx: &mut EncodeCtx<'_>) -> Result<(), EncodeError> {
     for stmt in &block.stmts {
         match &stmt.kind {
@@ -398,26 +559,19 @@ pub fn collect_local_sorts(block: &HirBlock, ctx: &mut EncodeCtx<'_>) -> Result<
                             "Refinamiento en variable local '{name}' no soportado"
                         )));
                     }
-                    let rt = resolve_type(ctx.module, ctx.caller_mod, &t.name, 0)?;
-                    rt.scalar_sort().cloned().ok_or_else(|| {
+                    let rt = resolve_type_expr(ctx.module, ctx.caller_mod, t, 0)?;
+                    let s = rt.to_sort().ok_or_else(|| {
                         EncodeError::unsupported(format!(
                             "Variable local '{name}' de tipo struct no soportada"
                         ))
-                    })?
+                    })?;
+                    ctx.local_types.insert(name.clone(), rt);
+                    s
                 } else {
                     infer_hir_expr_sort(value, ctx)?
                 };
 
-                if let Some(existing) = ctx.local_sorts.get(name) {
-                    if existing != &sort {
-                        return Err(EncodeError::unsupported(format!(
-                            "La variable local '{name}' se redeclara con otro sort"
-                        )));
-                    }
-                } else {
-                    ctx.local_sorts.insert(name.clone(), sort.clone());
-                    ctx.sorts.insert(name.clone(), sort);
-                }
+                register_local_sort(name, sort, ctx)?;
             }
             HirStmtKind::If {
                 then_branch,
@@ -429,6 +583,13 @@ pub fn collect_local_sorts(block: &HirBlock, ctx: &mut EncodeCtx<'_>) -> Result<
                     collect_local_sorts(els, ctx)?;
                 }
             }
+            HirStmtKind::While { body, .. } => {
+                collect_local_sorts(body, ctx)?;
+            }
+            HirStmtKind::For { binding, body, .. } => {
+                register_local_sort(binding, Sort::Int, ctx)?;
+                collect_local_sorts(body, ctx)?;
+            }
             HirStmtKind::ParallelFor { .. } => {
                 return Err(EncodeError::unsupported(
                     "Sentencia 'parallel for' aún no soportada por el verificador WP".to_string(),
@@ -436,6 +597,20 @@ pub fn collect_local_sorts(block: &HirBlock, ctx: &mut EncodeCtx<'_>) -> Result<
             }
             HirStmtKind::Assign { .. } | HirStmtKind::Return(_) | HirStmtKind::Expr(_) => {}
         }
+    }
+    Ok(())
+}
+
+fn register_local_sort(name: &str, sort: Sort, ctx: &mut EncodeCtx<'_>) -> Result<(), EncodeError> {
+    if let Some(existing) = ctx.local_sorts.get(name) {
+        if existing != &sort {
+            return Err(EncodeError::unsupported(format!(
+                "La variable local '{name}' se redeclara con otro sort"
+            )));
+        }
+    } else {
+        ctx.local_sorts.insert(name.to_string(), sort.clone());
+        ctx.sorts.insert(name.to_string(), sort);
     }
     Ok(())
 }
@@ -491,7 +666,23 @@ fn infer_hir_expr_sort(expr: &HirExpr, ctx: &EncodeCtx<'_>) -> Result<Sort, Enco
             }
         },
         HirExprKind::Call { callee, args } => {
+            if let Some(target_id) = resolve_callee(ctx.module, ctx.caller_mod, callee) {
+                if let Some(node) = ctx.module.get(&target_id) {
+                    if let HirNodeKind::Function(f) = &node.kind {
+                        if let Some(ret) = &f.return_type {
+                            let rt =
+                                resolve_type_expr(ctx.module, node.hot_module.as_deref(), ret, 0)?;
+                            return rt.to_sort().ok_or_else(|| {
+                                EncodeError::unsupported("Retorno struct no soportado")
+                            });
+                        }
+                    }
+                }
+            }
             if let HirExprKind::Ident(name) = &callee.kind {
+                if name == "len" && args.len() == 1 {
+                    return Ok(Sort::Int);
+                }
                 if name == "max" || name == "min" {
                     let mut out = Sort::Int;
                     for a in args {
@@ -509,23 +700,23 @@ fn infer_hir_expr_sort(expr: &HirExpr, ctx: &EncodeCtx<'_>) -> Result<Sort, Enco
                     };
                 }
             }
-            if let Some(target_id) = resolve_callee(ctx.module, ctx.caller_mod, callee) {
-                if let Some(node) = ctx.module.get(&target_id) {
-                    if let HirNodeKind::Function(f) = &node.kind {
-                        if let Some(ret) = &f.return_type {
-                            let rt =
-                                resolve_type(ctx.module, node.hot_module.as_deref(), &ret.name, 0)?;
-                            return rt.scalar_sort().cloned().ok_or_else(|| {
-                                EncodeError::unsupported("Retorno struct no soportado")
-                            });
-                        }
-                    }
-                }
-            }
             Ok(Sort::Int)
         }
-        HirExprKind::Quantifier { .. } => Err(EncodeError::unsupported(
-            "Cuantificadores 'forall'/'exists' aún no soportados".to_string(),
+        HirExprKind::ArrayLit(elems) => {
+            let elem_sort = if let Some(first) = elems.first() {
+                infer_hir_expr_sort(first, ctx)?
+            } else {
+                Sort::Int
+            };
+            Ok(Sort::Array(Box::new(elem_sort)))
+        }
+        HirExprKind::Index { object, .. } => match infer_hir_expr_sort(object, ctx)? {
+            Sort::Array(elem) => Ok(*elem),
+            _ => Ok(Sort::Int),
+        },
+        HirExprKind::Quantifier { .. } => Ok(Sort::Bool),
+        HirExprKind::Range { .. } => Err(EncodeError::unsupported(
+            "Rango 'start..end' solo válido dentro de 'for' o cuantificadores".to_string(),
         )),
     }
 }
@@ -586,7 +777,22 @@ pub fn encode_expr(
         }
         HirExprKind::Binary { left, op, right } => {
             let (lt, mut calls) = encode_expr(left, ctx, allow_calls)?;
-            let (rt, rcalls) = encode_expr(right, ctx, allow_calls)?;
+            let pushed_guard = match op {
+                BinaryOp::And | BinaryOp::Implies => {
+                    ctx.guards.push(lt.clone());
+                    true
+                }
+                BinaryOp::Or => {
+                    ctx.guards.push(!lt.clone());
+                    true
+                }
+                _ => false,
+            };
+            let right_res = encode_expr(right, ctx, allow_calls);
+            if pushed_guard {
+                ctx.guards.pop();
+            }
+            let (rt, rcalls) = right_res?;
             calls.extend(rcalls);
             let term = match op {
                 BinaryOp::Implies => Term::implies(lt, rt),
@@ -607,9 +813,120 @@ pub fn encode_expr(
             Ok((term, calls))
         }
         HirExprKind::Call { callee, args } => encode_call(expr, callee, args, ctx, allow_calls),
-        HirExprKind::Quantifier { .. } => Err(EncodeError::unsupported(
-            "Cuantificadores 'forall'/'exists' aún no soportados por el verificador".to_string(),
+        HirExprKind::ArrayLit(elems) => {
+            let lit_id = ctx.array_lit_counter;
+            ctx.array_lit_counter += 1;
+            let base_name = format!("arr#lit#{lit_id}");
+            let mut elem_sort = Sort::Int;
+            let mut calls = Vec::new();
+            let mut elem_terms = Vec::with_capacity(elems.len());
+            for (i, e) in elems.iter().enumerate() {
+                let (t, c) = encode_expr(e, ctx, allow_calls)?;
+                if i == 0 {
+                    elem_sort = t.infer_sort(ctx.sorts);
+                }
+                calls.extend(c);
+                elem_terms.push(t);
+            }
+            ctx.sorts
+                .insert(base_name.clone(), Sort::Array(Box::new(elem_sort)));
+            ctx.array_lit_lens.insert(base_name.clone(), elems.len());
+            let mut acc = Term::Var(base_name);
+            for (i, val) in elem_terms.into_iter().enumerate() {
+                acc = Term::Store(Box::new(acc), Box::new(Term::Int(i as i128)), Box::new(val));
+            }
+            Ok((acc, calls))
+        }
+        HirExprKind::Index { object, index } => {
+            let (arr_t, mut calls) = encode_expr(object, ctx, allow_calls)?;
+            let (idx_t, icalls) = encode_expr(index, ctx, allow_calls)?;
+            calls.extend(icalls);
+            let b_idx = ctx.bounds_counter;
+            ctx.bounds_counter += 1;
+            ctx.recorded_bounds.push(PendingBoundsSite {
+                index: b_idx,
+                idx: idx_t.clone(),
+                len: Term::ArrayLen(Box::new(arr_t.clone())),
+                guards: ctx.guards.clone(),
+                span: expr.span.clone(),
+            });
+            Ok((Term::Select(Box::new(arr_t), Box::new(idx_t)), calls))
+        }
+        HirExprKind::Range { .. } => Err(EncodeError::unsupported(
+            "Expresión de rango 'start..end' solo válida en 'for' o cuantificadores".to_string(),
         )),
+        HirExprKind::Quantifier {
+            kind,
+            binding,
+            domain,
+            body,
+        } => {
+            let HirExprKind::Range { start, end } = &domain.kind else {
+                return Err(EncodeError::unsupported(
+                    "El dominio del cuantificador debe ser un rango 'start..end'".to_string(),
+                ));
+            };
+            let (start_t, mut calls) = encode_expr(start, ctx, allow_calls)?;
+            let (end_t, ecalls) = encode_expr(end, ctx, allow_calls)?;
+            calls.extend(ecalls);
+
+            let outer_guard_len = ctx.guards.len();
+            let mark = ctx.recorded_bounds.len();
+
+            let bound_var = Term::Var(binding.clone());
+            let dom_guard = Term::and(
+                Term::cmp(CmpOp::Le, start_t.clone(), bound_var.clone()),
+                Term::cmp(CmpOp::Lt, bound_var, end_t.clone()),
+            );
+            ctx.guards.push(dom_guard);
+
+            let prev_sort = ctx.sorts.insert(binding.clone(), Sort::Int);
+            let prev_local = ctx.local_sorts.insert(binding.clone(), Sort::Int);
+            let body_res = encode_expr(body, ctx, allow_calls);
+            match prev_sort {
+                Some(s) => {
+                    ctx.sorts.insert(binding.clone(), s);
+                }
+                None => {
+                    ctx.sorts.remove(binding);
+                }
+            }
+            match prev_local {
+                Some(s) => {
+                    ctx.local_sorts.insert(binding.clone(), s);
+                }
+                None => {
+                    ctx.local_sorts.remove(binding);
+                }
+            }
+            ctx.guards.truncate(outer_guard_len);
+
+            let (body_t, bcalls) = body_res?;
+            calls.extend(bcalls);
+
+            for site in &mut ctx.recorded_bounds[mark..] {
+                let fresh = format!("{binding}#q#{}", ctx.bounds_var_counter);
+                ctx.bounds_var_counter += 1;
+                ctx.sorts.insert(fresh.clone(), Sort::Int);
+                let fresh_term = Term::Var(fresh);
+                site.idx = site.idx.substitute(binding, &fresh_term);
+                site.len = site.len.substitute(binding, &fresh_term);
+                for g in &mut site.guards[outer_guard_len..] {
+                    *g = g.substitute(binding, &fresh_term);
+                }
+            }
+
+            Ok((
+                Term::Quantifier {
+                    kind: *kind,
+                    var: binding.clone(),
+                    start: Box::new(start_t),
+                    end: Box::new(end_t),
+                    body: Box::new(body_t),
+                },
+                calls,
+            ))
+        }
     }
 }
 
@@ -620,7 +937,20 @@ fn encode_call(
     ctx: &mut EncodeCtx<'_>,
     allow_calls: bool,
 ) -> Result<(Term, Vec<CallSite>), EncodeError> {
+    if let Some(target_id) = resolve_callee(ctx.module, ctx.caller_mod, callee) {
+        if !allow_calls {
+            return Err(EncodeError::unsupported(
+                "Llamadas a funciones de usuario dentro de contratos no soportadas".to_string(),
+            ));
+        }
+        return encode_user_call(call_expr, target_id, args, ctx);
+    }
+
     if let HirExprKind::Ident(name) = &callee.kind {
+        if name == "len" && args.len() == 1 {
+            let (arr_t, calls) = encode_expr(&args[0], ctx, allow_calls)?;
+            return Ok((Term::ArrayLen(Box::new(arr_t)), calls));
+        }
         if (name == "max" || name == "min") && args.len() == 2 {
             let (a, mut calls) = encode_expr(&args[0], ctx, allow_calls)?;
             let (b, bcalls) = encode_expr(&args[1], ctx, allow_calls)?;
@@ -649,9 +979,17 @@ fn encode_call(
         ));
     }
 
-    let target_id = resolve_callee(ctx.module, ctx.caller_mod, callee).ok_or_else(|| {
-        EncodeError::unsupported("Llamada a función desconocida o builtin no soportado")
-    })?;
+    Err(EncodeError::unsupported(
+        "Llamada a función desconocida o builtin no soportado",
+    ))
+}
+
+fn encode_user_call(
+    call_expr: &HirExpr,
+    target_id: NodeId,
+    args: &[HirExpr],
+    ctx: &mut EncodeCtx<'_>,
+) -> Result<(Term, Vec<CallSite>), EncodeError> {
     let target_node = ctx
         .module
         .get(&target_id)
@@ -734,12 +1072,7 @@ fn encode_call(
 
     let mut callee_post_parts = Vec::new();
     let ret_sort = if let Some(ret_ty) = &callee_fn.return_type {
-        let rt = resolve_type(
-            ctx.module,
-            target_node.hot_module.as_deref(),
-            &ret_ty.name,
-            0,
-        )?;
+        let rt = resolve_type_expr(ctx.module, target_node.hot_module.as_deref(), ret_ty, 0)?;
         match rt {
             ResolvedType::Scalar {
                 sort,
@@ -763,6 +1096,23 @@ fn encode_call(
                     callee_post_parts.push(enc?.0);
                 }
                 sort
+            }
+            ResolvedType::Array { elem_sort, .. } => {
+                let s = Sort::Array(Box::new(elem_sort));
+                callee_ctx.sorts.insert("result".to_string(), s.clone());
+                callee_post_parts.push(Term::and(
+                    Term::cmp(
+                        CmpOp::Ge,
+                        Term::ArrayLen(Box::new(Term::Var("result".to_string()))),
+                        Term::Int(0),
+                    ),
+                    Term::cmp(
+                        CmpOp::Le,
+                        Term::ArrayLen(Box::new(Term::Var("result".to_string()))),
+                        Term::Int(i64::MAX as i128),
+                    ),
+                ));
+                s
             }
             ResolvedType::Struct { .. } => {
                 return Err(EncodeError::unsupported(format!(
@@ -808,7 +1158,7 @@ pub fn encode_return_contract(
     let Some(ret_ty) = &func.return_type else {
         return Ok((None, Term::Bool(true)));
     };
-    let rt = resolve_type(ctx.module, ctx.caller_mod, &ret_ty.name, 0)?;
+    let rt = resolve_type_expr(ctx.module, ctx.caller_mod, ret_ty, 0)?;
     match rt {
         ResolvedType::Scalar {
             sort,
@@ -832,6 +1182,25 @@ pub fn encode_return_contract(
                 parts.push(enc?.0);
             }
             Ok((Some(ret_ty.name.clone()), Term::and_all(parts)))
+        }
+        ResolvedType::Array { elem_sort, .. } => {
+            ctx.sorts
+                .insert("result".to_string(), Sort::Array(Box::new(elem_sort)));
+            Ok((
+                Some(ret_ty.name.clone()),
+                Term::and(
+                    Term::cmp(
+                        CmpOp::Ge,
+                        Term::ArrayLen(Box::new(Term::Var("result".to_string()))),
+                        Term::Int(0),
+                    ),
+                    Term::cmp(
+                        CmpOp::Le,
+                        Term::ArrayLen(Box::new(Term::Var("result".to_string()))),
+                        Term::Int(i64::MAX as i128),
+                    ),
+                ),
+            ))
         }
         ResolvedType::Struct { .. } => Err(EncodeError::unsupported(format!(
             "Tipo de retorno struct '{}' no soportado",

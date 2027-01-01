@@ -81,6 +81,7 @@ pub struct Diagnostic {
     pub status: DiagnosticStatus,
     pub phase: DiagnosticPhase,
     pub code: String,
+    pub kind: Option<String>,
     pub node_id: Option<String>,
     pub span: Span,
     pub message: String,
@@ -99,6 +100,7 @@ impl Diagnostic {
             status: DiagnosticStatus::Error,
             phase,
             code: code.into(),
+            kind: None,
             node_id: None,
             span,
             message: message.into(),
@@ -117,11 +119,18 @@ impl Diagnostic {
             status: DiagnosticStatus::Warning,
             phase,
             code: code.into(),
+            kind: None,
             node_id: None,
             span,
             message: message.into(),
             counterexample: None,
         }
+    }
+
+    /// Asigna la clase/subtipo estructurado de diagnóstico (p. ej. `invariant_initiation`).
+    pub fn with_kind(mut self, kind: impl Into<String>) -> Self {
+        self.kind = Some(kind.into());
+        self
     }
 
     /// Asigna el identificador del nodo semántico afectado.
@@ -169,6 +178,11 @@ impl Diagnostic {
         out.push_str(comma_nl);
         write_kv_str(out, ind, "code", sep, &self.code);
         out.push_str(comma_nl);
+
+        if let Some(kind) = &self.kind {
+            write_kv_str(out, ind, "kind", sep, kind);
+            out.push_str(comma_nl);
+        }
 
         if let Some(node_id) = &self.node_id {
             write_kv_str(out, ind, "node_id", sep, node_id);

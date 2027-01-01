@@ -187,10 +187,32 @@ fn parse_get_value(input: &str, sorts: &BTreeMap<String, Sort>) -> Result<Model,
         };
         let name = strip_bars(raw_name).to_string();
         let sort = sorts.get(&name).unwrap_or(&Sort::Int);
+        if let Sort::Array(elem_sort) = sort {
+            extract_array_entries(&name, &items[1], elem_sort, &mut model);
+            continue;
+        }
         let value = parse_value(&items[1], sort)?;
         model.insert(name, value);
     }
     Ok(model)
+}
+
+fn extract_array_entries(name: &str, expr: &SExpr, elem_sort: &Sort, model: &mut Model) {
+    if let SExpr::List(items) = expr {
+        if items.len() == 4 {
+            if let SExpr::Atom(op) = &items[0] {
+                if op == "store" {
+                    extract_array_entries(name, &items[1], elem_sort, model);
+                    if let (Ok(Value::Int(idx)), Ok(val)) = (
+                        parse_value(&items[2], &Sort::Int),
+                        parse_value(&items[3], elem_sort),
+                    ) {
+                        model.insert(format!("{name}@{idx}"), val);
+                    }
+                }
+            }
+        }
+    }
 }
 
 fn strip_bars(sym: &str) -> &str {

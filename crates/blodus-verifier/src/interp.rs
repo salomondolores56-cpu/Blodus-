@@ -13,6 +13,7 @@ use crate::rational::Rational;
 use crate::term::{eval_arith, eval_cmp, ArithOp, CmpOp, Model, Value};
 
 const MAX_CALL_DEPTH: usize = 32;
+const MAX_LOOP_ITERS: usize = 256;
 
 enum Flow {
     Next,
@@ -97,6 +98,61 @@ fn exec_block(
             HirStmtKind::Expr(expr) => {
                 let _ = eval_expr(module, caller_mod, expr, env, enums, depth)?;
             }
+            HirStmtKind::While {
+                condition, body, ..
+            } => {
+                let mut iters = 0usize;
+                loop {
+                    let Value::Bool(cond) =
+                        eval_expr(module, caller_mod, condition, env, enums, depth)?
+                    else {
+                        return None;
+                    };
+                    if !cond {
+                        break;
+                    }
+                    iters += 1;
+                    if iters > MAX_LOOP_ITERS {
+                        return None;
+                    }
+                    let flow = exec_block(module, caller_mod, body, env, enums, depth)?;
+                    if matches!(flow, Flow::Return(_)) {
+                        return Some(flow);
+                    }
+                }
+            }
+            HirStmtKind::For {
+                binding,
+                start,
+                end,
+                body,
+                ..
+            } => {
+                let Value::Int(s) = eval_expr(module, caller_mod, start, env, enums, depth)? else {
+                    return None;
+                };
+                let Value::Int(e) = eval_expr(module, caller_mod, end, env, enums, depth)? else {
+                    return None;
+                };
+                if e > s && (e - s) > MAX_LOOP_ITERS as i128 {
+                    return None;
+                }
+                let prev = env.get(binding).copied();
+                let mut cur = s;
+                while cur < e {
+                    env.insert(binding.clone(), Value::Int(cur));
+                    let flow = exec_block(module, caller_mod, body, env, enums, depth)?;
+                    if matches!(flow, Flow::Return(_)) {
+                        return Some(flow);
+                    }
+                    cur = cur.checked_add(1)?;
+                }
+                if let Some(p) = prev {
+                    env.insert(binding.clone(), p);
+                } else {
+                    env.remove(binding);
+                }
+            }
             HirStmtKind::ParallelFor { .. } => return None,
         }
     }
@@ -115,7 +171,27 @@ fn eval_expr(
         HirExprKind::IntLit(v) => Some(Value::Int(*v as i128)),
         HirExprKind::FloatLit(v) => Some(Value::Real(Rational::from_f64_literal(*v)?)),
         HirExprKind::BoolLit(b) => Some(Value::Bool(*b)),
-        HirExprKind::StringLit(_) | HirExprKind::Quantifier { .. } => None,
+        HirExprKind::StringLit(_)
+        | HirExprKind::ArrayLit(_)
+        | HirExprKind::Range { .. }
+        | HirExprKind::Quantifier { .. } => None,
+        HirExprKind::Index { object, index } => {
+            let HirExprKind::Ident(arr_name) = &object.kind else {
+                return None;
+            };
+            let Value::Int(idx) = eval_expr(module, caller_mod, index, env, enums, depth)? else {
+                return None;
+            };
+            if let Some(v) = env.get(&format!("{arr_name}@{idx}")) {
+                return Some(*v);
+            }
+            if let Some(Value::Int(len)) = env.get(&format!("{arr_name}.len")) {
+                if idx >= 0 && idx < *len {
+                    return Some(Value::Int(0));
+                }
+            }
+            None
+        }
         HirExprKind::Ident(name) => env.get(name).copied(),
         HirExprKind::FieldAccess { object, field } => {
             if let HirExprKind::Ident(base) = &object.kind {
@@ -167,7 +243,68 @@ fn eval_expr(
             }
         }
         HirExprKind::Call { callee, args } => {
+            if let Some(target_id) = resolve_callee(module, caller_mod, callee) {
+                if depth >= MAX_CALL_DEPTH {
+                    return None;
+                }
+                let target_node = module.get(&target_id)?;
+                let HirNodeKind::Function(callee_fn) = &target_node.kind else {
+                    return None;
+                };
+                if args.len() != callee_fn.params.len() {
+                    return None;
+                }
+
+                let mut callee_env = BTreeMap::new();
+                for (param, arg) in callee_fn.params.iter().zip(args.iter()) {
+                    if let HirExprKind::Ident(arg_name) = &arg.kind {
+                        let prefix = format!("{arg_name}.");
+                        let mut copied_fields = false;
+                        for (k, v) in env {
+                            if let Some(rest) = k.strip_prefix(&prefix) {
+                                callee_env.insert(format!("{}.{rest}", param.name), *v);
+                                copied_fields = true;
+                            }
+                        }
+                        let len_key = format!("{arg_name}.len");
+                        if let Some(&len_val) = env.get(&len_key) {
+                            callee_env.insert(format!("{}.len", param.name), len_val);
+                            let arr_prefix = format!("{arg_name}@");
+                            for (k, v) in env {
+                                if let Some(rest) = k.strip_prefix(&arr_prefix) {
+                                    callee_env.insert(format!("{}@{rest}", param.name), *v);
+                                }
+                            }
+                            continue;
+                        }
+                        if copied_fields {
+                            continue;
+                        }
+                    }
+                    let val = eval_expr(module, caller_mod, arg, env, enums, depth)?;
+                    callee_env.insert(param.name.clone(), val);
+                }
+
+                return match exec_block(
+                    module,
+                    target_node.hot_module.as_deref(),
+                    &callee_fn.body,
+                    &mut callee_env,
+                    enums,
+                    depth + 1,
+                )? {
+                    Flow::Return(val) => val,
+                    Flow::Next => None,
+                };
+            }
+
             if let HirExprKind::Ident(name) = &callee.kind {
+                if name == "len" && args.len() == 1 {
+                    if let HirExprKind::Ident(arr_name) = &args[0].kind {
+                        return env.get(&format!("{arr_name}.len")).copied();
+                    }
+                    return None;
+                }
                 if (name == "max" || name == "min") && args.len() == 2 {
                     let a = eval_expr(module, caller_mod, &args[0], env, enums, depth)?;
                     let b = eval_expr(module, caller_mod, &args[1], env, enums, depth)?;
@@ -193,49 +330,7 @@ fn eval_expr(
                     };
                 }
             }
-
-            if depth >= MAX_CALL_DEPTH {
-                return None;
-            }
-            let target_id = resolve_callee(module, caller_mod, callee)?;
-            let target_node = module.get(&target_id)?;
-            let HirNodeKind::Function(callee_fn) = &target_node.kind else {
-                return None;
-            };
-            if args.len() != callee_fn.params.len() {
-                return None;
-            }
-
-            let mut callee_env = BTreeMap::new();
-            for (param, arg) in callee_fn.params.iter().zip(args.iter()) {
-                if let HirExprKind::Ident(arg_name) = &arg.kind {
-                    let prefix = format!("{arg_name}.");
-                    let mut copied_fields = false;
-                    for (k, v) in env {
-                        if let Some(rest) = k.strip_prefix(&prefix) {
-                            callee_env.insert(format!("{}.{rest}", param.name), *v);
-                            copied_fields = true;
-                        }
-                    }
-                    if copied_fields {
-                        continue;
-                    }
-                }
-                let val = eval_expr(module, caller_mod, arg, env, enums, depth)?;
-                callee_env.insert(param.name.clone(), val);
-            }
-
-            match exec_block(
-                module,
-                target_node.hot_module.as_deref(),
-                &callee_fn.body,
-                &mut callee_env,
-                enums,
-                depth + 1,
-            )? {
-                Flow::Return(val) => val,
-                Flow::Next => None,
-            }
+            None
         }
     }
 }

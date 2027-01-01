@@ -52,42 +52,56 @@ pub fn build_semantic_deps(module: &HirModule) -> SemanticDeps {
 
 fn collect_type_refs(module: &HirModule, node: &HirNode, out: &mut BTreeSet<NodeId>) {
     let caller_mod = node.hot_module.as_deref();
-    let mut check_type = |type_name: &str| {
-        if let Some(target) = resolve_type_node(module, caller_mod, type_name) {
-            out.insert(target);
-        }
-    };
 
     match &node.kind {
         HirNodeKind::Function(f) => {
             for p in &f.params {
-                check_type(&p.ty.name);
+                collect_type_expr_refs(module, caller_mod, &p.ty, out);
             }
             if let Some(ret) = &f.return_type {
-                check_type(&ret.name);
+                collect_type_expr_refs(module, caller_mod, ret, out);
             }
         }
         HirNodeKind::System(s) => {
             for p in &s.params {
-                check_type(&p.ty.name);
+                collect_type_expr_refs(module, caller_mod, &p.ty, out);
             }
             for q in &s.query {
-                check_type(&q.component);
+                if let Some(target) = resolve_type_node(module, caller_mod, &q.component) {
+                    out.insert(target);
+                }
             }
         }
         HirNodeKind::Type(t) => match &t.base_type {
-            BaseType::Named(base) => check_type(base),
+            BaseType::Named(base) => {
+                if let Some(target) = resolve_type_node(module, caller_mod, base) {
+                    out.insert(target);
+                }
+            }
             BaseType::Struct(fields) => {
                 for field in fields {
-                    check_type(&field.ty.name);
+                    collect_type_expr_refs(module, caller_mod, &field.ty, out);
                 }
             }
         },
         HirNodeKind::Component(c) => {
             for field in &c.fields {
-                check_type(&field.ty.name);
+                collect_type_expr_refs(module, caller_mod, &field.ty, out);
             }
         }
+    }
+}
+
+fn collect_type_expr_refs(
+    module: &HirModule,
+    caller_mod: Option<&str>,
+    ty: &blodus_ast::TypeExpr,
+    out: &mut BTreeSet<NodeId>,
+) {
+    if let Some(elem) = ty.slice_elem() {
+        collect_type_expr_refs(module, caller_mod, elem, out);
+    } else if let Some(target) = resolve_type_node(module, caller_mod, &ty.name) {
+        out.insert(target);
     }
 }
 

@@ -43,13 +43,38 @@ impl SmtQuery {
             }
         }
 
+        let mut declared = std::collections::BTreeSet::new();
+        let mut get_val_vars = std::collections::BTreeSet::new();
+        let mut array_len_asserts = Vec::new();
+
         for var in &vars {
             let sort = self.sorts.get(var).unwrap_or(&Sort::Int);
-            out.push_str(&format!(
-                "(declare-const {} {})\n",
-                quote_symbol(var),
-                sort.to_smtlib()
-            ));
+            if declared.insert(var.clone()) {
+                out.push_str(&format!(
+                    "(declare-const {} {})\n",
+                    quote_symbol(var),
+                    sort.to_smtlib()
+                ));
+            }
+            get_val_vars.insert(var.clone());
+            if matches!(sort, Sort::Array(_)) {
+                let len_name = format!("{var}.len");
+                if declared.insert(len_name.clone()) {
+                    out.push_str(&format!(
+                        "(declare-const {} Int)\n",
+                        quote_symbol(&len_name)
+                    ));
+                    array_len_asserts
+                        .push(format!("(assert (>= {} 0))\n", quote_symbol(&len_name)));
+                }
+                if !var.contains('#') {
+                    get_val_vars.insert(len_name);
+                }
+            }
+        }
+
+        for a in array_len_asserts {
+            out.push_str(&a);
         }
 
         out.push_str(&format!(
@@ -58,8 +83,8 @@ impl SmtQuery {
         ));
         out.push_str("(check-sat)\n");
 
-        if !vars.is_empty() {
-            let quoted: Vec<_> = vars.iter().map(|v| quote_symbol(v)).collect();
+        if !get_val_vars.is_empty() {
+            let quoted: Vec<_> = get_val_vars.iter().map(|v| quote_symbol(v)).collect();
             out.push_str(&format!("(get-value ({}))\n", quoted.join(" ")));
         }
 

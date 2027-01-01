@@ -346,6 +346,20 @@ pub enum HirStmtKind {
         then_branch: HirBlock,
         else_branch: Option<HirBlock>,
     },
+    While {
+        condition: HirExpr,
+        invariants: Vec<HirExpr>,
+        decreases: Option<HirExpr>,
+        body: HirBlock,
+    },
+    For {
+        binding: String,
+        start: HirExpr,
+        end: HirExpr,
+        invariants: Vec<HirExpr>,
+        decreases: Option<HirExpr>,
+        body: HirBlock,
+    },
     ParallelFor {
         binding: String,
         iterable: String,
@@ -388,6 +402,15 @@ pub enum HirExprKind {
         object: Box<HirExpr>,
         field: String,
     },
+    ArrayLit(Vec<HirExpr>),
+    Index {
+        object: Box<HirExpr>,
+        index: Box<HirExpr>,
+    },
+    Range {
+        start: Box<HirExpr>,
+        end: Box<HirExpr>,
+    },
     Quantifier {
         kind: QuantifierKind,
         binding: String,
@@ -429,7 +452,13 @@ fn write_type_expr(ty: &TypeExpr, out: &mut String) {
             AccessMode::Write => out.push_str("write:"),
         }
     }
-    out.push_str(&ty.name);
+    if let Some(elem) = ty.slice_elem() {
+        out.push('[');
+        write_type_expr(elem, out);
+        out.push(']');
+    } else {
+        out.push_str(&ty.name);
+    }
 }
 
 fn write_contracts(contracts: &[HirContract], out: &mut String) {
@@ -493,6 +522,52 @@ fn write_stmt(stmt: &HirStmt, out: &mut String) {
                 out.push_str("else");
                 write_block(els, out);
             }
+        }
+        HirStmtKind::While {
+            condition,
+            invariants,
+            decreases,
+            body,
+        } => {
+            out.push_str("while(");
+            write_hir_expr(condition, out);
+            out.push(')');
+            for inv in invariants {
+                out.push_str("inv(");
+                write_hir_expr(inv, out);
+                out.push_str(");");
+            }
+            if let Some(dec) = decreases {
+                out.push_str("dec(");
+                write_hir_expr(dec, out);
+                out.push_str(");");
+            }
+            write_block(body, out);
+        }
+        HirStmtKind::For {
+            binding,
+            start,
+            end,
+            invariants,
+            decreases,
+            body,
+        } => {
+            let _ = write!(out, "for({binding}:");
+            write_hir_expr(start, out);
+            out.push_str("..");
+            write_hir_expr(end, out);
+            out.push(')');
+            for inv in invariants {
+                out.push_str("inv(");
+                write_hir_expr(inv, out);
+                out.push_str(");");
+            }
+            if let Some(dec) = decreases {
+                out.push_str("dec(");
+                write_hir_expr(dec, out);
+                out.push_str(");");
+            }
+            write_block(body, out);
         }
         HirStmtKind::ParallelFor {
             binding,
@@ -564,6 +639,29 @@ fn write_hir_expr(expr: &HirExpr, out: &mut String) {
             out.push('.');
             out.push_str(field);
         }
+        HirExprKind::ArrayLit(elems) => {
+            out.push('[');
+            for (i, elem) in elems.iter().enumerate() {
+                if i > 0 {
+                    out.push(',');
+                }
+                write_hir_expr(elem, out);
+            }
+            out.push(']');
+        }
+        HirExprKind::Index { object, index } => {
+            write_hir_expr(object, out);
+            out.push('[');
+            write_hir_expr(index, out);
+            out.push(']');
+        }
+        HirExprKind::Range { start, end } => {
+            out.push('(');
+            write_hir_expr(start, out);
+            out.push_str("..");
+            write_hir_expr(end, out);
+            out.push(')');
+        }
         HirExprKind::Quantifier {
             kind,
             binding,
@@ -629,6 +727,29 @@ fn write_ast_expr(expr: &blodus_ast::Expr, out: &mut String) {
             write_ast_expr(object, out);
             out.push('.');
             out.push_str(field);
+        }
+        ExprKind::ArrayLit(elems) => {
+            out.push('[');
+            for (i, elem) in elems.iter().enumerate() {
+                if i > 0 {
+                    out.push(',');
+                }
+                write_ast_expr(elem, out);
+            }
+            out.push(']');
+        }
+        ExprKind::Index { object, index } => {
+            write_ast_expr(object, out);
+            out.push('[');
+            write_ast_expr(index, out);
+            out.push(']');
+        }
+        ExprKind::Range { start, end } => {
+            out.push('(');
+            write_ast_expr(start, out);
+            out.push_str("..");
+            write_ast_expr(end, out);
+            out.push(')');
         }
         ExprKind::Quantifier {
             kind,

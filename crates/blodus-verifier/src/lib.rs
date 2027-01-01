@@ -19,19 +19,21 @@ use blodus_hir::{HirFunction, HirModule, HirNode, HirNodeKind, NodeId};
 use blodus_smg::{NodeHash, SemanticGraph, SemanticMemoryGraph};
 
 use encode::{
-    bind_param, collect_local_sorts, encode_expr, encode_return_contract, resolve_type, EncodeCtx,
+    bind_param, collect_local_sorts, encode_return_contract, resolve_type_expr, EncodeCtx,
     EnumTable, ResolvedType,
 };
 use interp::eval_function;
 use solver::{auto_backend, SatResult, SmtBackend, SmtQuery};
 use term::{Model, Sort, Term, Value};
-use wp::{CallMode, WpCtx};
+use wp::{
+    bounds_check_term, encode_expr_with_bounds, BoundsMode, CallMode, LoopObKind, WpCtx, WpTarget,
+};
 
 /// Identificador canónico de este crate dentro del workspace.
 pub const CRATE_NAME: &str = "blodus-verifier";
 
 /// Versión del motor WP; cambiarla invalida automáticamente pruebas cacheadas en `redb`.
-pub const VERIFIER_VERSION: &str = "rattle-wp-1";
+pub const VERIFIER_VERSION: &str = "rattle-wp-2";
 
 /// Calcula la clave de caché en `blodus-smg` combinando `VERIFIER_VERSION` y el hash del nodo.
 ///
@@ -222,6 +224,7 @@ impl Verifier {
         let mut ectx = EncodeCtx::new(module, node.hot_module.as_deref(), &mut enums, &mut sorts);
 
         let prepared = (|| -> Result<_, encode::EncodeError> {
+            let mut obligations: Vec<Obligation> = Vec::new();
             let mut pre_parts = Vec::new();
             for param in &func.params {
                 pre_parts.push(bind_param(&param.name, &param.ty, &mut ectx)?);
@@ -229,7 +232,27 @@ impl Verifier {
 
             for c in &func.contracts {
                 if matches!(c.kind, ContractKind::Requires) {
-                    let (t, _) = encode_expr(&c.expr, &mut ectx, false)?;
+                    let (t, _, req_bounds) = encode_expr_with_bounds(&c.expr, &mut ectx, false)?;
+                    for site in req_bounds {
+                        let mut req_pre = pre_parts.clone();
+                        for (arr_lit_name, len) in &ectx.array_lit_lens {
+                            req_pre.push(Term::eq(
+                                Term::ArrayLen(Box::new(Term::Var(arr_lit_name.clone()))),
+                                Term::Int(*len as i128),
+                            ));
+                        }
+                        obligations.push(Obligation {
+                            code: "bounds_check",
+                            kind: Some("bounds_check"),
+                            message:
+                                "Índice de array fuera de límites en 'requires' (bounds_check)"
+                                    .to_string(),
+                            clause_label: "bounds_check",
+                            w: bounds_check_term(&site),
+                            span: site.span,
+                            pre_override: Some(Term::and_all(req_pre)),
+                        });
+                    }
                     pre_parts.push(t);
                 }
             }
@@ -238,94 +261,150 @@ impl Verifier {
             let is_unit = func.return_type.is_none();
 
             let mut ensures_list = Vec::new();
+            let mut ensures_bounds = Vec::new();
             ectx.allow_result = true;
             for c in &func.contracts {
                 if matches!(c.kind, ContractKind::Ensures) {
-                    let (t, _) = encode_expr(&c.expr, &mut ectx, false)?;
+                    let (t, _, eb) = encode_expr_with_bounds(&c.expr, &mut ectx, false)?;
                     ensures_list.push((t, c.span.clone()));
+                    ensures_bounds.extend(eb);
                 }
             }
             ectx.allow_result = false;
 
             collect_local_sorts(&func.body, &mut ectx)?;
 
-            // Construir todas las obligaciones WP para poblar `EnumTable` y `discovered_calls`.
-            let mut obligations: Vec<Obligation> = Vec::new();
-
             // 1. E4001: Postcondiciones `ensures`
-            let mut first_calls = None;
+            let mut discovery: Option<(Vec<_>, Vec<_>, Vec<_>)> = None;
             for (ens_term, ens_span) in ensures_list {
                 let q_end = if is_unit {
                     ens_term.clone()
                 } else {
                     Term::Bool(true)
                 };
-                ectx.call_counter = 0;
+                ectx.reset_pass_counters();
                 let mut wp = WpCtx::new(ens_term, CallMode::AssumeAll);
                 let w = wp.wp_block(&func.body, q_end, &mut ectx)?;
-                if first_calls.is_none() {
-                    first_calls = Some(wp.discovered_calls);
+                if discovery.is_none() {
+                    discovery = Some((
+                        wp.discovered_calls,
+                        wp.discovered_bounds,
+                        wp.discovered_loops,
+                    ));
                 }
                 obligations.push(Obligation {
                     code: "E4001",
-                    message: "Postcondición 'ensures' no demostrada".to_string(),
-                    clause_label: "ensures",
+                    kind: Some("postcondition"),
+                    message: "Postcondición 'ensures' (postcondition) no demostrada".to_string(),
+                    clause_label: "postcondition",
                     w,
                     span: ens_span,
+                    pre_override: None,
+                });
+            }
+
+            // Bounds checks dentro de expresiones `ensures`
+            for site in ensures_bounds {
+                let b_term = bounds_check_term(&site);
+                let q_end = if is_unit {
+                    b_term.clone()
+                } else {
+                    Term::Bool(true)
+                };
+                ectx.reset_pass_counters();
+                let mut wp = WpCtx::new(b_term, CallMode::AssumeAll);
+                let w = wp.wp_block(&func.body, q_end, &mut ectx)?;
+                if discovery.is_none() {
+                    discovery = Some((
+                        wp.discovered_calls,
+                        wp.discovered_bounds,
+                        wp.discovered_loops,
+                    ));
+                }
+                obligations.push(Obligation {
+                    code: "bounds_check",
+                    kind: Some("bounds_check"),
+                    message: "Índice de array fuera de límites en 'ensures' (bounds_check)"
+                        .to_string(),
+                    clause_label: "bounds_check",
+                    w,
+                    span: site.span,
+                    pre_override: None,
                 });
             }
 
             // 2. E4005: Cotas y refinamiento del tipo de retorno
             if let Some(rname) = ret_type_name {
                 if !matches!(ret_contract, Term::Bool(true)) {
-                    ectx.call_counter = 0;
+                    ectx.reset_pass_counters();
                     let mut wp = WpCtx::new(ret_contract, CallMode::AssumeAll);
                     let w = wp.wp_block(&func.body, Term::Bool(true), &mut ectx)?;
-                    if first_calls.is_none() {
-                        first_calls = Some(wp.discovered_calls);
+                    if discovery.is_none() {
+                        discovery = Some((
+                            wp.discovered_calls,
+                            wp.discovered_bounds,
+                            wp.discovered_loops,
+                        ));
                     }
                     obligations.push(Obligation {
                         code: "E4005",
+                        kind: None,
                         message: format!(
                             "Valor de retorno fuera del rango o refinamiento de '{rname}'"
                         ),
                         clause_label: "tipo de retorno",
                         w,
                         span: node.span.clone(),
+                        pre_override: None,
                     });
                 }
             }
 
             // 3. E4008: Funciones no-unit deben retornar en todos los caminos
             if !is_unit {
-                ectx.call_counter = 0;
+                ectx.reset_pass_counters();
                 let mut wp = WpCtx::new(Term::Bool(true), CallMode::AssumeAll);
                 let w = wp.wp_block(&func.body, Term::Bool(false), &mut ectx)?;
-                if first_calls.is_none() {
-                    first_calls = Some(wp.discovered_calls);
+                if discovery.is_none() {
+                    discovery = Some((
+                        wp.discovered_calls,
+                        wp.discovered_bounds,
+                        wp.discovered_loops,
+                    ));
                 }
                 obligations.push(Obligation {
                     code: "E4008",
+                    kind: None,
                     message: "La función puede terminar sin 'return'".to_string(),
                     clause_label: "return",
                     w,
                     span: node.span.clone(),
+                    pre_override: None,
                 });
             }
 
+            let (discovered_calls, discovered_bounds, discovered_loops) = match discovery {
+                Some(d) => d,
+                None => {
+                    ectx.reset_pass_counters();
+                    let mut wp = WpCtx::new(Term::Bool(true), CallMode::AssumeAll);
+                    let _ = wp.wp_block(&func.body, Term::Bool(true), &mut ectx)?;
+                    (
+                        wp.discovered_calls,
+                        wp.discovered_bounds,
+                        wp.discovered_loops,
+                    )
+                }
+            };
+
             // 4. E4006: Precondición `requires` de cada llamada encontrada
-            let discovered = first_calls.unwrap_or_else(|| {
-                ectx.call_counter = 0;
-                let mut wp = WpCtx::new(Term::Bool(true), CallMode::AssumeAll);
-                let _ = wp.wp_block(&func.body, Term::Bool(true), &mut ectx);
-                wp.discovered_calls
-            });
-            for call in discovered {
-                ectx.call_counter = 0;
+            for call in discovered_calls {
+                ectx.reset_pass_counters();
                 let mut wp = WpCtx::new(Term::Bool(true), CallMode::AssertOnly(call.index));
                 let w = wp.wp_block(&func.body, Term::Bool(true), &mut ectx)?;
                 obligations.push(Obligation {
                     code: "E4006",
+                    kind: None,
                     message: format!(
                         "Precondición 'requires' de '{}' no demostrada en la llamada",
                         call.callee
@@ -333,7 +412,161 @@ impl Verifier {
                     clause_label: "requires en llamada",
                     w,
                     span: call.span,
+                    pre_override: None,
                 });
+            }
+
+            // 5. Obligaciones de bucles (`invariant_initiation`, `invariant_preservation`, `termination_*`)
+            for loop_site in discovered_loops {
+                for (k, inv_span) in loop_site.invariant_spans.iter().enumerate() {
+                    ectx.reset_pass_counters();
+                    let mut wp_init = WpCtx::with_modes(
+                        Term::Bool(true),
+                        CallMode::AssumeAll,
+                        BoundsMode::Ignore,
+                        WpTarget::LoopObligation {
+                            loop_id: loop_site.index,
+                            kind: LoopObKind::InvariantInitiation(k),
+                        },
+                    );
+                    let w_init = wp_init.wp_block(&func.body, Term::Bool(true), &mut ectx)?;
+                    obligations.push(Obligation {
+                        code: "invariant_initiation",
+                        kind: Some("invariant_initiation"),
+                        message:
+                            "Invariante de bucle no se cumple al iniciar (invariant_initiation)"
+                                .to_string(),
+                        clause_label: "invariant_initiation",
+                        w: w_init,
+                        span: inv_span.clone(),
+                        pre_override: None,
+                    });
+
+                    ectx.reset_pass_counters();
+                    let mut wp_pres = WpCtx::with_modes(
+                        Term::Bool(true),
+                        CallMode::AssumeAll,
+                        BoundsMode::Ignore,
+                        WpTarget::LoopObligation {
+                            loop_id: loop_site.index,
+                            kind: LoopObKind::InvariantPreservation(k),
+                        },
+                    );
+                    let w_pres = wp_pres.wp_block(&func.body, Term::Bool(true), &mut ectx)?;
+                    obligations.push(Obligation {
+                        code: "invariant_preservation",
+                        kind: Some("invariant_preservation"),
+                        message:
+                            "Invariante de bucle no preservada tras el cuerpo (invariant_preservation)"
+                                .to_string(),
+                        clause_label: "invariant_preservation",
+                        w: w_pres,
+                        span: inv_span.clone(),
+                        pre_override: None,
+                    });
+                }
+
+                if let Some(impl_span) = loop_site.for_impl_span {
+                    ectx.reset_pass_counters();
+                    let mut wp_impl = WpCtx::with_modes(
+                        Term::Bool(true),
+                        CallMode::AssumeAll,
+                        BoundsMode::Ignore,
+                        WpTarget::LoopObligation {
+                            loop_id: loop_site.index,
+                            kind: LoopObKind::ImplicitInvariantPreservation,
+                        },
+                    );
+                    let w_impl = wp_impl.wp_block(&func.body, Term::Bool(true), &mut ectx)?;
+                    obligations.push(Obligation {
+                        code: "invariant_preservation",
+                        kind: Some("invariant_preservation"),
+                        message:
+                            "Invariante implícita de bucle 'for' no preservada tras el cuerpo (invariant_preservation)"
+                                .to_string(),
+                        clause_label: "invariant_preservation",
+                        w: w_impl,
+                        span: impl_span,
+                        pre_override: None,
+                    });
+                }
+
+                if let Some(dec_span) = loop_site.decreases_span {
+                    ectx.reset_pass_counters();
+                    let mut wp_nn = WpCtx::with_modes(
+                        Term::Bool(true),
+                        CallMode::AssumeAll,
+                        BoundsMode::Ignore,
+                        WpTarget::LoopObligation {
+                            loop_id: loop_site.index,
+                            kind: LoopObKind::TerminationNonNegative,
+                        },
+                    );
+                    let w_nn = wp_nn.wp_block(&func.body, Term::Bool(true), &mut ectx)?;
+                    obligations.push(Obligation {
+                        code: "termination_non_negative",
+                        kind: Some("termination_non_negative"),
+                        message:
+                            "Variante 'decreases' puede ser negativa (termination_non_negative)"
+                                .to_string(),
+                        clause_label: "termination_non_negative",
+                        w: w_nn,
+                        span: dec_span.clone(),
+                        pre_override: None,
+                    });
+
+                    ectx.reset_pass_counters();
+                    let mut wp_dec = WpCtx::with_modes(
+                        Term::Bool(true),
+                        CallMode::AssumeAll,
+                        BoundsMode::Ignore,
+                        WpTarget::LoopObligation {
+                            loop_id: loop_site.index,
+                            kind: LoopObKind::TerminationDecrease,
+                        },
+                    );
+                    let w_dec = wp_dec.wp_block(&func.body, Term::Bool(true), &mut ectx)?;
+                    obligations.push(Obligation {
+                        code: "termination_decrease",
+                        kind: Some("termination_decrease"),
+                        message:
+                            "Variante 'decreases' no decrece estrictamente (termination_decrease)"
+                                .to_string(),
+                        clause_label: "termination_decrease",
+                        w: w_dec,
+                        span: dec_span,
+                        pre_override: None,
+                    });
+                }
+            }
+
+            // 6. Comprobaciones de límites `bounds_check` para cada `arr[idx]`
+            for site in discovered_bounds {
+                ectx.reset_pass_counters();
+                let mut wp = WpCtx::with_modes(
+                    Term::Bool(true),
+                    CallMode::AssumeAll,
+                    BoundsMode::AssertOnly(site.index),
+                    WpTarget::Main,
+                );
+                let w = wp.wp_block(&func.body, Term::Bool(true), &mut ectx)?;
+                obligations.push(Obligation {
+                    code: "bounds_check",
+                    kind: Some("bounds_check"),
+                    message: "Índice de array fuera de límites (bounds_check)".to_string(),
+                    clause_label: "bounds_check",
+                    w,
+                    span: site.span,
+                    pre_override: None,
+                });
+            }
+
+            // Añadir longitudes fijas de literales de array.
+            for (arr_lit_name, len) in &ectx.array_lit_lens {
+                pre_parts.push(Term::eq(
+                    Term::ArrayLen(Box::new(Term::Var(arr_lit_name.clone()))),
+                    Term::Int(*len as i128),
+                ));
             }
 
             // Añadir dominio de parámetros con sort `Enum(...)`.
@@ -393,7 +626,7 @@ impl Verifier {
 
         let obligation_count = obligations.len();
         let ret_enum_name = func.return_type.as_ref().and_then(|rt| {
-            match resolve_type(module, node.hot_module.as_deref(), &rt.name, 0).ok()? {
+            match resolve_type_expr(module, node.hot_module.as_deref(), rt, 0).ok()? {
                 ResolvedType::Scalar {
                     sort: Sort::Enum(name),
                     ..
@@ -403,8 +636,9 @@ impl Verifier {
         });
 
         for ob in obligations {
+            let ob_pre = ob.pre_override.unwrap_or_else(|| precondition.clone());
             // CheckSMT(P ∧ ¬W) == UNSAT  <=>  VC válida
-            let neg_vc = Term::and(precondition.clone(), !ob.w);
+            let neg_vc = Term::and(ob_pre, !ob.w);
             let query = SmtQuery::new(sorts.clone(), neg_vc);
             match self.backend.check(&query) {
                 SatResult::Unsat => {}
@@ -419,28 +653,33 @@ impl Verifier {
                         &enums,
                         ret_enum_name.as_deref(),
                     );
-                    diags.push(
+                    let mut diag =
                         Diagnostic::error(DiagnosticPhase::Verifier, ob.code, ob.span, ob.message)
                             .with_node_id(node.id.as_str())
-                            .with_counterexample(ce),
-                    );
+                            .with_counterexample(ce);
+                    if let Some(kind) = ob.kind {
+                        diag = diag.with_kind(kind);
+                    }
+                    diags.push(diag);
                 }
                 SatResult::Unknown(reason) => {
                     failed = true;
-                    diags.push(
-                        Diagnostic::error(
-                            DiagnosticPhase::Verifier,
-                            "E4002",
-                            ob.span,
-                            format!(
-                                "No se pudo demostrar '{}': {} (backend: {})",
-                                ob.clause_label,
-                                reason,
-                                self.backend.name()
-                            ),
-                        )
-                        .with_node_id(node.id.as_str()),
-                    );
+                    let mut diag = Diagnostic::error(
+                        DiagnosticPhase::Verifier,
+                        "E4002",
+                        ob.span,
+                        format!(
+                            "No se pudo demostrar '{}': {} (backend: {})",
+                            ob.clause_label,
+                            reason,
+                            self.backend.name()
+                        ),
+                    )
+                    .with_node_id(node.id.as_str());
+                    if let Some(kind) = ob.kind {
+                        diag = diag.with_kind(kind);
+                    }
+                    diags.push(diag);
                 }
             }
         }
@@ -456,10 +695,12 @@ impl Verifier {
 
 struct Obligation {
     code: &'static str,
+    kind: Option<&'static str>,
     message: String,
     clause_label: &'static str,
     w: Term,
     span: Span,
+    pre_override: Option<Term>,
 }
 
 fn build_counterexample(
@@ -477,7 +718,14 @@ fn build_counterexample(
         if name.contains('#') || name == "result" {
             continue;
         }
-        let sort = sorts.get(name).unwrap_or(&Sort::Int);
+        let sort = if let Some((arr_name, _)) = name.split_once('@') {
+            match sorts.get(arr_name) {
+                Some(Sort::Array(elem)) => elem.as_ref(),
+                _ => &Sort::Int,
+            }
+        } else {
+            sorts.get(name).unwrap_or(&Sort::Int)
+        };
         ce.insert(name.clone(), value_to_ce(*val, sort, enums));
     }
 

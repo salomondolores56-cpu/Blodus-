@@ -267,6 +267,19 @@ fn collect_block_callees(
                     collect_block_callees(hir, caller_mod, els, out);
                 }
             }
+            HirStmtKind::While {
+                condition, body, ..
+            } => {
+                collect_expr_callees(hir, caller_mod, condition, out);
+                collect_block_callees(hir, caller_mod, body, out);
+            }
+            HirStmtKind::For {
+                start, end, body, ..
+            } => {
+                collect_expr_callees(hir, caller_mod, start, out);
+                collect_expr_callees(hir, caller_mod, end, out);
+                collect_block_callees(hir, caller_mod, body, out);
+            }
             HirStmtKind::ParallelFor { body, .. } => {
                 collect_block_callees(hir, caller_mod, body, out);
             }
@@ -304,6 +317,19 @@ fn collect_expr_callees(
         HirExprKind::Quantifier { domain, body, .. } => {
             collect_expr_callees(hir, caller_mod, domain, out);
             collect_expr_callees(hir, caller_mod, body, out);
+        }
+        HirExprKind::ArrayLit(elems) => {
+            for elem in elems {
+                collect_expr_callees(hir, caller_mod, elem, out);
+            }
+        }
+        HirExprKind::Index { object, index } => {
+            collect_expr_callees(hir, caller_mod, object, out);
+            collect_expr_callees(hir, caller_mod, index, out);
+        }
+        HirExprKind::Range { start, end } => {
+            collect_expr_callees(hir, caller_mod, start, out);
+            collect_expr_callees(hir, caller_mod, end, out);
         }
         HirExprKind::IntLit(_)
         | HirExprKind::FloatLit(_)
@@ -503,7 +529,10 @@ impl<'a, M: Module> FunctionLowerer<'a, M> {
                     ));
                 }
             },
-            HirStmtKind::If { .. } | HirStmtKind::ParallelFor { .. } => {
+            HirStmtKind::If { .. }
+            | HirStmtKind::While { .. }
+            | HirStmtKind::For { .. }
+            | HirStmtKind::ParallelFor { .. } => {
                 self.lower_control_flow(stmt)?;
             }
             HirStmtKind::Return(Some(expr)) => {
@@ -561,7 +590,9 @@ impl<'a, M: Module> FunctionLowerer<'a, M> {
                 then_branch,
                 else_branch,
             } => self.lower_if(condition, then_branch, else_branch.as_ref()),
-            HirStmtKind::ParallelFor { .. } => Err(CraneliftError::Unsupported(
+            HirStmtKind::While { .. }
+            | HirStmtKind::For { .. }
+            | HirStmtKind::ParallelFor { .. } => Err(CraneliftError::Unsupported(
                 "parallel for / bucles: pendiente Parte 2".to_string(),
             )),
             _ => Err(CraneliftError::Codegen(
@@ -691,6 +722,11 @@ impl<'a, M: Module> FunctionLowerer<'a, M> {
                 "acceso a campos de struct/componente aún no soportado en backend Cranelift"
                     .to_string(),
             )),
+            HirExprKind::ArrayLit(_) | HirExprKind::Index { .. } | HirExprKind::Range { .. } => {
+                Err(CraneliftError::Unsupported(
+                    "arrays/rangos pendientes: Parte 2".to_string(),
+                ))
+            }
             HirExprKind::Quantifier { .. } => Err(CraneliftError::Unsupported(
                 "cuantificadores lógicos solo están permitidos en contratos".to_string(),
             )),
@@ -815,6 +851,11 @@ impl<'a, M: Module> FunctionLowerer<'a, M> {
                 return Err(CraneliftError::Unsupported(
                     "acceso a campos de struct/componente aún no soportado en backend Cranelift"
                         .to_string(),
+                ));
+            }
+            HirExprKind::ArrayLit(_) | HirExprKind::Index { .. } | HirExprKind::Range { .. } => {
+                return Err(CraneliftError::Unsupported(
+                    "arrays/rangos pendientes: Parte 2".to_string(),
                 ));
             }
             HirExprKind::Quantifier { .. } => {

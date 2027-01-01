@@ -1,21 +1,26 @@
-//! Solver SMT exacto integrado en Rust puro para QF-LIA / QF-LRA + booleanos.
+//! Solver SMT exacto integrado en Rust puro para QF-LIA / QF-LRA + arrays + cuantificadores acotados.
 //!
 //! **Regla de solidez:**
-//! - Solo devuelve `Unsat` cuando la relajación lineal/racional (con endurecimiento entero
-//!   sólido por `gcd`) es demostrablemente infactible.
+//! - Solo devuelve `Unsat` cuando todas las ramas DNF son demostrablemente infactibles bajo
+//!   QF-LIA/LRA, lectura-sobre-escritura, axiomas de congruencia de `select` e instanciaciones
+//!   válidas de cuantificadores universales.
 //! - Solo devuelve `Sat(model)` tras validar el modelo sobre la fórmula **original** con
 //!   `Term::eval`.
-//! - Cualquier no linealidad, desbordamiento de `i128` o límite excedido devuelve `Unknown`.
+//! - Cualquier no linealidad, cuantificador no resuelto, desbordamiento de `i128` o límite excedido
+//!   devuelve `Unknown`.
 
 use std::cmp::Ordering;
 use std::collections::{BTreeMap, BTreeSet};
 
 use crate::rational::{gcd_u128, lcm_u128, Rational};
 use crate::solver::{SatResult, SmtBackend, SmtQuery};
-use crate::term::{ArithOp, CmpOp, Model, Sort, Term, Value};
+use crate::term::{ArithOp, CmpOp, Model, QuantifierKind, Sort, Term, Value};
 
 const MAX_DNF_LEAVES: usize = 4096;
 const MAX_FM_CONSTRAINTS: usize = 5000;
+const MAX_BOUNDED_EXPANSION: i128 = 64;
+const MAX_INSTANTIATIONS: usize = 48;
+const MAX_ACKERMANN_SPLITS: usize = 16;
 
 /// Solver exacto integrado (sin binarios externos ni C++).
 #[derive(Clone, Copy, Debug, Default)]
@@ -27,19 +32,24 @@ impl SmtBackend for BuiltinSolver {
     }
 
     fn check(&self, query: &SmtQuery) -> SatResult {
+        let mut ext_sorts = query.sorts.clone();
+        let preprocessed = preprocess(query.formula.clone(), &mut ext_sorts);
+        let nnf = to_nnf(preprocessed, false);
+
         let mut solver = SearchCtx {
             original: &query.formula,
             orig_sorts: &query.sorts,
-            ext_sorts: query.sorts.clone(),
+            ext_sorts,
             nl_map: BTreeMap::new(),
+            select_map: BTreeMap::new(),
+            select_records: BTreeMap::new(),
+            skolem_counter: 0,
+            forall_counter: 0,
             leaves_visited: 0,
             saw_unknown: None,
         };
 
-        let preprocessed = preprocess(query.formula.clone(), &query.sorts);
-        let nnf = to_nnf(preprocessed, false);
         let mut branch = Branch::default();
-
         if let Some(model) = solver.search(vec![nnf], &mut branch) {
             return SatResult::Sat(model);
         }
@@ -51,11 +61,31 @@ impl SmtBackend for BuiltinSolver {
     }
 }
 
+#[derive(Clone, Debug)]
+struct ForAllItem {
+    id: usize,
+    var: String,
+    start: Term,
+    end: Term,
+    body: Term,
+}
+
+#[derive(Clone, Debug)]
+struct SelectRecord {
+    arr_name: String,
+    idx: Term,
+    sort: Sort,
+}
+
 struct SearchCtx<'a> {
     original: &'a Term,
     orig_sorts: &'a BTreeMap<String, Sort>,
     ext_sorts: BTreeMap<String, Sort>,
     nl_map: BTreeMap<String, String>,
+    select_map: BTreeMap<(String, String), String>,
+    select_records: BTreeMap<String, SelectRecord>,
+    skolem_counter: usize,
+    forall_counter: usize,
     leaves_visited: usize,
     saw_unknown: Option<String>,
 }
@@ -63,7 +93,13 @@ struct SearchCtx<'a> {
 #[derive(Clone, Default)]
 struct Branch {
     bools: BTreeMap<String, bool>,
+    bool_selects: BTreeSet<String>,
     arith: Vec<(CmpOp, Term, Term)>,
+    foralls: Vec<ForAllItem>,
+    skolems: Vec<Term>,
+    instantiated: BTreeSet<(usize, String)>,
+    inst_count: usize,
+    ack_splits: usize,
 }
 
 impl<'a> SearchCtx<'a> {
@@ -97,6 +133,17 @@ impl<'a> SearchCtx<'a> {
                         branch.bools.insert(name, true);
                     }
                 }
+                Term::Select(arr, idx) => {
+                    let sel_var = self.abstract_select(&arr, &idx, Sort::Bool);
+                    branch.bool_selects.insert(sel_var.clone());
+                    if let Some(&prev) = branch.bools.get(&sel_var) {
+                        if !prev {
+                            return None;
+                        }
+                    } else {
+                        branch.bools.insert(sel_var, true);
+                    }
+                }
                 Term::Not(inner) => match *inner {
                     Term::Var(name) => {
                         if let Some(&prev) = branch.bools.get(&name) {
@@ -105,6 +152,17 @@ impl<'a> SearchCtx<'a> {
                             }
                         } else {
                             branch.bools.insert(name, false);
+                        }
+                    }
+                    Term::Select(arr, idx) => {
+                        let sel_var = self.abstract_select(&arr, &idx, Sort::Bool);
+                        branch.bool_selects.insert(sel_var.clone());
+                        if let Some(&prev) = branch.bools.get(&sel_var) {
+                            if prev {
+                                return None;
+                            }
+                        } else {
+                            branch.bools.insert(sel_var, false);
                         }
                     }
                     Term::Bool(b) => {
@@ -134,6 +192,40 @@ impl<'a> SearchCtx<'a> {
                     }
                     branch.arith.push((op, *left, *right));
                 }
+                Term::Quantifier {
+                    kind: QuantifierKind::Exists,
+                    var,
+                    start,
+                    end,
+                    body,
+                } => {
+                    let sk = format!("sk#{}", self.skolem_counter);
+                    self.skolem_counter += 1;
+                    self.ext_sorts.insert(sk.clone(), Sort::Int);
+                    let sk_var = Term::Var(sk);
+                    branch.skolems.push(sk_var.clone());
+                    let inst = preprocess(body.substitute(&var, &sk_var), &mut self.ext_sorts);
+                    todo.push(to_nnf(inst, false));
+                    todo.push(Term::cmp(CmpOp::Lt, sk_var.clone(), *end));
+                    todo.push(Term::cmp(CmpOp::Le, *start, sk_var));
+                }
+                Term::Quantifier {
+                    kind: QuantifierKind::ForAll,
+                    var,
+                    start,
+                    end,
+                    body,
+                } => {
+                    let id = self.forall_counter;
+                    self.forall_counter += 1;
+                    branch.foralls.push(ForAllItem {
+                        id,
+                        var,
+                        start: *start,
+                        end: *end,
+                        body: *body,
+                    });
+                }
                 other => {
                     self.saw_unknown.get_or_insert_with(|| {
                         format!("Construcción no soportada en DNF: {other:?}")
@@ -150,27 +242,27 @@ impl<'a> SearchCtx<'a> {
             return None;
         }
 
-        match self.solve_leaf(branch) {
-            SatResult::Sat(model) => Some(model),
-            SatResult::Unsat => None,
-            SatResult::Unknown(reason) => {
-                self.saw_unknown.get_or_insert(reason);
-                None
-            }
-        }
+        self.solve_leaf_and_expand(branch)
     }
 
-    fn solve_leaf(&mut self, branch: &Branch) -> SatResult {
+    fn solve_leaf_and_expand(&mut self, branch: &mut Branch) -> Option<Model> {
+        let mut leaf_selects: BTreeSet<String> = branch.bool_selects.clone();
         let mut constraints = Vec::new();
         for (op, left, right) in &branch.arith {
-            let Some(l_expr) = self.linearize(left) else {
-                return SatResult::Unknown("Desbordamiento al linealizar término".to_string());
+            let Some(l_expr) = self.linearize(left, &mut leaf_selects) else {
+                self.saw_unknown
+                    .get_or_insert_with(|| "Desbordamiento al linealizar término".to_string());
+                return None;
             };
-            let Some(r_expr) = self.linearize(right) else {
-                return SatResult::Unknown("Desbordamiento al linealizar término".to_string());
+            let Some(r_expr) = self.linearize(right, &mut leaf_selects) else {
+                self.saw_unknown
+                    .get_or_insert_with(|| "Desbordamiento al linealizar término".to_string());
+                return None;
             };
             let Some(diff) = l_expr.sub(&r_expr) else {
-                return SatResult::Unknown("Desbordamiento en resta lineal".to_string());
+                self.saw_unknown
+                    .get_or_insert_with(|| "Desbordamiento en resta lineal".to_string());
+                return None;
             };
 
             let (kind, expr) = match op {
@@ -179,36 +271,261 @@ impl<'a> SearchCtx<'a> {
                 CmpOp::Le => (CKind::Le, diff),
                 CmpOp::Gt => {
                     let Some(neg) = diff.neg() else {
-                        return SatResult::Unknown("Desbordamiento al negar expresión".to_string());
+                        self.saw_unknown
+                            .get_or_insert_with(|| "Desbordamiento al negar expresión".to_string());
+                        return None;
                     };
                     (CKind::Lt, neg)
                 }
                 CmpOp::Ge => {
                     let Some(neg) = diff.neg() else {
-                        return SatResult::Unknown("Desbordamiento al negar expresión".to_string());
+                        self.saw_unknown
+                            .get_or_insert_with(|| "Desbordamiento al negar expresión".to_string());
+                        return None;
                     };
                     (CKind::Le, neg)
                 }
-                CmpOp::Ne => return SatResult::Unknown("Desigualdad != inesperada".to_string()),
+                CmpOp::Ne => {
+                    self.saw_unknown
+                        .get_or_insert_with(|| "Desigualdad != inesperada".to_string());
+                    return None;
+                }
             };
 
             constraints.push(Constraint { expr, kind });
         }
 
-        let Some(mut model) = (match solve_linear_system(constraints, &self.ext_sorts) {
-            LinearResult::Sat(m) => Some(m),
-            LinearResult::Unsat => return SatResult::Unsat,
-            LinearResult::Unknown(r) => return SatResult::Unknown(r),
-        }) else {
-            return SatResult::Unsat;
+        let mut model = match solve_linear_system(constraints.clone(), &self.ext_sorts) {
+            LinearResult::Sat(m) => m,
+            LinearResult::Unsat => return None,
+            LinearResult::Unknown(r) => {
+                self.saw_unknown.get_or_insert(r);
+                return None;
+            }
         };
 
-        // Completar variables booleanas asignadas en la rama.
         for (name, &val) in &branch.bools {
             model.insert(name.clone(), Value::Bool(val));
         }
 
-        // Completar variables libres originales ausentes con 0 / false.
+        // Lazy Ackermann congruence closure on `select(arr, idx)` pairs in this leaf.
+        if branch.ack_splits < MAX_ACKERMANN_SPLITS {
+            if let Some(split_formula) = self.find_ackermann_conflict(&leaf_selects, &model) {
+                branch.ack_splits += 1;
+                let nnf_split = to_nnf(preprocess(split_formula, &mut self.ext_sorts), false);
+                return self.search(vec![nnf_split], branch);
+            }
+        }
+
+        // Filter out `forall` whose range `start >= end` is implied empty by this branch.
+        let mut active_foralls = Vec::new();
+        for fa in &branch.foralls {
+            if !self.is_range_implied_empty(&constraints, &fa.start, &fa.end) {
+                active_foralls.push(fa.clone());
+            }
+        }
+
+        // Tier 1 quantifier instantiation: Skolem witnesses and `select` indices.
+        if !active_foralls.is_empty() && branch.inst_count < MAX_INSTANTIATIONS {
+            let candidates = self.collect_tier1_candidates(branch, &leaf_selects, &active_foralls);
+            for fa in &active_foralls {
+                for cand in &candidates {
+                    let cand_key = cand.to_smtlib(&self.ext_sorts);
+                    if branch.instantiated.contains(&(fa.id, cand_key.clone())) {
+                        continue;
+                    }
+                    branch.instantiated.insert((fa.id, cand_key));
+                    branch.inst_count += 1;
+                    let inst = self.instantiate_forall(fa, cand);
+                    return self.search(vec![inst], branch);
+                }
+            }
+        }
+
+        // Complete missing variables and concrete array entries in `model`.
+        self.complete_model(&mut model, &leaf_selects);
+
+        // Always validate against the exact original formula.
+        if let Some(Value::Bool(true)) = self.original.eval(&model) {
+            let cleaned: Model = model
+                .into_iter()
+                .filter(|(k, _)| {
+                    !k.starts_with("nl#") && !k.starts_with("sk#") && !k.starts_with("sel#")
+                })
+                .collect();
+            return Some(cleaned);
+        }
+
+        // Tier 2 fallback for counterexamples when bounded `forall` assumptions need witnesses.
+        if !active_foralls.is_empty() && branch.inst_count < MAX_INSTANTIATIONS {
+            for fa in &active_foralls {
+                for offset in 0..4_i128 {
+                    let cand = if offset == 0 {
+                        fa.start.clone()
+                    } else {
+                        Term::arith(ArithOp::Add, fa.start.clone(), Term::Int(offset))
+                    };
+                    let cand_key = cand.to_smtlib(&self.ext_sorts);
+                    if branch.instantiated.contains(&(fa.id, cand_key.clone())) {
+                        continue;
+                    }
+                    branch.instantiated.insert((fa.id, cand_key));
+                    branch.inst_count += 1;
+                    let inst = self.instantiate_forall(fa, &cand);
+                    return self.search(vec![inst], branch);
+                }
+            }
+        }
+
+        let reason = if !active_foralls.is_empty() {
+            "Cuantificador universal no resuelto (se requiere Z3 o rango acotado)".to_string()
+        } else {
+            "Modelo espurio o aritmética no lineal (se requiere Z3 para demostrarlo)".to_string()
+        };
+        self.saw_unknown.get_or_insert(reason);
+        None
+    }
+
+    fn instantiate_forall(&mut self, fa: &ForAllItem, cand: &Term) -> Term {
+        let guard = Term::and(
+            Term::cmp(CmpOp::Le, fa.start.clone(), cand.clone()),
+            Term::cmp(CmpOp::Lt, cand.clone(), fa.end.clone()),
+        );
+        let body_sub = fa.body.substitute(&fa.var, cand);
+        let imp = Term::implies(guard, body_sub);
+        to_nnf(preprocess(imp, &mut self.ext_sorts), false)
+    }
+
+    fn is_range_implied_empty(
+        &mut self,
+        constraints: &[Constraint],
+        start: &Term,
+        end: &Term,
+    ) -> bool {
+        let mut dummy = BTreeSet::new();
+        let Some(ls) = self.linearize(start, &mut dummy) else {
+            return false;
+        };
+        let Some(le) = self.linearize(end, &mut dummy) else {
+            return false;
+        };
+        let Some(diff) = ls.sub(&le) else {
+            return false;
+        };
+        let mut check = constraints.to_vec();
+        check.push(Constraint {
+            expr: diff,
+            kind: CKind::Lt,
+        });
+        matches!(
+            solve_linear_system(check, &self.ext_sorts),
+            LinearResult::Unsat
+        )
+    }
+
+    fn collect_tier1_candidates(
+        &self,
+        branch: &Branch,
+        leaf_selects: &BTreeSet<String>,
+        foralls: &[ForAllItem],
+    ) -> Vec<Term> {
+        let mut out = Vec::new();
+        let mut seen = BTreeSet::new();
+        let mut push_cand = |t: Term| {
+            let key = t.to_smtlib(&self.ext_sorts);
+            if seen.insert(key) {
+                out.push(t);
+            }
+        };
+
+        for sk in &branch.skolems {
+            push_cand(sk.clone());
+        }
+        for sel_var in leaf_selects {
+            if let Some(rec) = self.select_records.get(sel_var) {
+                push_cand(rec.idx.clone());
+            }
+        }
+        for fa in foralls {
+            push_cand(fa.start.clone());
+        }
+        out
+    }
+
+    fn find_ackermann_conflict(
+        &self,
+        leaf_selects: &BTreeSet<String>,
+        model: &Model,
+    ) -> Option<Term> {
+        let mut by_arr: BTreeMap<&str, Vec<(&str, &SelectRecord)>> = BTreeMap::new();
+        for sel_var in leaf_selects {
+            if let Some(rec) = self.select_records.get(sel_var) {
+                by_arr
+                    .entry(rec.arr_name.as_str())
+                    .or_default()
+                    .push((sel_var.as_str(), rec));
+            }
+        }
+
+        for (_arr, entries) in by_arr {
+            for i in 0..entries.len() {
+                for j in (i + 1)..entries.len() {
+                    let (v1, r1) = entries[i];
+                    let (v2, r2) = entries[j];
+                    let Some(iv1) = r1.idx.eval(model) else {
+                        continue;
+                    };
+                    let Some(iv2) = r2.idx.eval(model) else {
+                        continue;
+                    };
+                    if iv1 != iv2 {
+                        continue;
+                    }
+                    let val1 = model.get(v1).copied();
+                    let val2 = model.get(v2).copied();
+                    if val1.is_some() && val2.is_some() && val1 != val2 {
+                        let eq_vals = if matches!(r1.sort, Sort::Bool) {
+                            Term::or(
+                                Term::and(Term::Var(v1.to_string()), Term::Var(v2.to_string())),
+                                Term::and(
+                                    Term::Not(Box::new(Term::Var(v1.to_string()))),
+                                    Term::Not(Box::new(Term::Var(v2.to_string()))),
+                                ),
+                            )
+                        } else {
+                            Term::cmp(
+                                CmpOp::Eq,
+                                Term::Var(v1.to_string()),
+                                Term::Var(v2.to_string()),
+                            )
+                        };
+                        return Some(Term::or_all([
+                            Term::cmp(CmpOp::Lt, r1.idx.clone(), r2.idx.clone()),
+                            Term::cmp(CmpOp::Gt, r1.idx.clone(), r2.idx.clone()),
+                            eq_vals,
+                        ]));
+                    }
+                }
+            }
+        }
+        None
+    }
+
+    fn complete_model(&self, model: &mut Model, leaf_selects: &BTreeSet<String>) {
+        // Populate concrete `{arr}@{idx}` entries from `select_records`.
+        for sel_var in leaf_selects {
+            if let Some(rec) = self.select_records.get(sel_var) {
+                if let (Some(Value::Int(idx_val)), Some(&elem_val)) =
+                    (rec.idx.eval(model), model.get(sel_var))
+                {
+                    model
+                        .entry(format!("{}@{idx_val}", rec.arr_name))
+                        .or_insert(elem_val);
+                }
+            }
+        }
+
+        // Complete missing original free variables and array lengths.
         let mut all_vars = self.original.free_vars();
         for name in self.orig_sorts.keys() {
             if !name.contains('#') {
@@ -216,53 +533,42 @@ impl<'a> SearchCtx<'a> {
             }
         }
         for name in all_vars {
+            let sort = self.orig_sorts.get(&name).unwrap_or(&Sort::Int);
+            if matches!(sort, Sort::Array(_)) {
+                let len_key = format!("{name}.len");
+                model.entry(len_key).or_insert(Value::Int(0));
+                continue;
+            }
             if let std::collections::btree_map::Entry::Vacant(e) = model.entry(name) {
-                let sort = self.orig_sorts.get(e.key()).unwrap_or(&Sort::Int);
                 let default = match sort {
                     Sort::Bool => Value::Bool(false),
                     Sort::Real => Value::Real(Rational::zero()),
-                    Sort::Int | Sort::Enum(_) => Value::Int(0),
+                    Sort::Int | Sort::Enum(_) | Sort::Array(_) => Value::Int(0),
                 };
                 e.insert(default);
             }
         }
-
-        // Validar SIEMPRE sobre la fórmula original exacta.
-        match self.original.eval(&model) {
-            Some(Value::Bool(true)) => {
-                // Ocultar variables auxiliares de linealización `nl#...`.
-                let cleaned: Model = model
-                    .into_iter()
-                    .filter(|(k, _)| !k.starts_with("nl#"))
-                    .collect();
-                SatResult::Sat(cleaned)
-            }
-            _ => SatResult::Unknown(
-                "Modelo espurio o aritmética no lineal (se requiere Z3 para demostrarlo)"
-                    .to_string(),
-            ),
-        }
     }
 
-    fn linearize(&mut self, term: &Term) -> Option<LinExpr> {
+    fn linearize(&mut self, term: &Term, leaf_selects: &mut BTreeSet<String>) -> Option<LinExpr> {
         match term {
             Term::Int(v) => Some(LinExpr::constant(Rational::from_int(*v))),
             Term::Real(r) => Some(LinExpr::constant(*r)),
             Term::Var(name) => Some(LinExpr::var(name.clone(), Rational::one())),
-            Term::Neg(inner) => self.linearize(inner)?.neg(),
+            Term::Neg(inner) => self.linearize(inner, leaf_selects)?.neg(),
             Term::Arith(ArithOp::Add, a, b) => {
-                let la = self.linearize(a)?;
-                let lb = self.linearize(b)?;
+                let la = self.linearize(a, leaf_selects)?;
+                let lb = self.linearize(b, leaf_selects)?;
                 la.add(&lb)
             }
             Term::Arith(ArithOp::Sub, a, b) => {
-                let la = self.linearize(a)?;
-                let lb = self.linearize(b)?;
+                let la = self.linearize(a, leaf_selects)?;
+                let lb = self.linearize(b, leaf_selects)?;
                 la.sub(&lb)
             }
             Term::Arith(ArithOp::Mul, a, b) => {
-                let la = self.linearize(a)?;
-                let lb = self.linearize(b)?;
+                let la = self.linearize(a, leaf_selects)?;
+                let lb = self.linearize(b, leaf_selects)?;
                 if let Some(c) = la.as_constant() {
                     lb.scale(&c)
                 } else if let Some(c) = lb.as_constant() {
@@ -274,8 +580,8 @@ impl<'a> SearchCtx<'a> {
             Term::Arith(ArithOp::Div, a, b) => {
                 let is_real = matches!(term.infer_sort(&self.ext_sorts), Sort::Real);
                 if is_real {
-                    let la = self.linearize(a)?;
-                    let lb = self.linearize(b)?;
+                    let la = self.linearize(a, leaf_selects)?;
+                    let lb = self.linearize(b, leaf_selects)?;
                     if let Some(c) = lb.as_constant() {
                         if !c.is_zero() {
                             let inv = Rational::one().checked_div(&c)?;
@@ -285,8 +591,81 @@ impl<'a> SearchCtx<'a> {
                 }
                 Some(self.abstract_nonlinear(term))
             }
+            Term::Select(arr, idx) => {
+                let elem_sort = term.infer_sort(&self.ext_sorts);
+                let norm_idx = self.normalize_selects_in_term(idx, leaf_selects);
+                let sel_var = self.abstract_select(arr, &norm_idx, elem_sort);
+                if self.select_records.contains_key(&sel_var) {
+                    leaf_selects.insert(sel_var.clone());
+                }
+                Some(LinExpr::var(sel_var, Rational::one()))
+            }
             Term::Arith(ArithOp::Mod, _, _) => Some(self.abstract_nonlinear(term)),
             _ => Some(self.abstract_nonlinear(term)),
+        }
+    }
+
+    fn normalize_selects_in_term(
+        &mut self,
+        term: &Term,
+        leaf_selects: &mut BTreeSet<String>,
+    ) -> Term {
+        match term {
+            Term::Select(arr, idx) => {
+                let elem_sort = term.infer_sort(&self.ext_sorts);
+                let norm_idx = self.normalize_selects_in_term(idx, leaf_selects);
+                let sel_var = self.abstract_select(arr, &norm_idx, elem_sort);
+                if self.select_records.contains_key(&sel_var) {
+                    leaf_selects.insert(sel_var.clone());
+                }
+                Term::Var(sel_var)
+            }
+            Term::Neg(inner) => Term::Neg(Box::new(
+                self.normalize_selects_in_term(inner, leaf_selects),
+            )),
+            Term::Arith(op, a, b) => Term::Arith(
+                *op,
+                Box::new(self.normalize_selects_in_term(a, leaf_selects)),
+                Box::new(self.normalize_selects_in_term(b, leaf_selects)),
+            ),
+            Term::Ite(c, t, e) => Term::Ite(
+                Box::new(self.normalize_selects_in_term(c, leaf_selects)),
+                Box::new(self.normalize_selects_in_term(t, leaf_selects)),
+                Box::new(self.normalize_selects_in_term(e, leaf_selects)),
+            ),
+            other => other.clone(),
+        }
+    }
+
+    fn abstract_select(&mut self, arr: &Term, idx: &Term, elem_sort: Sort) -> String {
+        if let Term::Var(arr_name) = arr {
+            let idx_key = idx.to_smtlib(&self.ext_sorts);
+            let key = (arr_name.clone(), idx_key);
+            if let Some(existing) = self.select_map.get(&key) {
+                return existing.clone();
+            }
+            let fresh = format!("sel#{}", self.select_map.len());
+            self.select_map.insert(key, fresh.clone());
+            self.ext_sorts.insert(fresh.clone(), elem_sort.clone());
+            self.select_records.insert(
+                fresh.clone(),
+                SelectRecord {
+                    arr_name: arr_name.clone(),
+                    idx: idx.clone(),
+                    sort: elem_sort,
+                },
+            );
+            fresh
+        } else {
+            let whole = Term::Select(Box::new(arr.clone()), Box::new(idx.clone()));
+            let key = whole.to_smtlib(&self.ext_sorts);
+            if let Some(existing) = self.nl_map.get(&key) {
+                return existing.clone();
+            }
+            let fresh = format!("nl#{}", self.nl_map.len());
+            self.nl_map.insert(key, fresh.clone());
+            self.ext_sorts.insert(fresh.clone(), elem_sort);
+            fresh
         }
     }
 
@@ -304,25 +683,95 @@ impl<'a> SearchCtx<'a> {
 }
 
 // -----------------------------------------------------------------------------
-// Preprocesamiento: Implies, lifting de Ite, Eq/Ne booleano y NNF
+// Preprocesamiento: ArrayLen, Read-over-Write, Implies, Ite, Cuantificadores acotados y NNF
 // -----------------------------------------------------------------------------
 
-fn preprocess(term: Term, sorts: &BTreeMap<String, Sort>) -> Term {
+fn preprocess(term: Term, sorts: &mut BTreeMap<String, Sort>) -> Term {
     match term {
         Term::Implies(a, b) => {
             let pa = preprocess(*a, sorts);
             let pb = preprocess(*b, sorts);
-            Term::Or(vec![Term::Not(Box::new(pa)), pb])
+            Term::or(!pa, pb)
         }
-        Term::Not(inner) => Term::Not(Box::new(preprocess(*inner, sorts))),
-        Term::And(items) => Term::And(items.into_iter().map(|t| preprocess(t, sorts)).collect()),
-        Term::Or(items) => Term::Or(items.into_iter().map(|t| preprocess(t, sorts)).collect()),
+        Term::Not(inner) => !preprocess(*inner, sorts),
+        Term::And(items) => Term::and_all(items.into_iter().map(|t| preprocess(t, sorts))),
+        Term::Or(items) => Term::or_all(items.into_iter().map(|t| preprocess(t, sorts))),
+        Term::Neg(inner) => Term::Neg(Box::new(preprocess(*inner, sorts))),
+        Term::Arith(op, a, b) => Term::Arith(
+            op,
+            Box::new(preprocess(*a, sorts)),
+            Box::new(preprocess(*b, sorts)),
+        ),
+        Term::ArrayLen(arr) => {
+            let pa = preprocess(*arr, sorts);
+            simplify_array_len(pa, sorts)
+        }
+        Term::Store(arr, idx, val) => Term::Store(
+            Box::new(preprocess(*arr, sorts)),
+            Box::new(preprocess(*idx, sorts)),
+            Box::new(preprocess(*val, sorts)),
+        ),
+        Term::Select(arr, idx) => {
+            let pa = preprocess(*arr, sorts);
+            let pi = preprocess(*idx, sorts);
+            simplify_select(pa, pi, sorts)
+        }
+        Term::Quantifier {
+            kind,
+            var,
+            start,
+            end,
+            body,
+        } => {
+            let ps = preprocess(*start, sorts);
+            let pe = preprocess(*end, sorts);
+            let prev = sorts.insert(var.clone(), Sort::Int);
+            let pb = preprocess(*body, sorts);
+            match prev {
+                Some(old) => {
+                    sorts.insert(var.clone(), old);
+                }
+                None => {
+                    sorts.remove(&var);
+                }
+            }
+
+            if let Some(len) = const_range_len(&ps, &pe) {
+                if len <= 0 {
+                    return Term::Bool(kind == QuantifierKind::ForAll);
+                }
+                if len <= MAX_BOUNDED_EXPANSION {
+                    let mut expanded = Vec::with_capacity(len as usize);
+                    for off in 0..len {
+                        let idx_term = if off == 0 {
+                            ps.clone()
+                        } else {
+                            Term::arith(ArithOp::Add, ps.clone(), Term::Int(off))
+                        };
+                        let inst = preprocess(pb.substitute(&var, &idx_term), sorts);
+                        expanded.push(inst);
+                    }
+                    return match kind {
+                        QuantifierKind::ForAll => Term::and_all(expanded),
+                        QuantifierKind::Exists => Term::or_all(expanded),
+                    };
+                }
+            }
+
+            Term::Quantifier {
+                kind,
+                var,
+                start: Box::new(ps),
+                end: Box::new(pe),
+                body: Box::new(pb),
+            }
+        }
         Term::Cmp(op, a, b) => {
-            let sa = a.infer_sort(sorts);
-            let sb = b.infer_sort(sorts);
+            let pa = preprocess(*a, sorts);
+            let pb = preprocess(*b, sorts);
+            let sa = pa.infer_sort(sorts);
+            let sb = pb.infer_sort(sorts);
             if matches!(sa, Sort::Bool) || matches!(sb, Sort::Bool) {
-                let pa = preprocess(*a, sorts);
-                let pb = preprocess(*b, sorts);
                 return match op {
                     CmpOp::Eq => Term::Or(vec![
                         Term::And(vec![pa.clone(), pb.clone()]),
@@ -335,7 +784,7 @@ fn preprocess(term: Term, sorts: &BTreeMap<String, Sort>) -> Term {
                     _ => Term::Cmp(op, Box::new(pa), Box::new(pb)),
                 };
             }
-            if let Some((cond, t_br, e_br)) = lift_first_ite(&a, &b, op) {
+            if let Some((cond, t_br, e_br)) = lift_first_ite(&pa, &pb, op) {
                 let pc = preprocess(cond, sorts);
                 let pt = preprocess(t_br, sorts);
                 let pe = preprocess(e_br, sorts);
@@ -344,19 +793,114 @@ fn preprocess(term: Term, sorts: &BTreeMap<String, Sort>) -> Term {
                     Term::And(vec![Term::Not(Box::new(pc)), pe]),
                 ])
             } else {
-                Term::Cmp(op, a, b)
+                Term::Cmp(op, Box::new(pa), Box::new(pb))
             }
         }
         Term::Ite(c, t, e) => {
             let pc = preprocess(*c, sorts);
             let pt = preprocess(*t, sorts);
             let pe = preprocess(*e, sorts);
-            Term::Or(vec![
-                Term::And(vec![pc.clone(), pt]),
-                Term::And(vec![Term::Not(Box::new(pc)), pe]),
-            ])
+            if matches!(pt.infer_sort(sorts), Sort::Bool)
+                || matches!(pe.infer_sort(sorts), Sort::Bool)
+            {
+                Term::Or(vec![
+                    Term::And(vec![pc.clone(), pt]),
+                    Term::And(vec![Term::Not(Box::new(pc)), pe]),
+                ])
+            } else {
+                Term::Ite(Box::new(pc), Box::new(pt), Box::new(pe))
+            }
         }
         other => other,
+    }
+}
+
+fn simplify_array_len(arr: Term, sorts: &mut BTreeMap<String, Sort>) -> Term {
+    match arr {
+        Term::Var(name) => {
+            let len_var = format!("{name}.len");
+            sorts.entry(len_var.clone()).or_insert(Sort::Int);
+            Term::Var(len_var)
+        }
+        Term::Store(base, _, _) => simplify_array_len(*base, sorts),
+        Term::Ite(c, t, e) => Term::Ite(
+            c,
+            Box::new(simplify_array_len(*t, sorts)),
+            Box::new(simplify_array_len(*e, sorts)),
+        ),
+        other => Term::ArrayLen(Box::new(other)),
+    }
+}
+
+fn simplify_select(arr: Term, idx: Term, sorts: &mut BTreeMap<String, Sort>) -> Term {
+    match arr {
+        Term::Store(base, k, v) => {
+            if *k == idx {
+                return *v;
+            }
+            if let (Term::Int(a), Term::Int(b)) = (&*k, &idx) {
+                if a != b {
+                    return simplify_select(*base, idx, sorts);
+                }
+            }
+            let else_branch = simplify_select(*base, idx.clone(), sorts);
+            let cond = preprocess(Term::eq(*k, idx), sorts);
+            if matches!(v.infer_sort(sorts), Sort::Bool)
+                || matches!(else_branch.infer_sort(sorts), Sort::Bool)
+            {
+                Term::Or(vec![
+                    Term::And(vec![cond.clone(), *v]),
+                    Term::And(vec![Term::Not(Box::new(cond)), else_branch]),
+                ])
+            } else {
+                Term::Ite(Box::new(cond), v, Box::new(else_branch))
+            }
+        }
+        Term::Ite(c, t, e) => {
+            let st = simplify_select(*t, idx.clone(), sorts);
+            let se = simplify_select(*e, idx, sorts);
+            if matches!(st.infer_sort(sorts), Sort::Bool)
+                || matches!(se.infer_sort(sorts), Sort::Bool)
+            {
+                Term::Or(vec![
+                    Term::And(vec![*c.clone(), st]),
+                    Term::And(vec![Term::Not(c), se]),
+                ])
+            } else {
+                Term::Ite(c, Box::new(st), Box::new(se))
+            }
+        }
+        other => Term::Select(Box::new(other), Box::new(idx)),
+    }
+}
+
+fn const_range_len(start: &Term, end: &Term) -> Option<i128> {
+    let ls = pure_linear(start)?;
+    let le = pure_linear(end)?;
+    let diff = le.sub(&ls)?;
+    let c = diff.as_constant()?;
+    c.is_integer().then_some(c.num())
+}
+
+fn pure_linear(term: &Term) -> Option<LinExpr> {
+    match term {
+        Term::Int(v) => Some(LinExpr::constant(Rational::from_int(*v))),
+        Term::Var(name) => Some(LinExpr::var(name.clone(), Rational::one())),
+        Term::Neg(inner) => pure_linear(inner)?.neg(),
+        Term::Arith(ArithOp::Add, a, b) => pure_linear(a)?.add(&pure_linear(b)?),
+        Term::Arith(ArithOp::Sub, a, b) => pure_linear(a)?.sub(&pure_linear(b)?),
+        Term::Arith(ArithOp::Mul, a, b) => {
+            let la = pure_linear(a)?;
+            let lb = pure_linear(b)?;
+            if let Some(c) = la.as_constant() {
+                lb.scale(&c)
+            } else if let Some(c) = lb.as_constant() {
+                la.scale(&c)
+            } else {
+                None
+            }
+        }
+        _ => None,
     }
 }
 
@@ -402,6 +946,16 @@ fn split_ite(term: &Term) -> Option<(Term, Term, Term)> {
             }
             None
         }
+        Term::Select(arr, idx) => {
+            if let Some((c, ti, ei)) = split_ite(idx) {
+                return Some((
+                    c,
+                    Term::Select(arr.clone(), Box::new(ti)),
+                    Term::Select(arr.clone(), Box::new(ei)),
+                ));
+            }
+            None
+        }
         _ => None,
     }
 }
@@ -429,6 +983,29 @@ fn to_nnf(term: Term, negated: bool) -> Term {
         Term::Cmp(op, a, b) => {
             let final_op = if negated { op.negate() } else { op };
             Term::Cmp(final_op, a, b)
+        }
+        Term::Quantifier {
+            kind,
+            var,
+            start,
+            end,
+            body,
+        } => {
+            let new_kind = if negated {
+                match kind {
+                    QuantifierKind::ForAll => QuantifierKind::Exists,
+                    QuantifierKind::Exists => QuantifierKind::ForAll,
+                }
+            } else {
+                kind
+            };
+            Term::Quantifier {
+                kind: new_kind,
+                var,
+                start,
+                end,
+                body: Box::new(to_nnf(*body, negated)),
+            }
         }
         other => {
             if negated {
@@ -595,7 +1172,6 @@ fn tighten_constraint(
         return Ok(Some(c));
     }
 
-    // Escalar todos los coeficientes y k para que sean enteros.
     let mut denom_lcm: u128 = c.expr.k.den().unsigned_abs();
     for coeff in c.expr.coeffs.values() {
         let Some(next) = lcm_u128(denom_lcm, coeff.den().unsigned_abs()) else {
@@ -613,7 +1189,6 @@ fn tighten_constraint(
 
     let mut kind = c.kind;
     if matches!(kind, CKind::Lt) {
-        // Sobre enteros: a + k < 0  <=>  a + k <= -1  <=>  a + (k + 1) <= 0.
         let Some(k1) = scaled.k.checked_add(&Rational::one()) else {
             return Ok(Some(c));
         };
@@ -669,7 +1244,6 @@ fn solve_linear_system(
     mut constraints: Vec<Constraint>,
     sorts: &BTreeMap<String, Sort>,
 ) -> LinearResult {
-    // Paso 1: endurecimiento entero inicial y filtro de constantes.
     let mut tightened = Vec::new();
     for c in constraints.drain(..) {
         match tighten_constraint(c, sorts) {
@@ -680,7 +1254,6 @@ fn solve_linear_system(
     }
     constraints = tightened;
 
-    // Paso 2: eliminación de igualdades por sustitución (prefiriendo pivote Real o entero ±1).
     let mut elim_eqs: Vec<(String, LinExpr)> = Vec::new();
     let mut inequalities: Vec<Constraint> = Vec::new();
     let mut pending = constraints;
@@ -699,7 +1272,6 @@ fn solve_linear_system(
 
         let pivot = choose_eq_pivot(&c.expr, sorts);
         let Some(var) = pivot else {
-            // No es seguro sustituir sin introducir fracciones en enteros: dividir en <= y >=.
             let Some(neg) = c.expr.neg() else {
                 return LinearResult::Unknown("Desbordamiento al dividir igualdad".to_string());
             };
@@ -767,7 +1339,6 @@ fn solve_linear_system(
         inequalities = next_ineqs;
     }
 
-    // Paso 3: Fourier–Motzkin sobre las desigualdades restantes en orden determinista.
     let mut vars_set = BTreeSet::new();
     for c in &inequalities {
         for v in c.expr.coeffs.keys() {
@@ -799,13 +1370,11 @@ fn solve_linear_system(
             };
 
             if coeff.is_positive() {
-                // coeff * var + without <= 0  =>  var <= -without / coeff
                 uppers.push(ElimBound {
                     strict,
                     expr: bound,
                 });
             } else {
-                // coeff * var + without <= 0  =>  var >= -without / coeff
                 lowers.push(ElimBound {
                     strict,
                     expr: bound,
@@ -845,7 +1414,6 @@ fn solve_linear_system(
         current = dedup_constraints(generated);
     }
 
-    // Paso 4: retrosustitución eligiendo el valor más cercano a 0.
     let mut assign: BTreeMap<String, Rational> = BTreeMap::new();
     for rec in records.iter().rev() {
         let is_int = sorts.get(&rec.var).unwrap_or(&Sort::Int).is_int_like();
@@ -889,7 +1457,6 @@ fn solve_linear_system(
         assign.insert(rec.var.clone(), chosen);
     }
 
-    // Paso 5: reconstruir variables eliminadas por igualdad.
     for (var, expr) in elim_eqs.iter().rev() {
         let Some(val) = expr.eval(&assign) else {
             return LinearResult::Unknown("Desbordamiento evaluando igualdad".to_string());
@@ -921,13 +1488,11 @@ fn solve_linear_system(
 }
 
 fn choose_eq_pivot(expr: &LinExpr, sorts: &BTreeMap<String, Sort>) -> Option<String> {
-    // Preferir variable Real.
     for name in expr.coeffs.keys() {
         if matches!(sorts.get(name), Some(Sort::Real)) {
             return Some(name.clone());
         }
     }
-    // Variable Int solo con coeficiente ±1 si todas las variables de la igualdad son Int.
     if is_all_int(expr, sorts) {
         for (name, c) in &expr.coeffs {
             if c.is_integer() && c.num().unsigned_abs() == 1 {
@@ -1020,7 +1585,6 @@ fn pick_value(
         return Some(Rational::from_int(chosen));
     }
 
-    // Variable Real: intentar entero más cercano a 0; si no cabe, usar punto medio o desplazamiento.
     let min_int = lower_int_bound(lo)?;
     let max_int = upper_int_bound(hi)?;
 

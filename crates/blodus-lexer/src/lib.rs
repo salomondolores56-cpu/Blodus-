@@ -114,4 +114,35 @@ mod tests {
         assert!(!bad_comment.is_ok());
         assert_eq!(bad_comment.diagnostics[0].code, "E1003");
     }
+
+    #[test]
+    fn scans_while_and_dot_dot_ranges_without_float_confusion() {
+        let res = tokenize("range.bld", "while i < 10 { for k in 0..10 { a[k] } }");
+        assert!(res.is_ok(), "diagnósticos: {:?}", res.diagnostics);
+        let kinds: Vec<_> = res.tokens.iter().map(|t| &t.kind).collect();
+        assert_eq!(
+            kinds,
+            vec![
+                &TokenKind::While,
+                &TokenKind::Ident("i".to_string()),
+                &TokenKind::Lt,
+                &TokenKind::IntLit(10),
+                &TokenKind::LBrace,
+                &TokenKind::For,
+                &TokenKind::Ident("k".to_string()),
+                &TokenKind::In,
+                &TokenKind::IntLit(0),
+                &TokenKind::DotDot,
+                &TokenKind::IntLit(10),
+                &TokenKind::LBrace,
+                &TokenKind::Ident("a".to_string()),
+                &TokenKind::LBracket,
+                &TokenKind::Ident("k".to_string()),
+                &TokenKind::RBracket,
+                &TokenKind::RBrace,
+                &TokenKind::RBrace,
+                &TokenKind::Eof,
+            ]
+        );
+    }
 }

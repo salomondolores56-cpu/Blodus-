@@ -54,8 +54,16 @@ pub enum AccessMode {
 pub struct TypeExpr {
     pub access: Option<AccessMode>,
     pub name: String,
+    pub elem: Option<Box<TypeExpr>>,
     pub refinement: Option<Box<Expr>>,
     pub span: Span,
+}
+
+impl TypeExpr {
+    /// Devuelve el tipo de elemento si esta expresión representa un slice `[T]`.
+    pub fn slice_elem(&self) -> Option<&TypeExpr> {
+        self.elem.as_deref()
+    }
 }
 
 /// Declaración de componente ECS en memoria contigua (SoA).
@@ -195,6 +203,20 @@ pub enum StmtKind {
         then_branch: Block,
         else_branch: Option<ElseBranch>,
     },
+    While {
+        condition: Expr,
+        invariants: Vec<Expr>,
+        decreases: Option<Expr>,
+        body: Block,
+    },
+    For {
+        binding: String,
+        start: Expr,
+        end: Expr,
+        invariants: Vec<Expr>,
+        decreases: Option<Expr>,
+        body: Block,
+    },
     ParallelFor {
         binding: String,
         iterable: String,
@@ -269,6 +291,15 @@ pub enum ExprKind {
     FieldAccess {
         object: Box<Expr>,
         field: String,
+    },
+    Range {
+        start: Box<Expr>,
+        end: Box<Expr>,
+    },
+    ArrayLit(Vec<Expr>),
+    Index {
+        object: Box<Expr>,
+        index: Box<Expr>,
     },
     Quantifier {
         kind: QuantifierKind,

@@ -286,3 +286,122 @@ fn reports_duplicate_node_id() {
     assert_eq!(res.diagnostics[0].code, "E3002");
     assert_eq!(res.diagnostics[0].node_id.as_deref(), Some("dup"));
 }
+
+#[test]
+fn lowers_while_for_arrays_and_desugars_method_len() {
+    let src = r#"
+        fn helper(v: i64) -> i64 uses(none) {
+            return v + 1;
+        }
+
+        fn suma(arr: read [i64]) -> i64
+            uses(none)
+            ensures forall k in 0..arr.len() => arr[k] >= 0
+        {
+            let mut local: [i64] = [1, 2, 3];
+            let mut i = 0;
+            let mut total = 0;
+            while i < arr.len()
+                invariant i >= 0
+                decreases arr.len() - i
+            {
+                total += arr[i];
+                i += 1;
+            }
+            for k in 0..local.len()
+                invariant k >= 0
+            {
+                local[k] += helper(k);
+            }
+            return total;
+        }
+    "#;
+    let res = parse_and_check("loops_arrays.bld", src);
+    assert!(res.is_ok(), "diagnósticos: {:?}", res.diagnostics);
+
+    let suma_id = NodeId::from("suma");
+    let helper_id = NodeId::from("helper");
+    assert!(res.module.dependencies_of(&suma_id).contains(&helper_id));
+
+    let node = res.module.get(&suma_id).unwrap();
+    let sig = node.normalized_signature();
+    assert!(sig.contains("read:[i64]"), "sig: {sig}");
+
+    let body = node.normalized_body();
+    assert!(body.contains("while((i<len(arr)))"), "body: {body}");
+    assert!(body.contains("inv((i>=0));"), "body: {body}");
+    assert!(body.contains("dec((len(arr)-i));"), "body: {body}");
+    assert!(body.contains("for(k:0..len(local))"), "body: {body}");
+    assert!(
+        body.contains("set:local[k]=(local[k]+helper(k));"),
+        "body: {body}"
+    );
+
+    let contracts = node.normalized_contracts();
+    assert!(
+        contracts.contains("forall(k:(0..len(arr))=>"),
+        "contracts: {contracts}"
+    );
+}
+
+#[test]
+fn checks_effects_inside_while_for_and_array_expressions() {
+    let src = r#"
+        fn log_io(x: i64) uses(io) {}
+
+        fn bad_loop(n: i64) uses(none) {
+            let mut i = 0;
+            while i < n {
+                log_io(i);
+                i += 1;
+            }
+        }
+
+        fn bad_for(n: i64) uses(none) {
+            for k in 0..n {
+                let xs = [k];
+                log_io(xs[0]);
+            }
+        }
+    "#;
+    let res = parse_and_check("effects_loop.bld", src);
+    assert!(!res.is_ok());
+    assert_eq!(res.diagnostics.len(), 2);
+    assert!(res.diagnostics.iter().all(|d| d.code == "E3001"));
+}
+
+#[test]
+fn rejects_reassigning_immutable_for_loop_binding() {
+    let src = r#"
+        fn mutate_for_var(n: i64) -> i64 uses(none) {
+            let mut acc = 0;
+            for i in 0..n {
+                acc += i;
+                i = n + 100;
+            }
+            return acc;
+        }
+
+        fn compound_mutate_nested_for_var(n: i64) -> i64 uses(none) {
+            for i in 0..n {
+                for j in 0..n {
+                    i += 1;
+                }
+            }
+            return 0;
+        }
+    "#;
+    let res = parse_and_check("for_immut.bld", src);
+    assert!(!res.is_ok());
+    assert_eq!(res.diagnostics.len(), 2, "diags: {:?}", res.diagnostics);
+    assert_eq!(res.diagnostics[0].code, "E3004");
+    assert_eq!(
+        res.diagnostics[0].node_id.as_deref(),
+        Some("mutate_for_var")
+    );
+    assert_eq!(res.diagnostics[1].code, "E3004");
+    assert_eq!(
+        res.diagnostics[1].node_id.as_deref(),
+        Some("compound_mutate_nested_for_var")
+    );
+}

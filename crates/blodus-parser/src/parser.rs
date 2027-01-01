@@ -195,7 +195,12 @@ impl Parser {
     fn is_stmt_start(kind: &TokenKind) -> bool {
         matches!(
             kind,
-            TokenKind::Let | TokenKind::If | TokenKind::Parallel | TokenKind::Return
+            TokenKind::Let
+                | TokenKind::If
+                | TokenKind::While
+                | TokenKind::For
+                | TokenKind::Parallel
+                | TokenKind::Return
         )
     }
 
@@ -637,8 +642,19 @@ impl Parser {
             None
         };
 
-        let (name, name_span) = self.expect_ident("un tipo")?;
-        let mut span = start_span.map(|s| s.merge(&name_span)).unwrap_or(name_span);
+        let (name, elem, mut span) = if let Some(lbracket) = self.match_kind(&TokenKind::LBracket) {
+            let inner = self.parse_type_expr()?;
+            let rbracket = self.expect(&TokenKind::RBracket, "']'")?.span;
+            let name = format!("[{}]", inner.name);
+            let span = start_span
+                .unwrap_or_else(|| lbracket.span.clone())
+                .merge(&rbracket);
+            (name, Some(Box::new(inner)), span)
+        } else {
+            let (name, name_span) = self.expect_ident("un tipo")?;
+            let span = start_span.map(|s| s.merge(&name_span)).unwrap_or(name_span);
+            (name, None, span)
+        };
 
         let refinement = if self.match_kind(&TokenKind::Where).is_some() {
             let expr = self.parse_expr()?;
@@ -651,6 +667,7 @@ impl Parser {
         Some(TypeExpr {
             access,
             name,
+            elem,
             refinement,
             span,
         })
@@ -681,10 +698,82 @@ impl Parser {
         match self.peek_kind() {
             TokenKind::Let => self.parse_let_stmt(),
             TokenKind::If => self.parse_if_stmt(),
+            TokenKind::While => self.parse_while_stmt(),
+            TokenKind::For => self.parse_for_stmt(),
             TokenKind::Parallel => self.parse_parallel_for_stmt(),
             TokenKind::Return => self.parse_return_stmt(),
             _ => self.parse_assign_or_expr_stmt(),
         }
+    }
+
+    fn parse_loop_clauses(&mut self) -> Option<(Vec<Expr>, Option<Expr>)> {
+        let mut invariants = Vec::new();
+        let mut decreases: Option<Expr> = None;
+        loop {
+            if self.match_kind(&TokenKind::Invariant).is_some() {
+                invariants.push(self.parse_expr()?);
+            } else if let Some(dec_tok) = self.match_kind(&TokenKind::Decreases) {
+                let dec_expr = self.parse_expr()?;
+                if decreases.is_some() {
+                    self.emit_error(
+                        "E2001",
+                        dec_tok.span.merge(&dec_expr.span),
+                        "Un bucle solo puede declarar una cláusula 'decreases'",
+                    );
+                } else {
+                    decreases = Some(dec_expr);
+                }
+            } else {
+                break;
+            }
+        }
+        Some((invariants, decreases))
+    }
+
+    fn parse_while_stmt(&mut self) -> Option<Stmt> {
+        let start = self.advance().span; // "while"
+        let condition = self.parse_expr()?;
+        let (invariants, decreases) = self.parse_loop_clauses()?;
+        let body = self.parse_block()?;
+        let span = start.merge(&body.span);
+        Some(Stmt {
+            kind: StmtKind::While {
+                condition,
+                invariants,
+                decreases,
+                body,
+            },
+            span,
+        })
+    }
+
+    fn parse_for_stmt(&mut self) -> Option<Stmt> {
+        let start_tok = self.advance().span; // "for"
+        let (binding, _) = self.expect_ident("una variable de iteración")?;
+        self.expect(&TokenKind::In, "'in'")?;
+        let range_expr = self.parse_expr()?;
+        let ExprKind::Range { start, end } = range_expr.kind else {
+            self.emit_error(
+                "E2001",
+                range_expr.span,
+                "Se esperaba un rango '<inicio>..<fin>' en el bucle 'for'",
+            );
+            return None;
+        };
+        let (invariants, decreases) = self.parse_loop_clauses()?;
+        let body = self.parse_block()?;
+        let span = start_tok.merge(&body.span);
+        Some(Stmt {
+            kind: StmtKind::For {
+                binding,
+                start: *start,
+                end: *end,
+                invariants,
+                decreases,
+                body,
+            },
+            span,
+        })
     }
 
     fn parse_let_stmt(&mut self) -> Option<Stmt> {
@@ -785,11 +874,14 @@ impl Parser {
 
         if let Some(op) = assign_op {
             self.advance();
-            if !matches!(lhs.kind, ExprKind::Ident(_) | ExprKind::FieldAccess { .. }) {
+            if !matches!(
+                lhs.kind,
+                ExprKind::Ident(_) | ExprKind::FieldAccess { .. } | ExprKind::Index { .. }
+            ) {
                 self.emit_error(
                     "E2004",
                     lhs.span.clone(),
-                    "El destino de la asignación debe ser un identificador o un acceso a campo",
+                    "El destino de la asignación debe ser un identificador, un acceso a campo o una indexación",
                 );
             }
             let value = self.parse_expr()?;
@@ -866,7 +958,42 @@ impl Parser {
                     };
                     continue;
                 }
+                TokenKind::LBracket => {
+                    if 17 < min_bp {
+                        break;
+                    }
+                    self.advance(); // '['
+                    let index = self.parse_expr()?;
+                    let end = self.expect(&TokenKind::RBracket, "']'")?.span;
+                    let span = lhs.span.merge(&end);
+                    lhs = Expr {
+                        kind: ExprKind::Index {
+                            object: Box::new(lhs),
+                            index: Box::new(index),
+                        },
+                        span,
+                    };
+                    continue;
+                }
                 _ => {}
+            }
+
+            if self.check(&TokenKind::DotDot) {
+                let (l_bp, r_bp) = (2u8, 3u8);
+                if l_bp < min_bp {
+                    break;
+                }
+                self.advance();
+                let rhs = self.parse_expr_bp(r_bp)?;
+                let span = lhs.span.merge(&rhs.span);
+                lhs = Expr {
+                    kind: ExprKind::Range {
+                        start: Box::new(lhs),
+                        end: Box::new(rhs),
+                    },
+                    span,
+                };
+                continue;
             }
 
             // Operadores binarios infijos
@@ -948,6 +1075,21 @@ impl Parser {
                 let end = self.expect(&TokenKind::RParen, "')'")?.span;
                 Some(Expr {
                     kind: inner.kind,
+                    span: tok.span.merge(&end),
+                })
+            }
+            TokenKind::LBracket => {
+                self.advance();
+                let mut elems = Vec::new();
+                while !self.check(&TokenKind::RBracket) && !self.is_eof() {
+                    elems.push(self.parse_expr()?);
+                    if self.match_kind(&TokenKind::Comma).is_none() {
+                        break;
+                    }
+                }
+                let end = self.expect(&TokenKind::RBracket, "']'")?.span;
+                Some(Expr {
+                    kind: ExprKind::ArrayLit(elems),
                     span: tok.span.merge(&end),
                 })
             }

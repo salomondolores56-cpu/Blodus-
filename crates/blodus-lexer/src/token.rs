@@ -44,6 +44,7 @@ pub enum TokenKind {
     If,
     Else,
     Parallel,
+    While,
     For,
     In,
     Return,
@@ -63,6 +64,7 @@ pub enum TokenKind {
     FatArrow,   // =>
     Arrow,      // ->
     ColonColon, // ::
+    DotDot,     // ..
     AndAnd,     // &&
     OrOr,       // ||
     EqEq,       // ==

@@ -526,3 +526,147 @@ fn emits_structured_json_diagnostic_with_qualified_node_id() {
     );
     assert!(json.contains("\"message\":"), "json: {json}");
 }
+
+#[test]
+fn parses_while_and_for_loops_with_invariants_and_decreases() {
+    let src = r#"
+        fn contar(n: i64) -> i64
+            uses(none)
+            requires n >= 0
+        {
+            let mut i = 0;
+            let mut acc = 0;
+            while i < n
+                invariant i >= 0
+                invariant i <= n
+                decreases n - i
+            {
+                acc += i;
+                i += 1;
+            }
+            for k in 0..n + 1
+                invariant k >= 0
+                decreases n + 1 - k
+            {
+                acc += k;
+            }
+            return acc;
+        }
+    "#;
+    let res = parse("loops.bld", src);
+    assert!(res.is_ok(), "diagnósticos: {:?}", res.diagnostics);
+    let Item::Fn(f) = &res.program.items[0] else {
+        panic!("se esperaba Fn");
+    };
+    assert!(matches!(
+        &f.body.stmts[2].kind,
+        StmtKind::While {
+            invariants,
+            decreases: Some(_),
+            ..
+        } if invariants.len() == 2
+    ));
+    assert!(matches!(
+        &f.body.stmts[3].kind,
+        StmtKind::For {
+            binding,
+            end: Expr {
+                kind: ExprKind::Binary { op: BinaryOp::Add, .. },
+                ..
+            },
+            invariants,
+            decreases: Some(_),
+            ..
+        } if binding == "k" && invariants.len() == 1
+    ));
+}
+
+#[test]
+fn parses_slice_types_array_literals_indexing_and_quantified_ranges() {
+    let src = r#"
+        fn buscar(arr: read [i64], out: write [i64], target: i64) -> i64
+            uses(none)
+            ensures forall k in 0..len(arr) => arr[k] >= 0
+        {
+            let local: [i64] = [10, 20, 30];
+            let empty = [];
+            out[0] = local[1] + arr[0];
+            out[0] += 1;
+            return out[0];
+        }
+    "#;
+    let res = parse("arrays.bld", src);
+    assert!(res.is_ok(), "diagnósticos: {:?}", res.diagnostics);
+    let Item::Fn(f) = &res.program.items[0] else {
+        panic!("se esperaba Fn");
+    };
+    assert_eq!(f.params[0].ty.access, Some(AccessMode::Read));
+    assert_eq!(f.params[0].ty.name, "[i64]");
+    assert_eq!(
+        f.params[0].ty.slice_elem().map(|e| e.name.as_str()),
+        Some("i64")
+    );
+    assert_eq!(f.params[1].ty.access, Some(AccessMode::Write));
+    assert_eq!(f.params[1].ty.name, "[i64]");
+
+    assert!(matches!(
+        &f.contracts[0].expr.kind,
+        ExprKind::Quantifier {
+            kind: QuantifierKind::ForAll,
+            domain: d,
+            ..
+        } if matches!(d.kind, ExprKind::Range { .. })
+    ));
+
+    assert!(matches!(
+        &f.body.stmts[0].kind,
+        StmtKind::Let {
+            ty: Some(t),
+            value: Expr { kind: ExprKind::ArrayLit(elems), .. },
+            ..
+        } if t.name == "[i64]" && elems.len() == 3
+    ));
+    assert!(matches!(
+        &f.body.stmts[1].kind,
+        StmtKind::Let {
+            value: Expr { kind: ExprKind::ArrayLit(elems), .. },
+            ..
+        } if elems.is_empty()
+    ));
+    assert!(matches!(
+        &f.body.stmts[2].kind,
+        StmtKind::Assign {
+            target: Expr {
+                kind: ExprKind::Index { .. },
+                ..
+            },
+            op: AssignOp::Assign,
+            ..
+        }
+    ));
+}
+
+#[test]
+fn reports_duplicate_decreases_and_non_range_for() {
+    let dup_dec = r#"
+        fn bad(n: i64) uses(none) {
+            while n > 0 decreases n decreases n - 1 {
+                return;
+            }
+        }
+    "#;
+    let res_dup = parse("dup_dec.bld", dup_dec);
+    assert!(!res_dup.is_ok());
+    assert!(res_dup.diagnostics.iter().any(|d| d.code == "E2001"));
+
+    let bad_for = r#"
+        fn bad_for(arr: [i64]) uses(none) {
+            for x in arr {
+                return;
+            }
+        }
+    "#;
+    let res_for = parse("bad_for.bld", bad_for);
+    assert!(!res_for.is_ok());
+    assert!(res_for.diagnostics.iter().any(|d| d.code == "E2001"));
+}

@@ -3,7 +3,7 @@ use std::collections::BTreeMap;
 use std::rc::Rc;
 
 use blodus_ast::{CounterexampleValue, DiagnosticStatus};
-use blodus_hir::{lower_and_check, HirModule, NodeId};
+use blodus_hir::{lower_and_check, lower_program, HirModule, NodeId};
 use blodus_parser::parse;
 use blodus_smg::SemanticGraph;
 
@@ -11,8 +11,8 @@ use crate::rational::Rational;
 use crate::solver::{
     parse_z3_response, BuiltinSolver, SatResult, SmtBackend, SmtQuery, Z3ProcessSolver,
 };
-use crate::term::{ArithOp, CmpOp, Sort, Term, Value};
-use crate::{NodeStatus, Verifier, CRATE_NAME};
+use crate::term::{ArithOp, CmpOp, QuantifierKind, Sort, Term, Value};
+use crate::{NodeStatus, Verifier, CRATE_NAME, VERIFIER_VERSION};
 
 fn build_hir(file: &str, src: &str) -> HirModule {
     let parsed = parse(file, src);
@@ -487,4 +487,628 @@ fn optional_z3_cross_check() {
         Verifier::new(Box::new(z3)).verify_function(&hir, &NodeId::from("dec"));
     assert_eq!(status, NodeStatus::Failed);
     assert!(diags.iter().any(|d| d.code == "E4001"), "diags: {diags:?}");
+}
+
+#[test]
+fn verifier_version_is_rattle_wp_2() {
+    assert_eq!(VERIFIER_VERSION, "rattle-wp-2");
+}
+
+#[test]
+fn valid_while_counter_with_invariant_and_decreases() {
+    let src = r#"
+        fn count_to(n: i64) -> i64
+            uses(none)
+            requires n >= 0
+            ensures result == n
+        {
+            let mut i = 0;
+            while i < n
+                invariant 0 <= i && i <= n
+                decreases n - i
+            {
+                i = i + 1;
+            }
+            return i;
+        }
+    "#;
+    let hir = build_hir("count.bld", src);
+    let (status, _, diags) = builtin_verifier().verify_function(&hir, &NodeId::from("count_to"));
+    assert_eq!(status, NodeStatus::Verified, "diags: {diags:?}");
+    assert!(diags.is_empty(), "diags: {diags:?}");
+}
+
+#[test]
+fn valid_accumulated_sum_while_and_for() {
+    let src = r#"
+        fn sum_while(n: i64) -> i64
+            uses(none)
+            requires n >= 0 && n <= 1000
+            ensures result >= 0
+        {
+            let mut i = 0;
+            let mut acc = 0;
+            while i < n
+                invariant 0 <= i && i <= n
+                invariant acc >= 0 && acc <= i * 1000
+                decreases n - i
+            {
+                acc += i;
+                i += 1;
+            }
+            return acc;
+        }
+
+        fn sum_for(n: i64) -> i128
+            uses(none)
+            requires n >= 0
+            ensures result >= n
+        {
+            let mut acc = n;
+            for i in 0..n
+                invariant acc >= n
+            {
+                acc += i;
+            }
+            return acc;
+        }
+
+        fn sum_array(arr: read [i64]) -> i64
+            uses(none)
+            requires len(arr) <= 1000
+            requires forall k in 0..len(arr) => arr[k] >= 0 && arr[k] <= 1000
+            ensures result >= 0
+        {
+            let mut acc = 0;
+            for i in 0..len(arr)
+                invariant acc >= 0 && acc <= i * 1000
+            {
+                acc += arr[i];
+            }
+            return acc;
+        }
+    "#;
+    let hir = build_hir("sum.bld", src);
+    for name in ["sum_while", "sum_for", "sum_array"] {
+        let (status, _, diags) = builtin_verifier().verify_function(&hir, &NodeId::from(name));
+        assert_eq!(status, NodeStatus::Verified, "{name}: {diags:?}");
+        assert!(diags.is_empty(), "{name}: {diags:?}");
+    }
+}
+
+#[test]
+fn valid_array_search_find_first_and_contains_with_forall_and_exists() {
+    let src = r#"
+        fn find_first(arr: read [i64], target: i64) -> i64
+            uses(none)
+            ensures result == -1 || (0 <= result && result < len(arr) && arr[result] == target)
+            ensures result == -1 ==> forall k in 0..len(arr) => arr[k] != target
+        {
+            let mut i = 0;
+            while i < len(arr)
+                invariant 0 <= i && i <= len(arr)
+                invariant forall k in 0..i => arr[k] != target
+                decreases len(arr) - i
+            {
+                if arr[i] == target {
+                    return i;
+                }
+                i += 1;
+            }
+            return -1;
+        }
+
+        fn contains(arr: read [i64], target: i64) -> bool
+            uses(none)
+            ensures result == (exists k in 0..len(arr) => arr[k] == target)
+        {
+            for i in 0..len(arr)
+                invariant forall k in 0..i => arr[k] != target
+            {
+                if arr[i] == target {
+                    return true;
+                }
+            }
+            return false;
+        }
+    "#;
+    let hir = build_hir("search.bld", src);
+    for name in ["find_first", "contains"] {
+        let (status, _, diags) = builtin_verifier().verify_function(&hir, &NodeId::from(name));
+        assert_eq!(status, NodeStatus::Verified, "{name}: {diags:?}");
+        assert!(diags.is_empty(), "{name}: {diags:?}");
+    }
+}
+
+#[test]
+fn valid_array_literal_mutation_and_short_circuit_bounds() {
+    let src = r#"
+        fn lit_sum() -> i64
+            uses(none)
+            ensures result == 60
+        {
+            let a = [10, 20, 30];
+            return a[0] + a[1] + a[2];
+        }
+
+        fn write_elem(arr: write [i64], i: i64, v: i64) -> i64
+            uses(none)
+            requires 0 <= i && i < len(arr)
+            ensures result == v
+        {
+            arr[i] = v;
+            return arr[i];
+        }
+
+        fn guarded_or(arr: read [i64], i: i64) -> bool
+            uses(none)
+        {
+            return i < 0 || i >= len(arr) || arr[i] >= 0 || arr[i] < 0;
+        }
+    "#;
+    let hir = build_hir("arr_ops.bld", src);
+    for name in ["lit_sum", "write_elem", "guarded_or"] {
+        let (status, _, diags) = builtin_verifier().verify_function(&hir, &NodeId::from(name));
+        assert_eq!(status, NodeStatus::Verified, "{name}: {diags:?}");
+        assert!(diags.is_empty(), "{name}: {diags:?}");
+    }
+}
+
+#[test]
+fn false_invariant_at_entry_fails_with_invariant_initiation() {
+    let src = r#"
+        fn bad_init(n: i64) -> i64
+            uses(none)
+            requires n >= 0
+        {
+            let mut i = -1;
+            while i < n
+                invariant i >= 0
+                decreases n - i
+            {
+                i += 1;
+            }
+            return i;
+        }
+    "#;
+    let hir = build_hir("bad_init.bld", src);
+    let (status, _, diags) = builtin_verifier().verify_function(&hir, &NodeId::from("bad_init"));
+    assert_eq!(status, NodeStatus::Failed);
+    let d = diags
+        .iter()
+        .find(|d| d.code == "invariant_initiation")
+        .unwrap_or_else(|| panic!("se esperaba invariant_initiation, diags: {diags:?}"));
+    let json = d.to_json();
+    assert!(json.contains("\"code\":\"invariant_initiation\""), "{json}");
+    assert!(json.contains("\"kind\":\"invariant_initiation\""), "{json}");
+}
+
+#[test]
+fn broken_invariant_in_body_fails_with_invariant_preservation() {
+    let src = r#"
+        fn bad_pres(n: i64) -> i64
+            uses(none)
+            requires n >= 0
+        {
+            let mut i = 0;
+            while i < n
+                invariant i >= 0 && i <= n
+                decreases n - i
+            {
+                i += 2;
+            }
+            return i;
+        }
+    "#;
+    let hir = build_hir("bad_pres.bld", src);
+    let (status, _, diags) = builtin_verifier().verify_function(&hir, &NodeId::from("bad_pres"));
+    assert_eq!(status, NodeStatus::Failed);
+    let d = diags
+        .iter()
+        .find(|d| d.code == "invariant_preservation")
+        .unwrap_or_else(|| panic!("se esperaba invariant_preservation, diags: {diags:?}"));
+    let json = d.to_json();
+    assert!(
+        json.contains("\"code\":\"invariant_preservation\""),
+        "{json}"
+    );
+}
+
+#[test]
+fn non_decreasing_loop_fails_with_termination_codes() {
+    let src_nonneg = r#"
+        fn bad_nonneg(n: i64) -> i64
+            uses(none)
+        {
+            let mut i = 0;
+            while i < n
+                invariant i >= 0
+                decreases n - i - 10
+            {
+                i += 1;
+            }
+            return i;
+        }
+    "#;
+    let hir1 = build_hir("bad_nn.bld", src_nonneg);
+    let (s1, _, d1) = builtin_verifier().verify_function(&hir1, &NodeId::from("bad_nonneg"));
+    assert_eq!(s1, NodeStatus::Failed);
+    assert!(
+        d1.iter().any(|d| d.code == "termination_non_negative"),
+        "se esperaba termination_non_negative, diags: {d1:?}"
+    );
+
+    let src_dec = r#"
+        fn bad_dec(n: i64) -> i64
+            uses(none)
+            requires n >= 0
+        {
+            let mut i = 0;
+            while i < n
+                invariant 0 <= i && i <= n
+                decreases n - i
+            {
+                i = i;
+            }
+            return i;
+        }
+    "#;
+    let hir2 = build_hir("bad_dec.bld", src_dec);
+    let (s2, _, d2) = builtin_verifier().verify_function(&hir2, &NodeId::from("bad_dec"));
+    assert_eq!(s2, NodeStatus::Failed);
+    assert!(
+        d2.iter().any(|d| d.code == "termination_decrease"),
+        "se esperaba termination_decrease, diags: {d2:?}"
+    );
+}
+
+#[test]
+fn out_of_bounds_index_fails_with_bounds_check() {
+    let src = r#"
+        fn oob_loop(arr: read [i64]) -> i64
+            uses(none)
+        {
+            let mut i = 0;
+            let mut sum = 0;
+            while i <= len(arr)
+                invariant 0 <= i && i <= len(arr) + 1
+                decreases len(arr) + 1 - i
+            {
+                sum += arr[i];
+                i += 1;
+            }
+            return sum;
+        }
+    "#;
+    let hir = build_hir("oob.bld", src);
+    let (status, _, diags) = builtin_verifier().verify_function(&hir, &NodeId::from("oob_loop"));
+    assert_eq!(status, NodeStatus::Failed);
+    assert!(
+        diags.iter().any(|d| d.code == "bounds_check"),
+        "se esperaba bounds_check, diags: {diags:?}"
+    );
+}
+
+#[test]
+fn early_return_inside_loop_cannot_bypass_ensures() {
+    let src = r#"
+        fn bad_early(n: i64) -> i64
+            uses(none)
+            requires n >= 0
+            ensures result >= 10
+        {
+            for i in 0..n {
+                if i == 0 {
+                    return 5;
+                }
+            }
+            return 10;
+        }
+    "#;
+    let hir = build_hir("early.bld", src);
+    let (status, _, diags) = builtin_verifier().verify_function(&hir, &NodeId::from("bad_early"));
+    assert_eq!(status, NodeStatus::Failed);
+    let d = diags
+        .iter()
+        .find(|d| d.code == "E4001")
+        .unwrap_or_else(|| panic!("se esperaba E4001, diags: {diags:?}"));
+    assert_eq!(d.kind.as_deref(), Some("postcondition"));
+    assert!(d.message.contains("postcondition"));
+}
+
+#[test]
+fn resolve_callee_shadows_builtin_abs() {
+    let src = r#"
+        fn abs(x: i64) -> i64
+            uses(none)
+            ensures result == x + 100
+        {
+            return x + 100;
+        }
+
+        fn caller(y: i64) -> i64
+            uses(none)
+            requires y == 1
+            ensures result == 101
+        {
+            return abs(y);
+        }
+    "#;
+    let hir = build_hir("shadow.bld", src);
+    let (status, _, diags) = builtin_verifier().verify_function(&hir, &NodeId::from("caller"));
+    assert_eq!(status, NodeStatus::Verified, "diags: {diags:?}");
+}
+
+#[test]
+fn smtlib2_emits_arrays_and_quantifiers_and_parses_z3_array_model() {
+    let mut sorts = BTreeMap::new();
+    sorts.insert("arr".to_string(), Sort::Array(Box::new(Sort::Int)));
+
+    let q_forall = Term::Quantifier {
+        kind: QuantifierKind::ForAll,
+        var: "k".to_string(),
+        start: Box::new(Term::Int(0)),
+        end: Box::new(Term::ArrayLen(Box::new(Term::Var("arr".to_string())))),
+        body: Box::new(Term::cmp(
+            CmpOp::Ge,
+            Term::Select(
+                Box::new(Term::Var("arr".to_string())),
+                Box::new(Term::Var("k".to_string())),
+            ),
+            Term::Int(0),
+        )),
+    };
+    let query = SmtQuery::new(sorts.clone(), q_forall);
+    let smt = query.to_smtlib2();
+    assert!(
+        smt.contains("(declare-const |arr| (Array Int Int))"),
+        "{smt}"
+    );
+    assert!(smt.contains("(declare-const |arr.len| Int)"), "{smt}");
+    assert!(smt.contains("(forall ((|k| Int)) (=> (and (<= 0 |k|) (< |k| |arr.len|)) (>= (select |arr| |k|) 0)))"), "{smt}");
+
+    let q_exists = Term::Quantifier {
+        kind: QuantifierKind::Exists,
+        var: "k".to_string(),
+        start: Box::new(Term::Int(0)),
+        end: Box::new(Term::Int(5)),
+        body: Box::new(Term::eq(
+            Term::Select(
+                Box::new(Term::Store(
+                    Box::new(Term::Var("arr".to_string())),
+                    Box::new(Term::Int(1)),
+                    Box::new(Term::Int(42)),
+                )),
+                Box::new(Term::Var("k".to_string())),
+            ),
+            Term::Int(42),
+        )),
+    };
+    let smt_ex = q_exists.to_smtlib(&sorts);
+    assert!(smt_ex.contains("(exists ((|k| Int)) (and (<= 0 |k|) (< |k| 5) (= (select (store |arr| 1 42) |k|) 42)))"), "{smt_ex}");
+
+    let parsed = parse_z3_response(
+        "sat\n((|arr| (store ((as const (Array Int Int)) 0) 1 42))\n (|arr.len| 3))",
+        &sorts,
+    );
+    match parsed {
+        SatResult::Sat(model) => {
+            assert_eq!(model.get("arr.len"), Some(&Value::Int(3)));
+            assert_eq!(model.get("arr@1"), Some(&Value::Int(42)));
+        }
+        other => panic!("se esperaba Sat, se obtuvo {other:?}"),
+    }
+}
+
+#[test]
+fn valid_loop_array_mutation_with_forall_invariant_and_read_over_write() {
+    let src = r#"
+        fn zero_all(arr: write [i64])
+            uses(none)
+            ensures forall k in 0..len(arr) => arr[k] == 0
+        {
+            for i in 0..len(arr)
+                invariant forall k in 0..i => arr[k] == 0
+            {
+                arr[i] = 0;
+            }
+        }
+    "#;
+    let hir = build_hir("zero_all.bld", src);
+    let (status, _, diags) = builtin_verifier().verify_function(&hir, &NodeId::from("zero_all"));
+    assert_eq!(status, NodeStatus::Verified, "diags: {diags:?}");
+    assert!(diags.is_empty(), "diags: {diags:?}");
+}
+
+#[test]
+fn w4004_only_emitted_for_fn_level_invariant_or_decreases() {
+    let src = r#"
+        fn fn_level(x: i64) -> i64
+            uses(none)
+            invariant x >= 0
+            decreases x
+        {
+            return x;
+        }
+    "#;
+    let hir = build_hir("w4004.bld", src);
+    let (status, _, diags) = builtin_verifier().verify_function(&hir, &NodeId::from("fn_level"));
+    assert_eq!(status, NodeStatus::Verified);
+    assert_eq!(
+        diags.iter().filter(|d| d.code == "W4004").count(),
+        2,
+        "diags: {diags:?}"
+    );
+}
+
+#[test]
+fn slice_element_refinement_and_bounded_quantifier_expansion() {
+    let src = r#"
+        type Pos = i64 where self > 0;
+        fn first_pos(arr: read [Pos]) -> i64
+            uses(none)
+            requires len(arr) > 0
+            ensures result > 0
+        {
+            return arr[0];
+        }
+
+        fn lit_forall() -> bool
+            uses(none)
+            ensures result
+        {
+            let a = [1, 2, 3];
+            return forall k in 0..3 => a[k] > 0;
+        }
+    "#;
+    let hir = build_hir("elem_ref.bld", src);
+    for name in ["first_pos", "lit_forall"] {
+        let (status, _, diags) = builtin_verifier().verify_function(&hir, &NodeId::from(name));
+        assert_eq!(status, NodeStatus::Verified, "{name}: {diags:?}");
+        assert!(diags.is_empty(), "{name}: {diags:?}");
+    }
+}
+
+#[test]
+fn array_lit_in_contracts_and_body_do_not_collide() {
+    let bad_src = r#"
+        fn bad_lit(n: i64) -> i64
+            uses(none)
+            requires n >= 0 && len([1, 2]) == 2
+            ensures result == 99
+        {
+            let mut i = 0;
+            while i < n
+                invariant 0 <= i && i <= n
+                decreases n - i
+            {
+                let tmp = [10, 20, 30];
+                i += 1;
+            }
+            let b = [10, 20, 30];
+            return b[0];
+        }
+    "#;
+    let hir_bad = build_hir("lit_bad.bld", bad_src);
+    let (status_bad, _, diags_bad) =
+        builtin_verifier().verify_function(&hir_bad, &NodeId::from("bad_lit"));
+    assert_eq!(status_bad, NodeStatus::Failed, "diags: {diags_bad:?}");
+    assert!(
+        !diags_bad.iter().any(|d| d.code == "W4007"),
+        "no debe volverse vacuo: {diags_bad:?}"
+    );
+    assert!(
+        diags_bad.iter().any(|d| d.code == "E4001"),
+        "debe fallar E4001: {diags_bad:?}"
+    );
+
+    let ok_src = r#"
+        fn ok_lit() -> i64
+            uses(none)
+            requires len([1, 2]) == 2
+            ensures len([4, 5]) == 2 && result == 30
+        {
+            let b = [10, 20, 30];
+            return b[2];
+        }
+    "#;
+    let hir_ok = build_hir("lit_ok.bld", ok_src);
+    let (status_ok, _, diags_ok) =
+        builtin_verifier().verify_function(&hir_ok, &NodeId::from("ok_lit"));
+    assert_eq!(status_ok, NodeStatus::Verified, "diags: {diags_ok:?}");
+    assert!(diags_ok.is_empty(), "diags: {diags_ok:?}");
+}
+
+#[test]
+fn loop_mutated_refined_or_narrow_local_does_not_reassume_unproven_bounds() {
+    let src = r#"
+        type Pos = i64 where self > 0;
+
+        fn bad_pos(n: i64) -> i64
+            uses(none)
+            requires n >= 0
+            ensures result > 0
+        {
+            let mut x: Pos = 1;
+            let mut i = 0;
+            while i < n
+                invariant 0 <= i && i <= n
+                decreases n - i
+            {
+                x = -99;
+                i += 1;
+            }
+            return x;
+        }
+
+        fn bad_u8(n: i64) -> i64
+            uses(none)
+            requires n >= 0
+            ensures result >= 0 && result <= 255
+        {
+            let mut x: u8 = 0;
+            let mut i = 0;
+            while i < n
+                invariant 0 <= i && i <= n
+                decreases n - i
+            {
+                x = -99;
+                i += 1;
+            }
+            return x;
+        }
+
+        fn bad_dead_branch(n: i64) -> i64
+            uses(none)
+            requires n >= 0
+            ensures result > 0
+        {
+            let mut x: Pos = -99;
+            let mut i = 0;
+            while i < n
+                invariant 0 <= i && i <= n
+                decreases n - i
+            {
+                if false {
+                    x = 1;
+                }
+                i += 1;
+            }
+            return x;
+        }
+    "#;
+    let hir = build_hir("havoc_soundness.bld", src);
+    for name in ["bad_pos", "bad_u8", "bad_dead_branch"] {
+        let (status, _, diags) = builtin_verifier().verify_function(&hir, &NodeId::from(name));
+        assert_eq!(status, NodeStatus::Failed, "{name}: {diags:?}");
+        assert!(
+            diags.iter().any(|d| d.code == "E4001"),
+            "{name}: se esperaba E4001, diags: {diags:?}"
+        );
+    }
+}
+
+#[test]
+fn mutated_for_binding_in_raw_hir_fails_verification() {
+    let src = r#"
+        fn mutate_for_var(n: i64) -> i64
+            uses(none)
+            requires n >= 1
+        {
+            for i in 0..n {
+                i = -5;
+            }
+            return 0;
+        }
+    "#;
+    let parsed = parse("raw_for.bld", src);
+    assert!(parsed.is_ok(), "parse: {:?}", parsed.diagnostics);
+    let raw_hir = lower_program(&parsed.program).module;
+    let (status, _, diags) =
+        builtin_verifier().verify_function(&raw_hir, &NodeId::from("mutate_for_var"));
+    assert_eq!(status, NodeStatus::Failed, "diags: {diags:?}");
+    assert!(
+        diags.iter().any(|d| d.code == "invariant_preservation"),
+        "se esperaba invariant_preservation, diags: {diags:?}"
+    );
 }

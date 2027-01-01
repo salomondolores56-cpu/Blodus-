@@ -43,7 +43,7 @@ jobs:
         shell: bash
         run: |
           if [ "${{ matrix.ext }}" = "zip" ]; then
-            powershell -Command "Compress-Archive -Path 'target/release/${{ matrix.bin_name }}' -DestinationPath '${{ matrix.asset_name }}.zip'"
+            powershell -Command "Compress-Archive -Force -Path 'target/release/${{ matrix.bin_name }}' -DestinationPath '${{ matrix.asset_name }}.zip'"
           else
             tar -czf "${{ matrix.asset_name }}.tar.gz" -C target/release "${{ matrix.bin_name }}"
           fi

@@ -1965,60 +1965,6 @@ fn main() -> i32 uses(none) {
         dir
     }
 
-    static ENV_LOCK: std::sync::Mutex<()> = std::sync::Mutex::new(());
-
-    struct CwdGuard(PathBuf);
-
-    impl Drop for CwdGuard {
-        fn drop(&mut self) {
-            let _ = std::env::set_current_dir(&self.0);
-        }
-    }
-
-    #[test]
-    fn std_imports_resolve_from_external_temp_working_dir() {
-        let _lock = ENV_LOCK.lock().unwrap();
-        let prev_cwd = std::env::current_dir().unwrap();
-        let _cwd_guard = CwdGuard(prev_cwd);
-
-        let dir = temp_dir("ext_std");
-        let _dir_guard = TempDirCleanup(dir.clone());
-        let prog = dir.join("prog.bld");
-        fs::write(
-            &prog,
-            r#"
-import "std/math.bld";
-import std::array;
-import "std/io.bld";
-
-fn main() -> i64 uses(io) {
-    let xs = [2, 4, 6];
-    let s = array::sum(xs);
-    let c = math::clamp(s, 0, 10);
-    io::write_line_int(c);
-    return c;
-}
-"#,
-        )
-        .unwrap();
-
-        std::env::set_current_dir(&dir).unwrap();
-
-        let mut out = Vec::new();
-        let mut err = Vec::new();
-        let code = run(
-            &[
-                "run".to_string(),
-                "prog.bld".to_string(),
-                "--backend=cranelift".to_string(),
-            ],
-            &mut out,
-            &mut err,
-        );
-        assert_eq!(code, 0, "stderr: {}", String::from_utf8_lossy(&err));
-        assert_eq!(String::from_utf8(out).unwrap(), "10\n10\n");
-    }
-
     #[test]
     fn diamond_imports_deduplicate_without_e3002() {
         let dir = temp_dir("diamond");

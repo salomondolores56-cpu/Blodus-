@@ -47,11 +47,11 @@ dependencies = [
 
 [[package]]
 name = "blodus-ast"
-version = "0.1.0"
+version = "0.2.0"
 
 [[package]]
 name = "blodus-cli"
-version = "0.1.0"
+version = "0.2.0"
 dependencies = [
  "blodus-ast",
  "blodus-codegen-cranelift",
@@ -64,7 +64,7 @@ dependencies = [
 
 [[package]]
 name = "blodus-codegen-cranelift"
-version = "0.1.0"
+version = "0.2.0"
 dependencies = [
  "blodus-ast",
  "blodus-codegen-rust",
@@ -81,7 +81,7 @@ dependencies = [
 
 [[package]]
 name = "blodus-codegen-rust"
-version = "0.1.0"
+version = "0.2.0"
 dependencies = [
  "blodus-ast",
  "blodus-hir",
@@ -92,7 +92,7 @@ dependencies = [
 
 [[package]]
 name = "blodus-hir"
-version = "0.1.0"
+version = "0.2.0"
 dependencies = [
  "blodus-ast",
  "blodus-parser",
@@ -100,14 +100,14 @@ dependencies = [
 
 [[package]]
 name = "blodus-lexer"
-version = "0.1.0"
+version = "0.2.0"
 dependencies = [
  "blodus-ast",
 ]
 
 [[package]]
 name = "blodus-pal"
-version = "0.1.0"
+version = "0.2.0"
 dependencies = [
  "cc",
  "libc",
@@ -115,7 +115,7 @@ dependencies = [
 
 [[package]]
 name = "blodus-parser"
-version = "0.1.0"
+version = "0.2.0"
 dependencies = [
  "blodus-ast",
  "blodus-lexer",
@@ -123,14 +123,14 @@ dependencies = [
 
 [[package]]
 name = "blodus-runtime"
-version = "0.1.0"
+version = "0.2.0"
 dependencies = [
  "blodus-pal",
 ]
 
 [[package]]
 name = "blodus-smg"
-version = "0.1.0"
+version = "0.2.0"
 dependencies = [
  "blake3",
  "blodus-ast",
@@ -141,7 +141,7 @@ dependencies = [
 
 [[package]]
 name = "blodus-verifier"
-version = "0.1.0"
+version = "0.2.0"
 dependencies = [
  "blake3",
  "blodus-ast",

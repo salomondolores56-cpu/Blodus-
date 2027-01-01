@@ -1146,7 +1146,7 @@ fn objetivo(x: i32) -> i32 uses(none) requires x > 0 {
 
     #[test]
     fn formats_version_banner() {
-        assert_eq!(version_banner(), "blodusc 0.1.0");
+        assert_eq!(version_banner(), "blodusc 0.2.0");
     }
 
     #[test]

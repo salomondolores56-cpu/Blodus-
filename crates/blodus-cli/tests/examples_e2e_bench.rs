@@ -386,3 +386,231 @@ fn hello_verified_cranelift_matches_rust_backend() {
     );
     assert_eq!(String::from_utf8_lossy(&exe_out.stdout).trim(), "42");
 }
+
+fn std_dir() -> PathBuf {
+    Path::new(env!("CARGO_MANIFEST_DIR"))
+        .join("..")
+        .join("..")
+        .join("std")
+}
+
+fn normalize_newlines(s: &str) -> String {
+    s.replace("\r\n", "\n")
+}
+
+fn bench_backend_pair(file_name: &str, expected_trimmed: &str) {
+    let dir = TempDirGuard::new(&format!("bench_{file_name}"));
+    let bld = examples_dir().join(file_name);
+    let bld_str = bld.to_str().expect("utf-8 bld path");
+
+    // 1. Cranelift JIT (`blodusc run --backend=cranelift`)
+    let cl_jit_start = Instant::now();
+    let cl_jit = Command::new(blodusc_bin())
+        .args(["run", bld_str, "--backend=cranelift"])
+        .output()
+        .expect("run cranelift jit");
+    let cl_jit_ms = cl_jit_start.elapsed().as_secs_f64() * 1000.0;
+    assert!(
+        cl_jit.status.success(),
+        "{file_name} cranelift jit failed: stderr={}",
+        String::from_utf8_lossy(&cl_jit.stderr)
+    );
+    let cl_jit_out = normalize_newlines(&String::from_utf8_lossy(&cl_jit.stdout))
+        .trim()
+        .to_string();
+    assert_eq!(cl_jit_out, expected_trimmed);
+
+    // 2. Cranelift AOT (`blodusc build --backend=cranelift` + native exe)
+    let cl_exe = dir
+        .path()
+        .join(format!("cl_aot{}", std::env::consts::EXE_SUFFIX));
+    let cl_aot_build_start = Instant::now();
+    let cl_aot_build = Command::new(blodusc_bin())
+        .args([
+            "build",
+            bld_str,
+            "--backend=cranelift",
+            "-o",
+            cl_exe.to_str().expect("utf-8 exe path"),
+        ])
+        .output()
+        .expect("build cranelift aot");
+    let cl_aot_build_ms = cl_aot_build_start.elapsed().as_secs_f64() * 1000.0;
+    assert!(
+        cl_aot_build.status.success(),
+        "{file_name} cranelift aot build failed: stderr={}",
+        String::from_utf8_lossy(&cl_aot_build.stderr)
+    );
+    let cl_aot_run_start = Instant::now();
+    let cl_aot_run = Command::new(&cl_exe)
+        .output()
+        .expect("exec cranelift aot exe");
+    let cl_aot_run_ms = cl_aot_run_start.elapsed().as_secs_f64() * 1000.0;
+    assert!(cl_aot_run.status.success());
+    let cl_aot_out = normalize_newlines(&String::from_utf8_lossy(&cl_aot_run.stdout))
+        .trim()
+        .to_string();
+    assert_eq!(cl_aot_out, expected_trimmed);
+
+    // 3. Rust run (`blodusc run --backend=rust`)
+    let rs_run_start = Instant::now();
+    let rs_run = Command::new(blodusc_bin())
+        .args(["run", bld_str, "--backend=rust"])
+        .output()
+        .expect("run rust backend");
+    let rs_run_ms = rs_run_start.elapsed().as_secs_f64() * 1000.0;
+    assert!(
+        rs_run.status.success(),
+        "{file_name} rust run failed: stderr={}",
+        String::from_utf8_lossy(&rs_run.stderr)
+    );
+    let rs_run_out = normalize_newlines(&String::from_utf8_lossy(&rs_run.stdout))
+        .trim()
+        .to_string();
+    assert_eq!(rs_run_out, expected_trimmed);
+
+    // 4. Rust AOT build + run (`blodusc build --backend=rust` + native exe)
+    let rs_exe = dir
+        .path()
+        .join(format!("rs_aot{}", std::env::consts::EXE_SUFFIX));
+    let rs_build_start = Instant::now();
+    let rs_build = Command::new(blodusc_bin())
+        .args([
+            "build",
+            bld_str,
+            "--backend=rust",
+            "-o",
+            rs_exe.to_str().expect("utf-8 exe path"),
+        ])
+        .output()
+        .expect("build rust backend");
+    let rs_build_ms = rs_build_start.elapsed().as_secs_f64() * 1000.0;
+    assert!(
+        rs_build.status.success(),
+        "{file_name} rust build failed: stderr={}",
+        String::from_utf8_lossy(&rs_build.stderr)
+    );
+    let rs_exec_start = Instant::now();
+    let rs_exec = Command::new(&rs_exe).output().expect("exec rust exe");
+    let rs_exec_ms = rs_exec_start.elapsed().as_secs_f64() * 1000.0;
+    assert!(rs_exec.status.success());
+    let rs_exec_out = normalize_newlines(&String::from_utf8_lossy(&rs_exec.stdout))
+        .trim()
+        .to_string();
+    assert_eq!(rs_exec_out, expected_trimmed);
+
+    let jit_speedup = rs_run_ms / cl_jit_ms.max(0.001);
+    let aot_build_speedup = rs_build_ms / cl_aot_build_ms.max(0.001);
+    println!(
+        "[BENCH] {file_name} compile+run: cranelift_jit={cl_jit_ms:.2} ms vs rust_run={rs_run_ms:.2} ms (speedup={jit_speedup:.2}x) | cranelift_aot_build={cl_aot_build_ms:.2} ms (exec={cl_aot_run_ms:.2} ms) vs rust_build={rs_build_ms:.2} ms (exec={rs_exec_ms:.2} ms) (aot_build_speedup={aot_build_speedup:.2}x)"
+    );
+}
+
+#[test]
+fn cranelift_vs_rust_compile_and_run_bench() {
+    bench_backend_pair("hello_verified.bld", "42");
+    bench_backend_pair("verified_loop_sum.bld", "125");
+    bench_backend_pair(
+        "stdlib_showcase.bld",
+        "Blodus v0.2.0 stdlib showcase\nsummary=212\n212",
+    );
+}
+
+#[test]
+fn loop_invariants_smg_cache_verify_bench() {
+    for (file_name, expected_nodes) in [
+        ("verified_loop_sum.bld", 4usize),
+        ("verified_array_search.bld", 5usize),
+    ] {
+        let dir = TempDirGuard::new(&format!("loop_cache_{file_name}"));
+        let bld = examples_dir().join(file_name);
+        let cache_db = dir.path().join("verify.redb");
+        let cache_flag = format!("--cache={}", cache_db.to_string_lossy());
+
+        let cold_start = Instant::now();
+        let cold_out = Command::new(blodusc_bin())
+            .args([
+                "verify",
+                bld.to_str().expect("utf-8 bld path"),
+                "--format=json",
+                &cache_flag,
+            ])
+            .output()
+            .expect("cold verify");
+        let cold_ms = cold_start.elapsed().as_secs_f64() * 1000.0;
+        assert!(
+            cold_out.status.success(),
+            "{file_name} cold verify failed: stderr={}",
+            String::from_utf8_lossy(&cold_out.stderr)
+        );
+        let cold_json = String::from_utf8_lossy(&cold_out.stdout);
+        let cold_verified = extract_json_usize(&cold_json, "verified").expect("cold verified");
+        let cold_cached = extract_json_usize(&cold_json, "cached").expect("cold cached");
+        assert_eq!(cold_verified, expected_nodes);
+        assert_eq!(cold_cached, 0);
+
+        let warm_start = Instant::now();
+        let warm_out = Command::new(blodusc_bin())
+            .args([
+                "verify",
+                bld.to_str().expect("utf-8 bld path"),
+                "--format=json",
+                &cache_flag,
+            ])
+            .output()
+            .expect("warm verify");
+        let warm_ms = warm_start.elapsed().as_secs_f64() * 1000.0;
+        assert!(
+            warm_out.status.success(),
+            "{file_name} warm verify failed: stderr={}",
+            String::from_utf8_lossy(&warm_out.stderr)
+        );
+        let warm_json = String::from_utf8_lossy(&warm_out.stdout);
+        let warm_verified = extract_json_usize(&warm_json, "verified").expect("warm verified");
+        let warm_cached = extract_json_usize(&warm_json, "cached").expect("warm cached");
+        assert_eq!(warm_verified, 0);
+        assert_eq!(warm_cached, expected_nodes);
+
+        let speedup = cold_ms / warm_ms.max(0.001);
+        println!(
+            "[BENCH] {file_name} verify ({expected_nodes} nodes): cold={cold_ms:.2} ms, cached={warm_ms:.2} ms, speedup={speedup:.2}x"
+        );
+    }
+}
+
+#[test]
+fn stdlib_context_slice_bench() {
+    let bld = examples_dir().join("stdlib_showcase.bld");
+    let full_tokens = estimate_tokens(&fs::read_to_string(&bld).expect("read stdlib_showcase.bld"))
+        + estimate_tokens(&fs::read_to_string(std_dir().join("math.bld")).expect("read math.bld"))
+        + estimate_tokens(
+            &fs::read_to_string(std_dir().join("array.bld")).expect("read array.bld"),
+        )
+        + estimate_tokens(&fs::read_to_string(std_dir().join("io.bld")).expect("read io.bld"));
+
+    let slice_out = Command::new(blodusc_bin())
+        .args([
+            "slice",
+            bld.to_str().expect("utf-8 bld path"),
+            "compute_total",
+            "--format=json",
+        ])
+        .output()
+        .expect("run blodusc slice on stdlib_showcase.bld");
+    assert!(
+        slice_out.status.success(),
+        "slice failed: stderr={}",
+        String::from_utf8_lossy(&slice_out.stderr)
+    );
+    let slice_json = String::from_utf8_lossy(&slice_out.stdout);
+    let slice_tokens = extract_json_usize(&slice_json, "estimated_tokens")
+        .expect("missing estimated_tokens in slice JSON");
+    let reduction_pct = (1.0 - (slice_tokens as f64 / full_tokens as f64)) * 100.0;
+    assert!(
+        reduction_pct >= 70.0,
+        "expected >= 70% token reduction with std/, got {reduction_pct:.2}% ({slice_tokens} / {full_tokens})"
+    );
+    println!(
+        "[BENCH] stdlib_showcase slice (compute_total): slice_tokens={slice_tokens}, full_tokens={full_tokens}, reduction={reduction_pct:.2}%"
+    );
+}

@@ -5,8 +5,15 @@ use std::fs::{File, OpenOptions};
 use std::os::windows::ffi::OsStrExt;
 use std::os::windows::io::AsRawHandle;
 use std::path::Path;
+use std::process::Command;
+use std::sync::OnceLock;
 
-use crate::{DynamicHandle, MappedRegion, PalError};
+use crate::{
+    linker_override, AccessPattern, DynamicHandle, MappedRegion, NativeObjectProfile, PalError,
+    WILLNEED_PREFETCH_LIMIT,
+};
+
+static PAGE_SIZE: OnceLock<usize> = OnceLock::new();
 
 type Handle = *mut c_void;
 type HModule = *mut c_void;
@@ -33,6 +40,12 @@ struct SystemInfo {
     w_processor_revision: u16,
 }
 
+#[repr(C)]
+struct Win32MemoryRangeEntry {
+    virtual_address: *mut c_void,
+    number_of_bytes: usize,
+}
+
 #[link(name = "kernel32")]
 extern "system" {
     fn CreateFileMappingW(
@@ -54,6 +67,13 @@ extern "system" {
     fn FlushFileBuffers(h_file: Handle) -> i32;
     fn UnmapViewOfFile(lp_base_address: *const c_void) -> i32;
     fn CloseHandle(h_object: Handle) -> i32;
+    fn GetCurrentProcess() -> Handle;
+    fn PrefetchVirtualMemory(
+        h_process: Handle,
+        number_of_entries: usize,
+        virtual_addresses: *const Win32MemoryRangeEntry,
+        flags: u32,
+    ) -> i32;
     fn LoadLibraryW(lp_lib_file_name: *const u16) -> HModule;
     fn GetProcAddress(h_module: HModule, lp_proc_name: *const c_char) -> *const c_void;
     fn FreeLibrary(h_lib_module: HModule) -> i32;
@@ -93,6 +113,11 @@ pub(crate) fn map_snapshot(path: &Path, read_only: bool) -> Result<MappedRegion,
     }
     let len = usize::try_from(len_u64)
         .map_err(|_| PalError::MappingFailed("file size exceeds addressable memory".into()))?;
+    if len > isize::MAX as usize {
+        return Err(PalError::MappingFailed(
+            "file size exceeds isize::MAX".into(),
+        ));
+    }
 
     let (protect, access) = if read_only {
         (PAGE_READONLY, FILE_MAP_READ)
@@ -136,6 +161,19 @@ pub(crate) fn map_snapshot(path: &Path, read_only: bool) -> Result<MappedRegion,
         )));
     }
 
+    if read_only && len <= WILLNEED_PREFETCH_LIMIT {
+        let entry = Win32MemoryRangeEntry {
+            virtual_address: view,
+            number_of_bytes: len,
+        };
+        // SAFETY: `view` y `len` corresponden al mapeo recién creado y
+        // `GetCurrentProcess()` devuelve el pseudo-handle del proceso actual.
+        // El prefetch es best-effort: se ignora un posible error.
+        unsafe {
+            let _ = PrefetchVirtualMemory(GetCurrentProcess(), 1, &entry, 0);
+        }
+    }
+
     Ok(MappedRegion::new(
         view.cast::<u8>(),
         len,
@@ -157,6 +195,52 @@ pub(crate) fn flush_snapshot(region: &MappedRegion) -> Result<(), PalError> {
 
     // SAFETY: `region.platform.file` es un handle abierto con permiso de escritura
     // (el caso de solo lectura se intercepta en `NativePal::flush_snapshot`).
+    let file_ok = unsafe { FlushFileBuffers(region.platform.file.as_raw_handle()) };
+    if file_ok == 0 {
+        return Err(PalError::FlushFailed(format_win_error(
+            "FlushFileBuffers",
+            last_error(),
+        )));
+    }
+
+    Ok(())
+}
+
+pub(crate) fn advise(region: &MappedRegion, pattern: AccessPattern) -> Result<(), PalError> {
+    if pattern == AccessPattern::WillNeed {
+        let entry = Win32MemoryRangeEntry {
+            virtual_address: region.ptr.cast::<c_void>(),
+            number_of_bytes: region.len,
+        };
+        // SAFETY: `region.ptr` y `region.len` corresponden a una vista activa
+        // creada por `MapViewOfFile`.
+        let ok = unsafe { PrefetchVirtualMemory(GetCurrentProcess(), 1, &entry, 0) };
+        if ok == 0 {
+            return Err(PalError::MappingFailed(format_win_error(
+                "PrefetchVirtualMemory",
+                last_error(),
+            )));
+        }
+    }
+    Ok(())
+}
+
+pub(crate) fn flush_snapshot_range(
+    region: &MappedRegion,
+    offset: usize,
+    len: usize,
+) -> Result<(), PalError> {
+    // SAFETY: `NativePal::flush_snapshot_range` validó que `offset + len <= region.len`
+    // y que la vista no es de solo lectura.
+    let view_ok = unsafe { FlushViewOfFile(region.ptr.add(offset).cast::<c_void>(), len) };
+    if view_ok == 0 {
+        return Err(PalError::FlushFailed(format_win_error(
+            "FlushViewOfFile",
+            last_error(),
+        )));
+    }
+
+    // SAFETY: `region.platform.file` es un handle abierto con permiso de escritura.
     let file_ok = unsafe { FlushFileBuffers(region.platform.file.as_raw_handle()) };
     if file_ok == 0 {
         return Err(PalError::FlushFailed(format_win_error(
@@ -224,12 +308,86 @@ pub(crate) fn unload_module_raw(raw: *mut c_void) -> Result<(), PalError> {
 }
 
 pub(crate) fn page_size() -> usize {
-    let mut info = std::mem::MaybeUninit::<SystemInfo>::zeroed();
-    // SAFETY: `info` tiene el tamaño y alineación exactos de `SYSTEM_INFO`.
-    unsafe {
-        GetSystemInfo(info.as_mut_ptr());
-        info.assume_init().dw_page_size as usize
+    *PAGE_SIZE.get_or_init(|| {
+        let mut info = std::mem::MaybeUninit::<SystemInfo>::zeroed();
+        // SAFETY: `info` tiene el tamaño y alineación exactos de `SYSTEM_INFO`.
+        let raw = unsafe {
+            GetSystemInfo(info.as_mut_ptr());
+            info.assume_init().dw_page_size
+        };
+        usize::try_from(raw)
+            .ok()
+            .filter(|s| s.is_power_of_two())
+            .unwrap_or(4096)
+    })
+}
+
+pub(crate) fn native_object_profile() -> NativeObjectProfile {
+    // COFF en Windows no soporta las relocalizaciones GOTPCREL emitidas por Cranelift con `is_pic`.
+    NativeObjectProfile {
+        object_extension: "obj",
+        position_independent: false,
     }
+}
+
+pub(crate) fn link_executable(objects: &[&Path], output: &Path) -> Result<(), PalError> {
+    let mut cmd = if let Some(override_linker) = linker_override() {
+        Command::new(override_linker)
+    } else {
+        let target = if cfg!(target_arch = "aarch64") {
+            "aarch64-pc-windows-msvc"
+        } else if cfg!(target_arch = "x86") {
+            "i686-pc-windows-msvc"
+        } else {
+            "x86_64-pc-windows-msvc"
+        };
+        let tool = cc::windows_registry::find_tool(target, "link.exe").ok_or_else(|| {
+            PalError::LinkerNotFound(
+                "no se encontró link.exe de MSVC; instale Visual Studio Build Tools o defina BLODUS_LINKER"
+                    .to_string(),
+            )
+        })?;
+        tool.to_command()
+    };
+
+    cmd.arg("/NOLOGO")
+        .arg("/SUBSYSTEM:CONSOLE")
+        .arg(format!("/OUT:{}", output.display()));
+    for obj in objects {
+        cmd.arg(obj);
+    }
+    cmd.args([
+        "libcmt.lib",
+        "libvcruntime.lib",
+        "libucrt.lib",
+        "kernel32.lib",
+    ]);
+
+    let output_res = cmd.output().map_err(|err| {
+        if err.kind() == std::io::ErrorKind::NotFound {
+            PalError::LinkerNotFound(format!("no se pudo ejecutar el enlazador MSVC: {err}"))
+        } else {
+            PalError::LinkFailed(format!("error al ejecutar link.exe: {err}"))
+        }
+    })?;
+
+    if !output_res.status.success() {
+        let stdout = String::from_utf8_lossy(&output_res.stdout)
+            .trim()
+            .to_string();
+        let stderr = String::from_utf8_lossy(&output_res.stderr)
+            .trim()
+            .to_string();
+        let detail = match (stdout.is_empty(), stderr.is_empty()) {
+            (false, false) => format!("{stdout}\n{stderr}"),
+            (false, true) => stdout,
+            (true, false) => stderr,
+            (true, true) => "link.exe terminó con error sin salida".to_string(),
+        };
+        return Err(PalError::LinkFailed(detail));
+    }
+
+    Ok(())
 }
 
 pub(crate) fn dynamic_lib_extension() -> &'static str {

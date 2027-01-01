@@ -16,3 +16,4 @@ blodus-hir = { path = "../blodus-hir" }
 blodus-smg = { path = "../blodus-smg" }
 blodus-verifier = { path = "../blodus-verifier" }
 blodus-codegen-rust = { path = "../blodus-codegen-rust" }
+blodus-codegen-cranelift = { path = "../blodus-codegen-cranelift" }

@@ -7,6 +7,9 @@ use std::process::Command;
 use std::sync::atomic::{AtomicU64, Ordering};
 
 use blodus_ast::{write_json_string, Diagnostic};
+use blodus_codegen_cranelift::{
+    build_executable, emit_object, object_file_extension, run_main_jit, ObjectKind,
+};
 use blodus_codegen_rust::{
     compile_rust_source, generate_rust, generate_rust_with_options, CodegenError, CodegenOptions,
     CrateType,
@@ -22,6 +25,29 @@ static RUN_TEMP_COUNTER: AtomicU64 = AtomicU64::new(0);
 enum OutputFormat {
     Text,
     Json,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum CodegenBackend {
+    Rust,
+    Cranelift,
+}
+
+impl CodegenBackend {
+    fn as_str(self) -> &'static str {
+        match self {
+            Self::Rust => "rust",
+            Self::Cranelift => "cranelift",
+        }
+    }
+}
+
+fn parse_backend(value: &str) -> Option<CodegenBackend> {
+    match value {
+        "rust" => Some(CodegenBackend::Rust),
+        "cranelift" => Some(CodegenBackend::Cranelift),
+        _ => None,
+    }
 }
 
 struct TempExeGuard(PathBuf);
@@ -64,7 +90,7 @@ fn write_diagnostics(
 fn write_usage(err: &mut dyn Write) {
     let _ = writeln!(
         err,
-        "Uso:\n  blodusc [--version]\n  blodusc check <archivo.bld> [--format=json|--format=text] [--cache=<ruta.redb>]\n  blodusc build <archivo.bld> [-o <salida>|--out=<salida>] [--crate-type=bin|lib] [--emit-rs=<ruta.rs>] [--format=json|--format=text] [--cache=<ruta.redb>]\n  blodusc run <archivo.bld> [--format=json|--format=text] [--cache=<ruta.redb>]\n  blodusc verify <archivo.bld> [--format=json|--format=text] [--cache=<ruta.redb>]\n  blodusc slice <archivo.bld> <node_id> [--format=json|--format=text]"
+        "Uso:\n  blodusc [--version]\n  blodusc check <archivo.bld> [--format=json|--format=text] [--cache=<ruta.redb>]\n  blodusc build <archivo.bld> [-o <salida>|--out=<salida>] [--crate-type=bin|lib] [--backend=rust|cranelift] [--emit-rs=<ruta.rs>] [--format=json|--format=text] [--cache=<ruta.redb>]\n  blodusc run <archivo.bld> [--backend=rust|cranelift] [--format=json|--format=text] [--cache=<ruta.redb>]\n  blodusc verify <archivo.bld> [--format=json|--format=text] [--cache=<ruta.redb>]\n  blodusc slice <archivo.bld> <node_id> [--format=json|--format=text]"
     );
 }
 
@@ -122,7 +148,7 @@ fn load_and_verify(
     Some((hir.module, report))
 }
 
-fn default_output_path(file: &str, crate_type: CrateType) -> PathBuf {
+fn default_output_path(file: &str, crate_type: CrateType, codegen: CodegenBackend) -> PathBuf {
     let input = Path::new(file);
     let parent = input.parent().unwrap_or_else(|| Path::new(""));
     let stem = input
@@ -130,9 +156,12 @@ fn default_output_path(file: &str, crate_type: CrateType) -> PathBuf {
         .and_then(|s| s.to_str())
         .filter(|s| !s.is_empty())
         .unwrap_or("output");
-    let file_name = match crate_type {
-        CrateType::Bin => format!("{stem}{}", std::env::consts::EXE_SUFFIX),
-        CrateType::Lib => format!("lib{stem}.rlib"),
+    let file_name = match (crate_type, codegen) {
+        (CrateType::Bin, _) => format!("{stem}{}", std::env::consts::EXE_SUFFIX),
+        (CrateType::Lib, CodegenBackend::Rust) => format!("lib{stem}.rlib"),
+        (CrateType::Lib, CodegenBackend::Cranelift) => {
+            format!("{stem}.{}", object_file_extension())
+        }
     };
     if parent.as_os_str().is_empty() {
         PathBuf::from(file_name)
@@ -332,6 +361,7 @@ fn run_build(
     file: &str,
     out_override: Option<&str>,
     crate_type: CrateType,
+    codegen: CodegenBackend,
     emit_rs: Option<&str>,
     format: OutputFormat,
     cache_path: Option<&str>,
@@ -345,53 +375,101 @@ fn run_build(
         return 1;
     }
 
-    let rust_src = match crate_type {
-        CrateType::Bin => match generate_bin_source(&module, false) {
-            Ok(src) => src,
-            Err(e) => {
-                let _ = write_diagnostics(&[e.to_diagnostic(file)], format, err);
-                return 1;
-            }
-        },
-        CrateType::Lib => match generate_rust(&module) {
-            Ok(src) => src,
-            Err(e) => {
-                let _ = write_diagnostics(&[e.to_diagnostic(file)], format, err);
-                return 1;
-            }
-        },
+    let out_path = match out_override {
+        Some(path) => PathBuf::from(path),
+        None => default_output_path(file, crate_type, codegen),
     };
 
-    if let Some(rs_path) = emit_rs {
-        if let Some(parent) = Path::new(rs_path).parent() {
-            if !parent.as_os_str().is_empty() && !parent.exists() {
-                if let Err(e) = fs::create_dir_all(parent) {
+    let mut object_path_for_json: Option<PathBuf> = None;
+
+    match codegen {
+        CodegenBackend::Rust => {
+            let rust_src = match crate_type {
+                CrateType::Bin => match generate_bin_source(&module, false) {
+                    Ok(src) => src,
+                    Err(e) => {
+                        let _ = write_diagnostics(&[e.to_diagnostic(file)], format, err);
+                        return 1;
+                    }
+                },
+                CrateType::Lib => match generate_rust(&module) {
+                    Ok(src) => src,
+                    Err(e) => {
+                        let _ = write_diagnostics(&[e.to_diagnostic(file)], format, err);
+                        return 1;
+                    }
+                },
+            };
+
+            if let Some(rs_path) = emit_rs {
+                if let Some(parent) = Path::new(rs_path).parent() {
+                    if !parent.as_os_str().is_empty() && !parent.exists() {
+                        if let Err(e) = fs::create_dir_all(parent) {
+                            let diag = CodegenError::Io(format!(
+                                "no se pudo crear el directorio '{}': {e}",
+                                parent.display()
+                            ))
+                            .to_diagnostic(file);
+                            let _ = write_diagnostics(&[diag], format, err);
+                            return 1;
+                        }
+                    }
+                }
+                if let Err(e) = fs::write(rs_path, &rust_src) {
+                    let diag = CodegenError::Io(format!("no se pudo escribir '{rs_path}': {e}"))
+                        .to_diagnostic(file);
+                    let _ = write_diagnostics(&[diag], format, err);
+                    return 1;
+                }
+            }
+
+            if let Err(e) = compile_rust_source(&rust_src, &out_path, crate_type) {
+                let _ = write_diagnostics(&[e.to_diagnostic(file)], format, err);
+                return 1;
+            }
+        }
+        CodegenBackend::Cranelift => match crate_type {
+            CrateType::Bin => {
+                let obj_path = out_path.with_extension(object_file_extension());
+                if let Err(e) = build_executable(&module, &obj_path, &out_path) {
+                    let _ = write_diagnostics(&[e.to_diagnostic(file)], format, err);
+                    return 1;
+                }
+                object_path_for_json = Some(obj_path);
+            }
+            CrateType::Lib => {
+                let bytes = match emit_object(&module, ObjectKind::Library) {
+                    Ok(b) => b,
+                    Err(e) => {
+                        let _ = write_diagnostics(&[e.to_diagnostic(file)], format, err);
+                        return 1;
+                    }
+                };
+                if let Some(parent) = out_path.parent() {
+                    if !parent.as_os_str().is_empty() && !parent.exists() {
+                        if let Err(e) = fs::create_dir_all(parent) {
+                            let diag = CodegenError::Io(format!(
+                                "no se pudo crear el directorio '{}': {e}",
+                                parent.display()
+                            ))
+                            .to_diagnostic(file);
+                            let _ = write_diagnostics(&[diag], format, err);
+                            return 1;
+                        }
+                    }
+                }
+                if let Err(e) = fs::write(&out_path, bytes) {
                     let diag = CodegenError::Io(format!(
-                        "no se pudo crear el directorio '{}': {e}",
-                        parent.display()
+                        "no se pudo escribir '{}': {e}",
+                        out_path.display()
                     ))
                     .to_diagnostic(file);
                     let _ = write_diagnostics(&[diag], format, err);
                     return 1;
                 }
+                object_path_for_json = Some(out_path.clone());
             }
-        }
-        if let Err(e) = fs::write(rs_path, &rust_src) {
-            let diag = CodegenError::Io(format!("no se pudo escribir '{rs_path}': {e}"))
-                .to_diagnostic(file);
-            let _ = write_diagnostics(&[diag], format, err);
-            return 1;
-        }
-    }
-
-    let out_path = match out_override {
-        Some(path) => PathBuf::from(path),
-        None => default_output_path(file, crate_type),
-    };
-
-    if let Err(e) = compile_rust_source(&rust_src, &out_path, crate_type) {
-        let _ = write_diagnostics(&[e.to_diagnostic(file)], format, err);
-        return 1;
+        },
     }
 
     let verified = report.count(NodeStatus::Verified);
@@ -400,20 +478,25 @@ fn run_build(
         CrateType::Bin => "bin",
         CrateType::Lib => "lib",
     };
+    let codegen_str = codegen.as_str();
     let out_display = out_path.to_string_lossy();
 
     match format {
         OutputFormat::Text => {
             let _ = writeln!(
                 out,
-                "build ok: {out_display} (crate_type: {crate_type_str}, verificados: {verified}, desde caché: {cached}, backend: {})",
+                "build ok: {out_display} (crate_type: {crate_type_str}, codegen: {codegen_str}, verificados: {verified}, desde caché: {cached}, backend: {})",
                 report.backend
             );
         }
         OutputFormat::Json => {
+            let object_field = match object_path_for_json {
+                Some(ref p) => format!(",\"object\":{}", json_str(&p.to_string_lossy())),
+                None => String::new(),
+            };
             let _ = writeln!(
                 out,
-                "{{\"status\":\"ok\",\"command\":\"build\",\"output\":{},\"crate_type\":\"{crate_type_str}\",\"verified\":{verified},\"cached\":{cached},\"backend\":{}}}",
+                "{{\"status\":\"ok\",\"command\":\"build\",\"output\":{},\"crate_type\":\"{crate_type_str}\",\"codegen\":\"{codegen_str}\"{object_field},\"verified\":{verified},\"cached\":{cached},\"backend\":{}}}",
                 json_str(&out_display),
                 json_str(report.backend)
             );
@@ -425,6 +508,7 @@ fn run_build(
 
 fn run_program(
     file: &str,
+    codegen: CodegenBackend,
     format: OutputFormat,
     cache_path: Option<&str>,
     out: &mut dyn Write,
@@ -437,66 +521,98 @@ fn run_program(
         return 1;
     }
 
-    let rust_src = match generate_bin_source(&module, true) {
-        Ok(src) => src,
-        Err(e) => {
-            let _ = write_diagnostics(&[e.to_diagnostic(file)], format, err);
-            return 1;
-        }
-    };
-
-    let seq = RUN_TEMP_COUNTER.fetch_add(1, Ordering::Relaxed);
-    let exe_path = std::env::temp_dir().join(format!(
-        "blodusc_run_{}_{seq}{}",
-        std::process::id(),
-        std::env::consts::EXE_SUFFIX
-    ));
-    let _guard = TempExeGuard(exe_path.clone());
-
-    if let Err(e) = compile_rust_source(&rust_src, &exe_path, CrateType::Bin) {
-        let _ = write_diagnostics(&[e.to_diagnostic(file)], format, err);
-        return 1;
-    }
-
-    let output = match Command::new(&exe_path).output() {
-        Ok(o) => o,
-        Err(e) => {
-            let diag =
-                CodegenError::Io(format!("no se pudo ejecutar '{}': {e}", exe_path.display()))
-                    .to_diagnostic(file);
-            let _ = write_diagnostics(&[diag], format, err);
-            return 1;
-        }
-    };
-
-    let exit_code = output.status.code().unwrap_or(1);
-    let status = if output.status.success() {
-        "ok"
-    } else {
-        "error"
-    };
     let verified = report.count(NodeStatus::Verified);
     let cached = report.count(NodeStatus::Cached);
+    let codegen_str = codegen.as_str();
 
-    match format {
-        OutputFormat::Text => {
-            let _ = out.write_all(&output.stdout);
-            let _ = err.write_all(&output.stderr);
+    match codegen {
+        CodegenBackend::Cranelift => {
+            let value = match run_main_jit(&module) {
+                Ok(v) => v,
+                Err(e) => {
+                    let _ = write_diagnostics(&[e.to_diagnostic(file)], format, err);
+                    return 1;
+                }
+            };
+            let stdout_text = value.map(|v| format!("{v}\n")).unwrap_or_default();
+            match format {
+                OutputFormat::Text => {
+                    let _ = out.write_all(stdout_text.as_bytes());
+                }
+                OutputFormat::Json => {
+                    let _ = writeln!(
+                        out,
+                        "{{\"status\":\"ok\",\"command\":\"run\",\"codegen\":\"{codegen_str}\",\"exit_code\":0,\"stdout\":{},\"stderr\":\"\",\"verified\":{verified},\"cached\":{cached},\"backend\":{}}}",
+                        json_str(&stdout_text),
+                        json_str(report.backend)
+                    );
+                }
+            }
+            0
         }
-        OutputFormat::Json => {
-            let child_stdout = String::from_utf8_lossy(&output.stdout);
-            let child_stderr = String::from_utf8_lossy(&output.stderr);
-            let _ = writeln!(
-                out,
-                "{{\"status\":\"{status}\",\"command\":\"run\",\"exit_code\":{exit_code},\"stdout\":{},\"stderr\":{},\"verified\":{verified},\"cached\":{cached},\"backend\":{}}}",
-                json_str(&child_stdout),
-                json_str(&child_stderr),
-                json_str(report.backend)
-            );
+        CodegenBackend::Rust => {
+            let rust_src = match generate_bin_source(&module, true) {
+                Ok(src) => src,
+                Err(e) => {
+                    let _ = write_diagnostics(&[e.to_diagnostic(file)], format, err);
+                    return 1;
+                }
+            };
+
+            let seq = RUN_TEMP_COUNTER.fetch_add(1, Ordering::Relaxed);
+            let exe_path = std::env::temp_dir().join(format!(
+                "blodusc_run_{}_{seq}{}",
+                std::process::id(),
+                std::env::consts::EXE_SUFFIX
+            ));
+            let _guard = TempExeGuard(exe_path.clone());
+
+            if let Err(e) = compile_rust_source(&rust_src, &exe_path, CrateType::Bin) {
+                let _ = write_diagnostics(&[e.to_diagnostic(file)], format, err);
+                return 1;
+            }
+
+            let output = match Command::new(&exe_path).output() {
+                Ok(o) => o,
+                Err(e) => {
+                    let diag = CodegenError::Io(format!(
+                        "no se pudo ejecutar '{}': {e}",
+                        exe_path.display()
+                    ))
+                    .to_diagnostic(file);
+                    let _ = write_diagnostics(&[diag], format, err);
+                    return 1;
+                }
+            };
+
+            let exit_code = output.status.code().unwrap_or(1);
+            let status = if output.status.success() {
+                "ok"
+            } else {
+                "error"
+            };
+
+            match format {
+                OutputFormat::Text => {
+                    let _ = out.write_all(&output.stdout);
+                    let _ = err.write_all(&output.stderr);
+                }
+                OutputFormat::Json => {
+                    let child_stdout = String::from_utf8_lossy(&output.stdout);
+                    let child_stderr = String::from_utf8_lossy(&output.stderr);
+                    let _ = writeln!(
+                        out,
+                        "{{\"status\":\"{status}\",\"command\":\"run\",\"codegen\":\"{codegen_str}\",\"exit_code\":{exit_code},\"stdout\":{},\"stderr\":{},\"verified\":{verified},\"cached\":{cached},\"backend\":{}}}",
+                        json_str(&child_stdout),
+                        json_str(&child_stderr),
+                        json_str(report.backend)
+                    );
+                }
+            }
+
+            exit_code
         }
     }
-
-    exit_code
 }
 
 fn parse_common_flags(flags: &[String]) -> Option<(OutputFormat, Option<&str>)> {
@@ -513,6 +629,25 @@ fn parse_common_flags(flags: &[String]) -> Option<(OutputFormat, Option<&str>)> 
         }
     }
     Some((format, cache_path))
+}
+
+fn parse_run_flags(flags: &[String]) -> Option<(OutputFormat, Option<&str>, CodegenBackend)> {
+    let mut format = OutputFormat::Text;
+    let mut cache_path: Option<&str> = None;
+    let mut codegen = CodegenBackend::Rust;
+    for flag in flags {
+        if flag == "--format=json" {
+            format = OutputFormat::Json;
+        } else if flag == "--format=text" {
+            format = OutputFormat::Text;
+        } else if let Some(path) = flag.strip_prefix("--cache=") {
+            cache_path = Some(path);
+        } else {
+            let backend = flag.strip_prefix("--backend=")?;
+            codegen = parse_backend(backend)?;
+        }
+    }
+    Some((format, cache_path, codegen))
 }
 
 fn run(args: &[String], out: &mut dyn Write, err: &mut dyn Write) -> i32 {
@@ -570,6 +705,7 @@ fn run(args: &[String], out: &mut dyn Write, err: &mut dyn Write) -> i32 {
             let file = &args[1];
             let mut out_override: Option<&str> = None;
             let mut crate_type = CrateType::Bin;
+            let mut codegen = CodegenBackend::Rust;
             let mut emit_rs: Option<&str> = None;
             let mut format = OutputFormat::Text;
             let mut cache_path: Option<&str> = None;
@@ -596,6 +732,12 @@ fn run(args: &[String], out: &mut dyn Write, err: &mut dyn Write) -> i32 {
                             return 2;
                         }
                     };
+                } else if let Some(backend) = flag.strip_prefix("--backend=") {
+                    let Some(parsed) = parse_backend(backend) else {
+                        write_usage(err);
+                        return 2;
+                    };
+                    codegen = parsed;
                 } else if let Some(path) = flag.strip_prefix("--emit-rs=") {
                     emit_rs = Some(path);
                 } else if flag == "--format=json" {
@@ -610,10 +752,15 @@ fn run(args: &[String], out: &mut dyn Write, err: &mut dyn Write) -> i32 {
                 }
                 i += 1;
             }
+            if codegen == CodegenBackend::Cranelift && emit_rs.is_some() {
+                write_usage(err);
+                return 2;
+            }
             run_build(
                 file,
                 out_override,
                 crate_type,
+                codegen,
                 emit_rs,
                 format,
                 cache_path,
@@ -626,11 +773,11 @@ fn run(args: &[String], out: &mut dyn Write, err: &mut dyn Write) -> i32 {
                 write_usage(err);
                 return 2;
             }
-            let Some((format, cache_path)) = parse_common_flags(&args[2..]) else {
+            let Some((format, cache_path, codegen)) = parse_run_flags(&args[2..]) else {
                 write_usage(err);
                 return 2;
             };
-            run_program(&args[1], format, cache_path, out, err)
+            run_program(&args[1], codegen, format, cache_path, out, err)
         }
         _ => {
             write_usage(err);
@@ -1255,6 +1402,229 @@ fn main() -> i32 uses(none) {
             &[
                 "run".to_string(),
                 bld.to_string_lossy().into_owned(),
+                "--format=json".to_string(),
+            ],
+            &mut out,
+            &mut err,
+        );
+        assert_eq!(code, 1);
+        let stderr = String::from_utf8(err).unwrap();
+        assert!(stderr.contains("\"code\":\"E6001\""), "stderr: {stderr}");
+    }
+
+    #[test]
+    fn run_cranelift_matches_rust_backend() {
+        let bld = temp_path("run_cl_match", "bld");
+        let _cleanup = TempCleanup(vec![bld.clone()]);
+        fs::write(
+            &bld,
+            r#"
+fn sumar(a: i32, b: i32) -> i32
+    uses(none)
+    requires a >= 0 && a <= 100 && b >= 0 && b <= 100
+    ensures result == a + b
+{
+    return a + b;
+}
+
+fn main() -> i32
+    uses(none)
+    ensures result == 42
+{
+    return sumar(20, 22);
+}
+"#,
+        )
+        .unwrap();
+
+        let mut out_rs = Vec::new();
+        let mut err_rs = Vec::new();
+        assert_eq!(
+            run(
+                &[
+                    "run".to_string(),
+                    bld.to_string_lossy().into_owned(),
+                    "--backend=rust".to_string(),
+                ],
+                &mut out_rs,
+                &mut err_rs,
+            ),
+            0,
+            "stderr_rs: {}",
+            String::from_utf8_lossy(&err_rs)
+        );
+
+        let mut out_cl = Vec::new();
+        let mut err_cl = Vec::new();
+        assert_eq!(
+            run(
+                &[
+                    "run".to_string(),
+                    bld.to_string_lossy().into_owned(),
+                    "--backend=cranelift".to_string(),
+                ],
+                &mut out_cl,
+                &mut err_cl,
+            ),
+            0,
+            "stderr_cl: {}",
+            String::from_utf8_lossy(&err_cl)
+        );
+
+        let rs_text = String::from_utf8(out_rs).unwrap();
+        let cl_text = String::from_utf8(out_cl).unwrap();
+        assert_eq!(cl_text, "42\n");
+        assert_eq!(cl_text, rs_text);
+    }
+
+    #[test]
+    fn run_cranelift_json_reports_codegen() {
+        let bld = temp_path("run_cl_json", "bld");
+        let _cleanup = TempCleanup(vec![bld.clone()]);
+        fs::write(&bld, "fn main() -> i32 uses(none) { return 42; }").unwrap();
+
+        let mut out = Vec::new();
+        let mut err = Vec::new();
+        let code = run(
+            &[
+                "run".to_string(),
+                bld.to_string_lossy().into_owned(),
+                "--backend=cranelift".to_string(),
+                "--format=json".to_string(),
+            ],
+            &mut out,
+            &mut err,
+        );
+        assert_eq!(code, 0, "stderr: {}", String::from_utf8_lossy(&err));
+        let json = String::from_utf8(out).unwrap();
+        assert!(json.contains("\"codegen\":\"cranelift\""), "json: {json}");
+        assert!(json.contains("\"status\":\"ok\""), "json: {json}");
+        assert!(json.contains("42"), "json: {json}");
+    }
+
+    #[test]
+    fn build_cranelift_links_native_exe_and_runs() {
+        let bld = temp_path("build_cl_exe", "bld");
+        let exe = std::env::temp_dir().join(format!(
+            "blodus_cli_{}_build_cl_exe{}",
+            std::process::id(),
+            std::env::consts::EXE_SUFFIX
+        ));
+        let obj = exe.with_extension(blodus_codegen_cranelift::object_file_extension());
+        let _cleanup = TempCleanup(vec![bld.clone(), exe.clone(), obj.clone()]);
+
+        fs::write(
+            &bld,
+            r#"
+fn sumar(a: i32, b: i32) -> i32
+    uses(none)
+    requires a >= 0 && a <= 100 && b >= 0 && b <= 100
+    ensures result == a + b
+{
+    return a + b;
+}
+fn main() -> i32 uses(none) {
+    return sumar(20, 22);
+}
+"#,
+        )
+        .unwrap();
+
+        let mut out = Vec::new();
+        let mut err = Vec::new();
+        let code = run(
+            &[
+                "build".to_string(),
+                bld.to_string_lossy().into_owned(),
+                "--backend=cranelift".to_string(),
+                "-o".to_string(),
+                exe.to_string_lossy().into_owned(),
+                "--format=json".to_string(),
+            ],
+            &mut out,
+            &mut err,
+        );
+        assert_eq!(code, 0, "stderr: {}", String::from_utf8_lossy(&err));
+        assert!(obj.exists(), "expected object file {}", obj.display());
+        assert!(exe.exists(), "expected exe {}", exe.display());
+
+        let json = String::from_utf8(out).unwrap();
+        assert!(json.contains("\"codegen\":\"cranelift\""), "json: {json}");
+        assert!(json.contains("\"object\":"), "json: {json}");
+
+        let child = Command::new(&exe).output().expect("execute cranelift exe");
+        assert!(
+            child.status.success(),
+            "stderr: {}",
+            String::from_utf8_lossy(&child.stderr)
+        );
+        assert_eq!(String::from_utf8_lossy(&child.stdout).trim(), "42");
+    }
+
+    #[test]
+    fn invalid_backend_returns_2() {
+        let mut out = Vec::new();
+        let mut err = Vec::new();
+        assert_eq!(
+            run(
+                &[
+                    "run".to_string(),
+                    "x.bld".to_string(),
+                    "--backend=llvm".to_string(),
+                ],
+                &mut out,
+                &mut err,
+            ),
+            2
+        );
+        assert_eq!(
+            run(
+                &[
+                    "build".to_string(),
+                    "x.bld".to_string(),
+                    "--backend=llvm".to_string(),
+                ],
+                &mut out,
+                &mut err,
+            ),
+            2
+        );
+    }
+
+    #[test]
+    fn build_cranelift_rejects_emit_rs_returns_2() {
+        let mut out = Vec::new();
+        let mut err = Vec::new();
+        let code = run(
+            &[
+                "build".to_string(),
+                "x.bld".to_string(),
+                "--backend=cranelift".to_string(),
+                "--emit-rs=out.rs".to_string(),
+            ],
+            &mut out,
+            &mut err,
+        );
+        assert_eq!(code, 2);
+    }
+
+    #[test]
+    fn run_cranelift_without_main_emits_e6001() {
+        let bld = temp_path("run_cl_no_main", "bld");
+        let _cleanup = TempCleanup(vec![bld.clone()]);
+        fs::write(
+            &bld,
+            "fn helper(x: i32) -> i32 uses(none) requires x >= 0 && x < 100 ensures result == x + 1 { return x + 1; }",
+        )
+        .unwrap();
+
+        let mut out = Vec::new();
+        let mut err = Vec::new();
+        let code = run(
+            &[
+                "run".to_string(),
+                bld.to_string_lossy().into_owned(),
+                "--backend=cranelift".to_string(),
                 "--format=json".to_string(),
             ],
             &mut out,

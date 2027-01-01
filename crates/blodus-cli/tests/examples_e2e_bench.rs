@@ -322,3 +322,67 @@ fn multi_module_slice_reduction_and_smg_cache_bench() {
         "[BENCH] multi_module_slice verify ({cold_verified} nodes): cold={cold_ms:.2} ms, cached={cached_ms:.2} ms, speedup={speedup:.2}x"
     );
 }
+
+#[test]
+fn hello_verified_cranelift_matches_rust_backend() {
+    let dir = TempDirGuard::new("hello_cl");
+    let bld = examples_dir().join("hello_verified.bld");
+    let exe = dir
+        .path()
+        .join(format!("hello_cl{}", std::env::consts::EXE_SUFFIX));
+
+    let cl_run = Command::new(blodusc_bin())
+        .args([
+            "run",
+            bld.to_str().expect("utf-8 bld path"),
+            "--backend=cranelift",
+        ])
+        .output()
+        .expect("run blodusc --backend=cranelift");
+    assert!(
+        cl_run.status.success(),
+        "cranelift run failed: stderr={}",
+        String::from_utf8_lossy(&cl_run.stderr)
+    );
+    assert_eq!(String::from_utf8_lossy(&cl_run.stdout).trim(), "42");
+
+    let rs_run = Command::new(blodusc_bin())
+        .args([
+            "run",
+            bld.to_str().expect("utf-8 bld path"),
+            "--backend=rust",
+        ])
+        .output()
+        .expect("run blodusc --backend=rust");
+    assert!(
+        rs_run.status.success(),
+        "rust run failed: stderr={}",
+        String::from_utf8_lossy(&rs_run.stderr)
+    );
+    assert_eq!(String::from_utf8_lossy(&rs_run.stdout).trim(), "42");
+
+    let cl_build = Command::new(blodusc_bin())
+        .args([
+            "build",
+            bld.to_str().expect("utf-8 bld path"),
+            "--backend=cranelift",
+            "-o",
+            exe.to_str().expect("utf-8 exe path"),
+        ])
+        .output()
+        .expect("build blodusc --backend=cranelift");
+    assert!(
+        cl_build.status.success(),
+        "cranelift build failed: stderr={}",
+        String::from_utf8_lossy(&cl_build.stderr)
+    );
+    let exe_out = Command::new(&exe)
+        .output()
+        .expect("execute cranelift binary");
+    assert!(
+        exe_out.status.success(),
+        "cranelift exe failed: stderr={}",
+        String::from_utf8_lossy(&exe_out.stderr)
+    );
+    assert_eq!(String::from_utf8_lossy(&exe_out.stdout).trim(), "42");
+}

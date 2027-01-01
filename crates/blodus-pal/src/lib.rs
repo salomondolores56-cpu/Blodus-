@@ -49,6 +49,12 @@ pub enum PalError {
     ModuleUnload(String),
     /// Ruta o nombre de símbolo inválido (vacío o con byte NUL interior).
     InvalidPath(String),
+    /// Rango de bytes inválido o fuera de los límites de la región mapeada.
+    InvalidRange(String),
+    /// No se encontró un enlazador nativo disponible en el sistema.
+    LinkerNotFound(String),
+    /// Fallo durante el enlazado del binario nativo.
+    LinkFailed(String),
     /// Plataforma no soportada por esta compilación de `blodus-pal`.
     UnsupportedPlatform,
 }
@@ -67,6 +73,9 @@ impl fmt::Display for PalError {
             Self::SymbolNotFound(msg) => write!(f, "symbol not found: {msg}"),
             Self::ModuleUnload(msg) => write!(f, "failed to unload dynamic module: {msg}"),
             Self::InvalidPath(msg) => write!(f, "invalid path or identifier: {msg}"),
+            Self::InvalidRange(msg) => write!(f, "invalid byte range: {msg}"),
+            Self::LinkerNotFound(msg) => write!(f, "native linker not found: {msg}"),
+            Self::LinkFailed(msg) => write!(f, "native linking failed: {msg}"),
             Self::UnsupportedPlatform => write!(f, "unsupported operating system platform"),
         }
     }
@@ -228,6 +237,39 @@ impl Drop for DynamicHandle {
 unsafe impl Send for DynamicHandle {}
 unsafe impl Sync for DynamicHandle {}
 
+/// Patrón esperado de acceso sobre una región mapeada para hints al kernel.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum AccessPattern {
+    /// Sin patrón especial de acceso.
+    Normal,
+    /// Lectura o escritura secuencial de principio a fin.
+    Sequential,
+    /// Acceso aleatorio a páginas no contiguas.
+    Random,
+    /// Se prevé lectura inmediata; sugiere prefetch al sistema operativo.
+    WillNeed,
+}
+
+/// Perfil nativo para emitir archivos objeto compatibles con el toolchain del host.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct NativeObjectProfile {
+    /// Extensión estándar del archivo objeto sin punto (`o`, `obj`).
+    pub object_extension: &'static str,
+    /// Indica si debe emitirse código independiente de posición (PIC).
+    pub position_independent: bool,
+}
+
+/// Límite superior (64 MiB) para aplicar prefetch automático al mapear en solo lectura.
+pub(crate) const WILLNEED_PREFETCH_LIMIT: usize = 64 * 1024 * 1024;
+
+/// Devuelve el enlazador explícito configurado en `BLODUS_LINKER`, si no está vacío.
+pub(crate) fn linker_override() -> Option<String> {
+    std::env::var("BLODUS_LINKER")
+        .ok()
+        .map(|s| s.trim().to_string())
+        .filter(|s| !s.is_empty())
+}
+
 /// Abstracción de memoria mapeada persistente (Zero-Load).
 pub trait PlatformMemory {
     /// Mapea un archivo de estado directamente a RAM (Zero-Load).
@@ -235,6 +277,22 @@ pub trait PlatformMemory {
     fn map_snapshot(path: &std::path::Path, read_only: bool) -> Result<MappedRegion, PalError>;
     /// Sincroniza con disco las páginas modificadas de una región mapeada.
     fn flush_snapshot(region: &MappedRegion) -> Result<(), PalError>;
+    /// Informa al kernel del patrón de acceso esperado sobre toda la región mapeada.
+    fn advise(region: &MappedRegion, pattern: AccessPattern) -> Result<(), PalError>;
+    /// Sincroniza con disco únicamente el rango `[offset, offset + len)` de una región mapeada.
+    fn flush_snapshot_range(
+        region: &MappedRegion,
+        offset: usize,
+        len: usize,
+    ) -> Result<(), PalError>;
+}
+
+/// Abstracción del toolchain nativo para emisión y enlazado de archivos objeto.
+pub trait PlatformToolchain {
+    /// Devuelve el perfil nativo de archivos objeto para la plataforma anfitriona.
+    fn native_object_profile() -> NativeObjectProfile;
+    /// Enlaza uno o varios archivos objeto en un ejecutable nativo en `output`.
+    fn link_executable(objects: &[&Path], output: &Path) -> Result<(), PalError>;
 }
 
 /// Abstracción de carga y descarga de módulos nativos para hot-patching.
@@ -281,6 +339,46 @@ impl PlatformMemory for NativePal {
             return Ok(());
         }
         platform::flush_snapshot(region)
+    }
+
+    fn advise(region: &MappedRegion, pattern: AccessPattern) -> Result<(), PalError> {
+        platform::advise(region, pattern)
+    }
+
+    fn flush_snapshot_range(
+        region: &MappedRegion,
+        offset: usize,
+        len: usize,
+    ) -> Result<(), PalError> {
+        if region.is_read_only() {
+            return Ok(());
+        }
+        let end = offset.checked_add(len).ok_or_else(|| {
+            PalError::InvalidRange(format!(
+                "range overflow: offset={offset}, len={len}, mapping_len={}",
+                region.len()
+            ))
+        })?;
+        if end > region.len() {
+            return Err(PalError::InvalidRange(format!(
+                "range [{offset}, {end}) exceeds mapping length {}",
+                region.len()
+            )));
+        }
+        if len == 0 {
+            return Ok(());
+        }
+        platform::flush_snapshot_range(region, offset, len)
+    }
+}
+
+impl PlatformToolchain for NativePal {
+    fn native_object_profile() -> NativeObjectProfile {
+        platform::native_object_profile()
+    }
+
+    fn link_executable(objects: &[&Path], output: &Path) -> Result<(), PalError> {
+        platform::link_executable(objects, output)
     }
 }
 
@@ -533,5 +631,75 @@ mod tests {
             NativePal::load_module(Path::new("blodus_nonexistent_library_987654.dll"))
                 .expect_err("missing library must fail");
         assert!(matches!(missing_lib, PalError::ModuleLoad(_)));
+    }
+
+    #[test]
+    fn advise_accepts_read_only_and_read_write_mappings() {
+        let dir = TempDirGuard::new("advise");
+        let file_path = dir.path().join("advise.bin");
+        fs::write(&file_path, vec![0x5Au8; 8192]).expect("write file");
+
+        let ro = NativePal::map_snapshot(&file_path, true).expect("map read-only");
+        for pattern in [
+            AccessPattern::Normal,
+            AccessPattern::Sequential,
+            AccessPattern::Random,
+            AccessPattern::WillNeed,
+        ] {
+            NativePal::advise(&ro, pattern).expect("advise on read-only mapping");
+        }
+
+        let rw = NativePal::map_snapshot(&file_path, false).expect("map read-write");
+        for pattern in [
+            AccessPattern::Normal,
+            AccessPattern::Sequential,
+            AccessPattern::Random,
+            AccessPattern::WillNeed,
+        ] {
+            NativePal::advise(&rw, pattern).expect("advise on read-write mapping");
+        }
+    }
+
+    #[test]
+    fn flush_snapshot_range_persists_validates_bounds_and_skips_read_only() {
+        let dir = TempDirGuard::new("flush_range");
+        let file_path = dir.path().join("range.bin");
+        fs::write(&file_path, vec![b'A'; 16]).expect("write file");
+
+        {
+            let mut rw = NativePal::map_snapshot(&file_path, false).expect("map read-write");
+            rw.as_mut_slice().expect("mutable")[4..10].copy_from_slice(b"BLODUS");
+            NativePal::flush_snapshot_range(&rw, 4, 6).expect("flush partial range");
+            NativePal::flush_snapshot_range(&rw, 16, 0).expect("empty range at end is no-op");
+
+            let oob = NativePal::flush_snapshot_range(&rw, 12, 8)
+                .expect_err("out-of-bounds range must fail");
+            assert!(matches!(oob, PalError::InvalidRange(_)));
+
+            let overflow = NativePal::flush_snapshot_range(&rw, usize::MAX, 1)
+                .expect_err("overflow range must fail");
+            assert!(matches!(overflow, PalError::InvalidRange(_)));
+        }
+
+        let persisted = fs::read(&file_path).expect("re-read file");
+        assert_eq!(&persisted[4..10], b"BLODUS");
+
+        let ro = NativePal::map_snapshot(&file_path, true).expect("map read-only");
+        NativePal::flush_snapshot_range(&ro, 0, 4).expect("flush range on read-only is no-op");
+    }
+
+    #[test]
+    fn native_object_profile_matches_host_format() {
+        let profile = NativePal::native_object_profile();
+        #[cfg(target_os = "windows")]
+        {
+            assert_eq!(profile.object_extension, "obj");
+            assert!(!profile.position_independent);
+        }
+        #[cfg(any(target_os = "linux", target_os = "macos"))]
+        {
+            assert_eq!(profile.object_extension, "o");
+            assert!(profile.position_independent);
+        }
     }
 }

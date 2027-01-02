@@ -62,7 +62,7 @@ impl EpochTracker {
     pub fn enter(&self) -> EpochGuard<'_> {
         let slot = self.acquire_slot();
         loop {
-            let e1 = self.global_epoch.load(Ordering::Acquire);
+            let e1 = self.global_epoch.load(Ordering::SeqCst);
             slot.epoch.store(e1, Ordering::SeqCst);
             let e2 = self.global_epoch.load(Ordering::SeqCst);
             if e1 == e2 {
@@ -91,14 +91,14 @@ impl EpochTracker {
             // SAFETY: Nodes in the linked list stay allocated until `EpochTracker::drop`.
             let node = unsafe { &*node_ptr };
             for slot in &node.slots {
-                if slot.in_use.load(Ordering::Acquire) {
+                if slot.in_use.load(Ordering::SeqCst) {
                     let e_t = slot.epoch.load(Ordering::SeqCst);
                     if e_t == 0 || e_t <= retire_epoch {
                         return false;
                     }
                 }
             }
-            node_ptr = node.next.load(Ordering::Acquire);
+            node_ptr = node.next.load(Ordering::SeqCst);
         }
         true
     }
@@ -111,7 +111,7 @@ impl EpochTracker {
             for slot in &node.slots {
                 if slot
                     .in_use
-                    .compare_exchange(false, true, Ordering::Acquire, Ordering::Relaxed)
+                    .compare_exchange(false, true, Ordering::SeqCst, Ordering::Relaxed)
                     .is_ok()
                 {
                     return slot;
@@ -128,7 +128,7 @@ impl EpochTracker {
             match node.next.compare_exchange(
                 ptr::null_mut(),
                 new_node,
-                Ordering::Release,
+                Ordering::SeqCst,
                 Ordering::Acquire,
             ) {
                 Ok(_) => {

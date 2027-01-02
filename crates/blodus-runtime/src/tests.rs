@@ -2,7 +2,7 @@ use std::fs;
 use std::path::{Path, PathBuf};
 use std::process::Command;
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
-use std::sync::Arc;
+use std::sync::{Arc, Barrier};
 use std::thread;
 
 use blodus_pal::{NativePal, PlatformSystem};
@@ -344,15 +344,27 @@ fn rcu_epoch_reclamation_waits_for_active_readers() {
     drop(guard);
     assert!(tracker.can_reclaim(retire_epoch));
 
-    // Multi-threaded reader stress confirming epoch progression and safe pin/unpin.
+    // Multi-threaded reader stress confirming active pins block reclamation
+    // and epoch progression remains safe across concurrent pin/unpin.
+    const READER_COUNT: usize = 4;
     let stop = Arc::new(AtomicBool::new(false));
+    let pinned_barrier = Arc::new(Barrier::new(READER_COUNT + 1));
+    let release_barrier = Arc::new(Barrier::new(READER_COUNT + 1));
     let mut handles = Vec::new();
-    for _ in 0..4 {
+    for _ in 0..READER_COUNT {
         let t = Arc::clone(&tracker);
         let s = Arc::clone(&stop);
+        let pinned = Arc::clone(&pinned_barrier);
+        let release = Arc::clone(&release_barrier);
         handles.push(thread::spawn(move || {
             let mut pins = 0usize;
-            while !s.load(Ordering::Relaxed) {
+            {
+                let _g = t.enter();
+                pins += 1;
+                pinned.wait();
+                release.wait();
+            }
+            while !s.load(Ordering::Acquire) {
                 let _g = t.enter();
                 pins += 1;
             }
@@ -360,12 +372,18 @@ fn rcu_epoch_reclamation_waits_for_active_readers() {
         }));
     }
 
-    let mut last_retire = 0u64;
+    // All reader threads are now guaranteed to be started and actively pinned.
+    pinned_barrier.wait();
+    let active_retire = tracker.advance_epoch();
+    assert!(!tracker.can_reclaim(active_retire));
+    release_barrier.wait();
+
+    let mut last_retire = active_retire;
     for _ in 0..100 {
         last_retire = tracker.advance_epoch();
         thread::yield_now();
     }
-    stop.store(true, Ordering::Relaxed);
+    stop.store(true, Ordering::Release);
     for h in handles {
         h.join().expect("reader thread finished");
     }

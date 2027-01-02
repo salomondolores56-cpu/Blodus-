@@ -1774,15 +1774,11 @@ fn smtlib2_snapshot_and_optional_z3_for_struct_enum_match_result() {
         ]))
     );
 
-    let Some(z3) = Z3ProcessSolver::detect() else {
-        return;
-    };
-    let z3_verifier = Verifier::new(Box::new(z3));
     let src = r#"
         struct Pair { a: i64, b: i64 }
         fn add_pair(p: Pair) -> Result<i64, i64>
             uses(none)
-            requires p.a >= 0 && p.b >= 0
+            requires p.a >= 0 && p.a <= 1000000 && p.b >= 0 && p.b <= 1000000
             ensures match result { Ok(s) => s == p.a + p.b && s >= 0, Err(_) => false }
         {
             return Ok(p.a + p.b);
@@ -1796,12 +1792,101 @@ fn smtlib2_snapshot_and_optional_z3_for_struct_enum_match_result() {
         }
     "#;
     let hir = build_hir("z3_m3.bld", src);
+
+    let builtin = builtin_verifier();
+    let (bs_ok, _, bd_ok) = builtin.verify_function(&hir, &NodeId::from("add_pair"));
+    assert_eq!(bs_ok, NodeStatus::Verified, "builtin diags: {bd_ok:?}");
+    assert!(bd_ok.is_empty(), "builtin diags: {bd_ok:?}");
+
+    let (bs_bad, _, bd_bad) = builtin.verify_function(&hir, &NodeId::from("bad_pair"));
+    assert_eq!(bs_bad, NodeStatus::Failed, "builtin diags: {bd_bad:?}");
+    assert!(bd_bad.iter().any(|d| d.code == "E4001"), "{bd_bad:?}");
+
+    let Some(z3) = Z3ProcessSolver::detect() else {
+        return;
+    };
+    let z3_verifier = Verifier::new(Box::new(z3));
     let (s_ok, _, d_ok) = z3_verifier.verify_function(&hir, &NodeId::from("add_pair"));
     assert_eq!(s_ok, NodeStatus::Verified, "z3 diags: {d_ok:?}");
 
     let (s_bad, _, d_bad) = z3_verifier.verify_function(&hir, &NodeId::from("bad_pair"));
     assert_eq!(s_bad, NodeStatus::Failed, "z3 diags: {d_bad:?}");
     assert!(d_bad.iter().any(|d| d.code == "E4001"), "{d_bad:?}");
+}
+
+#[test]
+fn unbounded_i64_sum_in_result_and_option_payloads_report_e4005() {
+    let src = r#"
+        struct Pair { a: i64, b: i64 }
+
+        fn add_pair_unbounded(p: Pair) -> Result<i64, i64>
+            uses(none)
+            requires p.a >= 0 && p.b >= 0
+            ensures match result { Ok(s) => s == p.a + p.b && s >= 0, Err(_) => false }
+        {
+            return Ok(p.a + p.b);
+        }
+
+        fn add_pair_option_unbounded(p: Pair) -> Option<i64>
+            uses(none)
+            requires p.a >= 0 && p.b >= 0
+        {
+            return Some(p.a + p.b);
+        }
+    "#;
+    let hir = build_hir("unbounded_pair_e4005.bld", src);
+    let builtin = builtin_verifier();
+
+    let (s_res, _, d_res) = builtin.verify_function(&hir, &NodeId::from("add_pair_unbounded"));
+    assert_eq!(s_res, NodeStatus::Failed, "diags: {d_res:?}");
+    let err_res = d_res
+        .iter()
+        .find(|d| d.code == "E4005")
+        .unwrap_or_else(|| panic!("expected E4005 for add_pair_unbounded, got: {d_res:?}"));
+    let ce_res = err_res
+        .counterexample
+        .as_ref()
+        .expect("counterexample for add_pair_unbounded");
+    match ce_res.get("result.ok") {
+        Some(CounterexampleValue::Str(val)) => {
+            let parsed = val.parse::<i128>().expect("i128 overflow string");
+            assert!(
+                parsed > i64::MAX as i128,
+                "expected result.ok > i64::MAX, got {parsed}"
+            );
+        }
+        other => panic!("expected overflowing result.ok counterexample, got: {other:?}"),
+    }
+
+    let (s_opt, _, d_opt) =
+        builtin.verify_function(&hir, &NodeId::from("add_pair_option_unbounded"));
+    assert_eq!(s_opt, NodeStatus::Failed, "diags: {d_opt:?}");
+    let err_opt = d_opt
+        .iter()
+        .find(|d| d.code == "E4005")
+        .unwrap_or_else(|| panic!("expected E4005 for add_pair_option_unbounded, got: {d_opt:?}"));
+    let ce_opt = err_opt
+        .counterexample
+        .as_ref()
+        .expect("counterexample for add_pair_option_unbounded");
+    match ce_opt.get("result.some") {
+        Some(CounterexampleValue::Str(val)) => {
+            let parsed = val.parse::<i128>().expect("i128 overflow string");
+            assert!(
+                parsed > i64::MAX as i128,
+                "expected result.some > i64::MAX, got {parsed}"
+            );
+        }
+        other => panic!("expected overflowing result.some counterexample, got: {other:?}"),
+    }
+
+    if let Some(z3) = Z3ProcessSolver::detect() {
+        let z3_verifier = Verifier::new(Box::new(z3));
+        let (zs_res, _, zd_res) =
+            z3_verifier.verify_function(&hir, &NodeId::from("add_pair_unbounded"));
+        assert_eq!(zs_res, NodeStatus::Failed, "z3 diags: {zd_res:?}");
+        assert!(zd_res.iter().any(|d| d.code == "E4005"), "{zd_res:?}");
+    }
 }
 
 struct RecordingBackend {

@@ -19,10 +19,10 @@ use blodus_hir::{HirFunction, HirModule, HirNode, HirNodeKind, NodeId};
 use blodus_smg::{NodeHash, SemanticGraph, SemanticMemoryGraph};
 
 use encode::{
-    bind_param, collect_local_sorts, encode_return_contract, resolve_type_expr, EncodeCtx,
-    EnumTable, ResolvedType,
+    bind_param, collect_local_sorts, encode_return_contract, join_leaf, preregister_unit_enums,
+    resolve_type_expr, EncodeCtx, EnumTable, ResolvedType,
 };
-use interp::eval_function;
+use interp::{eval_function, EvalVal};
 use solver::{auto_backend, SatResult, SmtBackend, SmtQuery};
 use term::{Model, Sort, Term, Value};
 use wp::{
@@ -33,7 +33,7 @@ use wp::{
 pub const CRATE_NAME: &str = "blodus-verifier";
 
 /// Versión del motor WP; cambiarla invalida automáticamente pruebas cacheadas en `redb`.
-pub const VERIFIER_VERSION: &str = "rattle-wp-2";
+pub const VERIFIER_VERSION: &str = "rattle-wp-3";
 
 /// Calcula la clave de caché en `blodus-smg` combinando `VERIFIER_VERSION` y el hash del nodo.
 ///
@@ -194,6 +194,7 @@ impl Verifier {
         func: &HirFunction,
     ) -> (NodeStatus, usize, Vec<Diagnostic>) {
         let mut enums = EnumTable::default();
+        preregister_unit_enums(module, &mut enums);
         let mut sorts = BTreeMap::new();
         let mut warnings = Vec::new();
 
@@ -570,22 +571,20 @@ impl Verifier {
                 ));
             }
 
-            // Añadir dominio de parámetros con sort `Enum(...)`.
-            for param in &func.params {
-                if let Some(ResolvedType::Scalar {
-                    sort: Sort::Enum(ty_name),
-                    ..
-                }) = ectx.param_types.get(&param.name)
-                {
-                    let ids = ectx.enums.ids_for_type(ty_name);
-                    if !ids.is_empty() {
-                        let v = Term::Var(param.name.clone());
-                        let dom = Term::or_all(
-                            ids.into_iter()
-                                .map(|id| Term::cmp(term::CmpOp::Eq, v.clone(), Term::Int(id))),
-                        );
-                        pre_parts.push(dom);
-                    }
+            // Añadir dominio de hojas con sort `Enum(...)` (incluyendo campos anidados).
+            for ev in &ectx.enum_vars {
+                let ids = ectx.enums.ids_for_type(&ev.enum_name);
+                if !ids.is_empty() {
+                    let v = Term::Var(ev.var_name.clone());
+                    let dom = Term::or_all(
+                        ids.into_iter()
+                            .map(|id| Term::cmp(term::CmpOp::Eq, v.clone(), Term::Int(id))),
+                    );
+                    let c = match &ev.guard {
+                        Some(g) => Term::implies(g.clone(), dom),
+                        None => dom,
+                    };
+                    pre_parts.push(c);
                 }
             }
 
@@ -716,7 +715,7 @@ fn build_counterexample(
     let mut ce = BTreeMap::new();
 
     for (name, val) in model {
-        if name.contains('#') || name == "result" {
+        if name.contains('#') || name == "result" || name.starts_with("result.") {
             continue;
         }
         let sort = if let Some((arr_name, _)) = name.split_once('@') {
@@ -730,18 +729,28 @@ fn build_counterexample(
         ce.insert(name.clone(), value_to_ce(*val, sort, enums));
     }
 
-    if let Some(res_val) = eval_function(module, caller_mod, func, model, enums) {
-        let ce_val = if let (Value::Int(id), Some(enum_name)) = (res_val, ret_enum_name) {
-            if let Some(path) = enums.name_of(enum_name, id) {
-                CounterexampleValue::Str(path.to_string())
+    match eval_function(module, caller_mod, func, model, enums) {
+        Some(EvalVal::Scalar(res_val)) => {
+            let ce_val = if let (Value::Int(id), Some(enum_name)) = (res_val, ret_enum_name) {
+                if let Some(path) = enums.name_of(enum_name, id) {
+                    CounterexampleValue::Str(path.to_string())
+                } else {
+                    value_to_ce(res_val, &Sort::Int, enums)
+                }
             } else {
-                value_to_ce(res_val, &Sort::Int, enums)
+                let ret_sort = sorts.get("result").unwrap_or(&Sort::Int);
+                value_to_ce(res_val, ret_sort, enums)
+            };
+            ce.insert("result".to_string(), ce_val);
+        }
+        Some(EvalVal::Composite(res_map)) => {
+            for (suffix, val) in res_map {
+                let key = join_leaf("result", &suffix);
+                let sort = sorts.get(&key).unwrap_or(&Sort::Int);
+                ce.insert(key, value_to_ce(val, sort, enums));
             }
-        } else {
-            let ret_sort = sorts.get("result").unwrap_or(&Sort::Int);
-            value_to_ce(res_val, ret_sort, enums)
-        };
-        ce.insert("result".to_string(), ce_val);
+        }
+        None => {}
     }
 
     ce

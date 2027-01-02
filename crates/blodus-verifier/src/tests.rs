@@ -490,8 +490,8 @@ fn optional_z3_cross_check() {
 }
 
 #[test]
-fn verifier_version_is_rattle_wp_2() {
-    assert_eq!(VERIFIER_VERSION, "rattle-wp-2");
+fn verifier_version_is_rattle_wp_3() {
+    assert_eq!(VERIFIER_VERSION, "rattle-wp-3");
 }
 
 #[test]
@@ -1234,12 +1234,12 @@ fn handles_struct_enum_match_and_str_without_panics() {
     assert_eq!(s_unit, NodeStatus::Verified, "diags: {d_unit:?}");
 
     let (s_lit, _, d_lit) = verifier.verify_function(&hir, &NodeId::from("use_struct_lit"));
-    assert_eq!(s_lit, NodeStatus::Unsupported);
-    assert!(d_lit.iter().any(|d| d.code == "W4003"));
+    assert_eq!(s_lit, NodeStatus::Verified, "diags: {d_lit:?}");
+    assert!(d_lit.is_empty(), "diags: {d_lit:?}");
 
     let (s_match, _, d_match) = verifier.verify_function(&hir, &NodeId::from("use_match"));
-    assert_eq!(s_match, NodeStatus::Unsupported);
-    assert!(d_match.iter().any(|d| d.code == "W4003"));
+    assert_eq!(s_match, NodeStatus::Verified, "diags: {d_match:?}");
+    assert!(d_match.is_empty(), "diags: {d_match:?}");
 }
 
 #[test]
@@ -1287,4 +1287,1136 @@ fn handles_arena_blocks_and_arena_builtins_without_panics() {
             "{fn_name}: {diags:?}"
         );
     }
+}
+
+#[test]
+fn verifies_nested_structs_literals_mutations_and_loops() {
+    let src = r#"
+        struct Header {
+            id: i64,
+            priority: u8,
+        }
+
+        struct Order {
+            header: Header,
+            qty: i64,
+            price: i64,
+        }
+
+        fn make_order(id: i64, prio: u8, qty: i64, price: i64) -> Order
+            uses(none)
+            requires qty > 0 && price >= 0
+            ensures result.header.id == id && result.header.priority == prio
+            ensures result.qty == qty && result.price == price
+        {
+            return Order {
+                header: Header { id: id, priority: prio },
+                qty: qty,
+                price: price,
+            };
+        }
+
+        fn bump_order(o: read Order, delta: i64) -> Order
+            uses(none)
+            requires o.header.id >= 0 && o.header.id <= 1000000
+            requires delta >= 0 && o.qty >= 0 && o.qty <= 1000 && delta <= 1000
+            ensures result.header.id == o.header.id + 1
+            ensures result.qty == o.qty + delta
+        {
+            let mut copy = o;
+            copy.header.id += 1;
+            copy.qty = copy.qty + delta;
+            return copy;
+        }
+
+        fn sum_steps_in_struct(n: i64) -> i64
+            uses(none)
+            requires n >= 0 && n <= 100
+            ensures result == n
+        {
+            let mut h = Header { id: 0, priority: 5 };
+            let mut i = 0;
+            while i < n
+                invariant 0 <= i && i <= n
+                invariant h.id == i && h.priority == 5
+                decreases n - i
+            {
+                h.id += 1;
+                i += 1;
+            }
+            return h.id;
+        }
+
+        fn call_with_composite_expr(a: i64) -> i64
+            uses(none)
+            requires a > 0 && a <= 100
+            ensures result == a + 1
+        {
+            let o = make_order(7, 1, a, 10);
+            let o2 = bump_order(o, 1);
+            return o2.qty;
+        }
+    "#;
+    let hir = build_hir("structs_m3.bld", src);
+    let verifier = builtin_verifier();
+
+    for name in [
+        "make_order",
+        "bump_order",
+        "sum_steps_in_struct",
+        "call_with_composite_expr",
+    ] {
+        let (status, _, diags) = verifier.verify_function(&hir, &NodeId::from(name));
+        assert_eq!(status, NodeStatus::Verified, "{name}: {diags:?}");
+        assert!(diags.is_empty(), "{name}: {diags:?}");
+    }
+}
+
+#[test]
+fn verifies_payload_enums_and_match_expr_and_blocks() {
+    let src = r#"
+        enum Mode {
+            Idle,
+            Active,
+        }
+
+        struct Config {
+            scale: i64,
+            offset: i64,
+        }
+
+        enum Event {
+            Reset,
+            Tick(i64),
+            Move(i64, i64),
+            Configure(Config),
+        }
+
+        fn eval_event(ev: Event, base: i64) -> i64
+            uses(none)
+            requires base >= 0 && base <= 100
+            requires match ev {
+                Event::Reset => true,
+                Event::Tick(p) => p >= -1000 && p <= 1000,
+                Event::Move(dx, dy) => dx >= -1000 && dx <= 1000 && dy >= -1000 && dy <= 1000,
+                Event::Configure(cfg) => cfg.scale >= -1000 && cfg.scale <= 1000 && cfg.offset >= -1000 && cfg.offset <= 1000,
+            }
+            ensures match ev {
+                Event::Reset => result == 0,
+                Event::Tick(p) => result == base + p,
+                Event::Move(dx, dy) => result == base + dx + dy,
+                Event::Configure(cfg) => result == cfg.scale + cfg.offset,
+            }
+        {
+            let mult = match ev {
+                Event::Reset => 0,
+                Event::Tick(p) => base + p,
+                Event::Move(dx, dy) => base + dx + dy,
+                Event::Configure(cfg) => cfg.scale + cfg.offset,
+            };
+            return mult;
+        }
+
+        fn block_match_mutation(ev: Event, mode: Mode) -> i64
+            uses(none)
+            requires match ev {
+                Event::Reset => true,
+                Event::Tick(p) => p >= 0 && p <= 1000,
+                Event::Move(dx, dy) => dx >= 0 && dy >= 0 && dx <= 1000 && dy <= 1000,
+                Event::Configure(cfg) => cfg.scale >= 0 && cfg.offset >= 0 && cfg.scale <= 1000 && cfg.offset <= 1000,
+            }
+            ensures result >= 0
+        {
+            let mut score = 0;
+            match ev {
+                Event::Reset => {
+                    score = 0;
+                }
+                Event::Tick(p) => {
+                    let factor = match mode {
+                        Mode::Idle => 1,
+                        Mode::Active => 2,
+                    };
+                    score += p * factor;
+                }
+                Event::Move(dx, dy) => {
+                    score += dx + dy;
+                }
+                Event::Configure(cfg) => {
+                    score = cfg.scale + cfg.offset;
+                }
+            }
+            return score;
+        }
+
+        fn pattern_shadowing_no_capture(x: i64, ev: Event) -> i64
+            uses(none)
+            requires x == 42
+            ensures result == 42
+        {
+            let mut acc = 0;
+            match ev {
+                Event::Tick(x) => {
+                    acc = x;
+                }
+                _ => {
+                    acc = 1;
+                }
+            }
+            let _unused = acc;
+            return x;
+        }
+    "#;
+    let hir = build_hir("enum_match_m3.bld", src);
+    let verifier = builtin_verifier();
+
+    for name in [
+        "eval_event",
+        "block_match_mutation",
+        "pattern_shadowing_no_capture",
+    ] {
+        let (status, _, diags) = verifier.verify_function(&hir, &NodeId::from(name));
+        assert_eq!(status, NodeStatus::Verified, "{name}: {diags:?}");
+        assert!(diags.is_empty(), "{name}: {diags:?}");
+    }
+}
+
+#[test]
+fn verifies_option_result_and_try_operator() {
+    let src = r#"
+        enum OrderErr {
+            ZeroQty,
+            TooLarge,
+        }
+
+        struct Order {
+            qty: i64,
+            fee: i64,
+        }
+
+        fn check_positive(x: i64) -> Option<i64>
+            uses(none)
+            ensures x > 0 ==> match result { Some(v) => v == x, None => false }
+            ensures x <= 0 ==> match result { Some(_) => false, None => true }
+        {
+            if x > 0 {
+                return Some(x);
+            }
+            return None;
+        }
+
+        fn add_positive(a: i64, b: i64) -> Option<i64>
+            uses(none)
+            requires a <= 1000 && b <= 1000
+            ensures (a > 0 && b > 0) ==> match result { Some(v) => v == a + b, None => false }
+            ensures (a <= 0 || b <= 0) ==> match result { Some(_) => false, None => true }
+        {
+            let va = check_positive(a)?;
+            let vb = check_positive(b)?;
+            return Some(va + vb);
+        }
+
+        fn validate_qty(qty: i64) -> Result<i64, OrderErr>
+            uses(none)
+            ensures qty <= 0 ==> match result { Ok(_) => false, Err(e) => e == OrderErr::ZeroQty }
+            ensures qty > 1000 ==> match result { Ok(_) => false, Err(e) => e == OrderErr::TooLarge }
+            ensures (qty > 0 && qty <= 1000) ==> match result { Ok(v) => v == qty && v > 0, Err(_) => false }
+        {
+            if qty <= 0 {
+                return Err(OrderErr::ZeroQty);
+            }
+            if qty > 1000 {
+                return Err(OrderErr::TooLarge);
+            }
+            return Ok(qty);
+        }
+
+        fn settle_order(o: read Order) -> Result<i64, OrderErr>
+            uses(none)
+            requires o.fee >= 0 && o.fee <= 100
+            ensures match result {
+                Ok(total) => total >= 10 && total <= 10100 && o.qty > 0 && o.qty <= 1000,
+                Err(e) => (e == OrderErr::ZeroQty && o.qty <= 0) || (e == OrderErr::TooLarge && o.qty > 1000),
+            }
+        {
+            let q = validate_qty(o.qty)?;
+            return Ok(q * 10 + o.fee);
+        }
+
+        fn missing_return_after_try(opt: Option<i64>) -> Option<i64> uses(none) {
+            let _v = opt?;
+        }
+
+        type SmallU8 = u8 where self <= 100;
+
+        fn bad_ret_bounds_in_option(x: u8) -> Option<SmallU8> uses(none) {
+            return Some(x);
+        }
+    "#;
+    let hir = build_hir("opt_res_m3.bld", src);
+    let verifier = builtin_verifier();
+
+    for name in [
+        "check_positive",
+        "add_positive",
+        "validate_qty",
+        "settle_order",
+    ] {
+        let (status, _, diags) = verifier.verify_function(&hir, &NodeId::from(name));
+        assert_eq!(status, NodeStatus::Verified, "{name}: {diags:?}");
+        assert!(diags.is_empty(), "{name}: {diags:?}");
+    }
+
+    let (s_mr, _, d_mr) = verifier.verify_function(&hir, &NodeId::from("missing_return_after_try"));
+    assert_eq!(s_mr, NodeStatus::Failed);
+    assert!(d_mr.iter().any(|d| d.code == "E4008"), "d_mr: {d_mr:?}");
+
+    let (s_u8, _, d_u8) = verifier.verify_function(&hir, &NodeId::from("bad_ret_bounds_in_option"));
+    assert_eq!(s_u8, NodeStatus::Failed);
+    assert!(d_u8.iter().any(|d| d.code == "E4005"), "d_u8: {d_u8:?}");
+}
+
+#[test]
+fn failing_struct_match_and_try_contracts_produce_concrete_e4001_counterexamples() {
+    let src = r#"
+        struct Point {
+            x: i64,
+            y: i64,
+        }
+
+        enum Event {
+            Ping,
+            Value(i64),
+        }
+
+        fn bad_struct_ret(p: Point) -> Point
+            uses(none)
+            requires p.x >= 0 && p.x <= 10 && p.y == 5
+            ensures result.x > 5
+        {
+            return Point { x: p.x, y: p.y + 1 };
+        }
+
+        fn bad_match_arm(ev: Event) -> i64
+            uses(none)
+            ensures result >= 0
+        {
+            return match ev {
+                Event::Ping => 0,
+                Event::Value(v) => v,
+            };
+        }
+
+        fn bad_try_early(r: Result<i64, i64>) -> Result<i64, i64>
+            uses(none)
+            requires match r { Ok(v) => v >= 10, Err(e) => e <= -1 }
+            ensures match result { Ok(v) => v >= 10, Err(e) => e >= 0 }
+        {
+            let v = r?;
+            return Ok(v);
+        }
+
+        fn bad_opt_try(opt: Option<i64>) -> Option<i64>
+            uses(none)
+            ensures match result { Some(v) => v >= 0, None => false }
+        {
+            let v = opt?;
+            if v < 0 {
+                return Some(-v);
+            }
+            return Some(v);
+        }
+
+        fn require_pos_point(p: Point) -> i64
+            uses(none)
+            requires p.x > 0
+            ensures result > 0
+        {
+            return p.x;
+        }
+
+        fn bad_composite_call(a: i64) -> i64 uses(none) {
+            return require_pos_point(Point { x: a, y: 0 });
+        }
+    "#;
+    let hir = build_hir("fail_m3.bld", src);
+    let verifier = builtin_verifier();
+
+    // 1. Struct return counterexample (`result.x`, `result.y`, JSON output)
+    let (s1, _, d1) = verifier.verify_function(&hir, &NodeId::from("bad_struct_ret"));
+    assert_eq!(s1, NodeStatus::Failed);
+    let err1 = d1.iter().find(|d| d.code == "E4001").expect("E4001");
+    let ce1 = err1.counterexample.as_ref().expect("counterexample");
+    match ce1.get("p.x") {
+        Some(CounterexampleValue::Int(x)) if *x >= 0 && *x <= 5 => {}
+        other => panic!("p.x inesperado: {other:?}"),
+    }
+    assert_eq!(ce1.get("p.x"), ce1.get("result.x"));
+    assert_eq!(ce1.get("result.y"), Some(&CounterexampleValue::Int(6)));
+    let json1 = err1.to_json();
+    assert!(json1.contains("\"code\":\"E4001\""), "{json1}");
+    assert!(json1.contains("\"result.x\":"), "{json1}");
+
+    // 2. Match arm counterexample (`ev.tag == 1`, `ev.v1.0 < 0`, `result < 0`)
+    let (s2, _, d2) = verifier.verify_function(&hir, &NodeId::from("bad_match_arm"));
+    assert_eq!(s2, NodeStatus::Failed);
+    let err2 = d2.iter().find(|d| d.code == "E4001").expect("E4001");
+    let ce2 = err2.counterexample.as_ref().expect("counterexample");
+    assert_eq!(ce2.get("ev.tag"), Some(&CounterexampleValue::Int(1)));
+    match (ce2.get("ev.v1.0"), ce2.get("result")) {
+        (Some(CounterexampleValue::Int(v)), Some(CounterexampleValue::Int(res)))
+            if *v < 0 && res == v => {}
+        other => panic!("ce2 inesperado: {other:?}"),
+    }
+
+    // 3. Result + `?` early-return counterexample (`r.tag == 1`, `result.tag == 1`, `result.err <= -1`)
+    let (s3, _, d3) = verifier.verify_function(&hir, &NodeId::from("bad_try_early"));
+    assert_eq!(s3, NodeStatus::Failed);
+    let err3 = d3.iter().find(|d| d.code == "E4001").expect("E4001");
+    let ce3 = err3.counterexample.as_ref().expect("counterexample");
+    assert_eq!(ce3.get("r.tag"), Some(&CounterexampleValue::Int(1)));
+    assert_eq!(ce3.get("result.tag"), Some(&CounterexampleValue::Int(1)));
+    assert_eq!(ce3.get("result.err"), ce3.get("r.err"));
+    match ce3.get("result.err") {
+        Some(CounterexampleValue::Int(e)) if *e <= -1 => {}
+        other => panic!("result.err inesperado: {other:?}"),
+    }
+    let json3 = err3.to_json();
+    assert!(json3.contains("\"result.tag\":1"), "{json3}");
+
+    // 4. Option + `?` early-return counterexample (`opt.tag == 0`, `result.tag == 0`)
+    let (s4, _, d4) = verifier.verify_function(&hir, &NodeId::from("bad_opt_try"));
+    assert_eq!(s4, NodeStatus::Failed);
+    let err4 = d4.iter().find(|d| d.code == "E4001").expect("E4001");
+    let ce4 = err4.counterexample.as_ref().expect("counterexample");
+    assert_eq!(ce4.get("opt.tag"), Some(&CounterexampleValue::Int(0)));
+    assert_eq!(ce4.get("result.tag"), Some(&CounterexampleValue::Int(0)));
+
+    // 5. Callee with composite `struct` literal failing `requires` (`E4006`)
+    let (s5, _, d5) = verifier.verify_function(&hir, &NodeId::from("bad_composite_call"));
+    assert_eq!(s5, NodeStatus::Failed);
+    assert!(d5.iter().any(|d| d.code == "E4006"), "d5: {d5:?}");
+}
+
+#[test]
+fn str_and_result_with_str_still_emit_w4003_without_panics() {
+    let src = r#"
+        struct Named { label: str, code: i64 }
+
+        fn err_str(x: i64) -> Result<i64, str> uses(none) {
+            if x < 0 {
+                return Err("neg");
+            }
+            return Ok(x);
+        }
+
+        fn make_named(n: Named) -> i64 uses(none) {
+            return n.code;
+        }
+    "#;
+    let hir = build_hir("w4003_str.bld", src);
+    let verifier = builtin_verifier();
+
+    for name in ["err_str", "make_named"] {
+        let (status, _, diags) = verifier.verify_function(&hir, &NodeId::from(name));
+        assert_eq!(status, NodeStatus::Unsupported, "{name}: {diags:?}");
+        assert!(diags.iter().any(|d| d.code == "W4003"), "{name}: {diags:?}");
+    }
+}
+
+#[test]
+fn smtlib2_snapshot_and_optional_z3_for_struct_enum_match_result() {
+    let mut sorts = BTreeMap::new();
+    sorts.insert("o.header.id".to_string(), Sort::Int);
+    sorts.insert("res.tag".to_string(), Sort::Int);
+    sorts.insert("res.ok.x".to_string(), Sort::Int);
+    sorts.insert("ev.v1.0".to_string(), Sort::Int);
+
+    let formula = Term::and_all([
+        Term::cmp(CmpOp::Ge, Term::Var("res.tag".to_string()), Term::Int(0)),
+        Term::cmp(CmpOp::Lt, Term::Var("res.tag".to_string()), Term::Int(2)),
+        Term::eq(
+            Term::Var("o.header.id".to_string()),
+            Term::Ite(
+                Box::new(Term::eq(Term::Var("res.tag".to_string()), Term::Int(0))),
+                Box::new(Term::Var("res.ok.x".to_string())),
+                Box::new(Term::Var("ev.v1.0".to_string())),
+            ),
+        ),
+    ]);
+    let query = SmtQuery::new(sorts.clone(), formula);
+    let smt = query.to_smtlib2();
+
+    assert!(smt.contains("(declare-const |o.header.id| Int)"), "{smt}");
+    assert!(smt.contains("(declare-const |res.tag| Int)"), "{smt}");
+    assert!(smt.contains("(declare-const |res.ok.x| Int)"), "{smt}");
+    assert!(smt.contains("(declare-const |ev.v1.0| Int)"), "{smt}");
+    assert!(
+        smt.contains("(ite (= |res.tag| 0) |res.ok.x| |ev.v1.0|)"),
+        "{smt}"
+    );
+    assert!(
+        smt.contains("(get-value (|ev.v1.0| |o.header.id| |res.ok.x| |res.tag|))"),
+        "{smt}"
+    );
+
+    let parsed = parse_z3_response(
+        "sat\n((|ev.v1.0| (- 7)) (|o.header.id| 42) (|res.ok.x| 42) (|res.tag| 0))",
+        &sorts,
+    );
+    assert_eq!(
+        parsed,
+        SatResult::Sat(BTreeMap::from([
+            ("ev.v1.0".to_string(), Value::Int(-7)),
+            ("o.header.id".to_string(), Value::Int(42)),
+            ("res.ok.x".to_string(), Value::Int(42)),
+            ("res.tag".to_string(), Value::Int(0)),
+        ]))
+    );
+
+    let Some(z3) = Z3ProcessSolver::detect() else {
+        return;
+    };
+    let z3_verifier = Verifier::new(Box::new(z3));
+    let src = r#"
+        struct Pair { a: i64, b: i64 }
+        fn add_pair(p: Pair) -> Result<i64, i64>
+            uses(none)
+            requires p.a >= 0 && p.b >= 0
+            ensures match result { Ok(s) => s == p.a + p.b && s >= 0, Err(_) => false }
+        {
+            return Ok(p.a + p.b);
+        }
+        fn bad_pair(p: Pair) -> Result<i64, i64>
+            uses(none)
+            requires p.a >= 0
+            ensures match result { Ok(s) => s > 0, Err(_) => true }
+        {
+            return Ok(p.a);
+        }
+    "#;
+    let hir = build_hir("z3_m3.bld", src);
+    let (s_ok, _, d_ok) = z3_verifier.verify_function(&hir, &NodeId::from("add_pair"));
+    assert_eq!(s_ok, NodeStatus::Verified, "z3 diags: {d_ok:?}");
+
+    let (s_bad, _, d_bad) = z3_verifier.verify_function(&hir, &NodeId::from("bad_pair"));
+    assert_eq!(s_bad, NodeStatus::Failed, "z3 diags: {d_bad:?}");
+    assert!(d_bad.iter().any(|d| d.code == "E4001"), "{d_bad:?}");
+}
+
+struct RecordingBackend {
+    inner: BuiltinSolver,
+    queries: Rc<std::cell::RefCell<Vec<String>>>,
+}
+
+impl RecordingBackend {
+    fn new() -> (Self, Rc<std::cell::RefCell<Vec<String>>>) {
+        let queries = Rc::new(std::cell::RefCell::new(Vec::new()));
+        (
+            Self {
+                inner: BuiltinSolver,
+                queries: Rc::clone(&queries),
+            },
+            queries,
+        )
+    }
+}
+
+impl SmtBackend for RecordingBackend {
+    fn name(&self) -> &'static str {
+        "recording-builtin"
+    }
+
+    fn check(&self, query: &SmtQuery) -> SatResult {
+        self.queries.borrow_mut().push(query.to_smtlib2());
+        self.inner.check(query)
+    }
+}
+
+#[test]
+fn m3_1_match_pattern_binding_type_inference() {
+    let src = r#"
+        struct Pair { a: i64, b: i64 }
+        struct Outer { inner: Pair, tag_id: i64 }
+        enum Wrap {
+            Empty,
+            Boxed(Outer),
+        }
+
+        fn pick_pair(r: Result<Pair, Pair>) -> Pair
+            uses(none)
+            ensures match r {
+                Ok(p) => result.a == p.a && result.b == p.b,
+                Err(q) => result.a == q.a && result.b == q.b,
+            }
+        {
+            return match r {
+                Ok(p) => p,
+                Err(q) => q,
+            };
+        }
+
+        fn unwrap_or_false(opt: Option<bool>) -> bool
+            uses(none)
+            ensures match opt {
+                Some(b) => result == b,
+                None => !result,
+            }
+        {
+            let res = match opt {
+                Some(b) => b,
+                None => false,
+            };
+            return res;
+        }
+
+        fn unwrap_f64(r: Result<f64, f64>) -> f64
+            uses(none)
+            ensures match r {
+                Ok(a) => result == a,
+                Err(b) => result == b,
+            }
+        {
+            let x = match r {
+                Ok(a) => a,
+                Err(b) => b,
+            };
+            return x;
+        }
+
+        fn extract_nested_pair(w: Wrap) -> Pair
+            uses(none)
+            ensures match w {
+                Wrap::Empty => result.a == 0 && result.b == 0,
+                Wrap::Boxed(o) => result.a == o.inner.a && result.b == o.inner.b,
+            }
+        {
+            let p = match w {
+                Wrap::Empty => Pair { a: 0, b: 0 },
+                Wrap::Boxed(o) => o.inner,
+            };
+            return p;
+        }
+    "#;
+    let hir = build_hir("m3_1_match.bld", src);
+
+    let (backend, queries) = RecordingBackend::new();
+    let verifier = Verifier::new(Box::new(backend));
+
+    for name in [
+        "pick_pair",
+        "unwrap_or_false",
+        "unwrap_f64",
+        "extract_nested_pair",
+    ] {
+        let (status, _, diags) = verifier.verify_function(&hir, &NodeId::from(name));
+        assert_eq!(status, NodeStatus::Verified, "{name}: {diags:?}");
+        assert!(diags.is_empty(), "{name}: {diags:?}");
+    }
+
+    let all_smt = queries.borrow().join("\n");
+    assert!(
+        all_smt.contains("(declare-const |res| Bool)"),
+        "expected Bool sort for `res`, got:\n{all_smt}"
+    );
+    assert!(
+        !all_smt.contains("(declare-const |res| Int)"),
+        "unexpected Int sort for `res`:\n{all_smt}"
+    );
+    assert!(
+        all_smt.contains("(declare-const |x| Real)"),
+        "expected Real sort for `x`, got:\n{all_smt}"
+    );
+    assert!(
+        !all_smt.contains("(declare-const |x| Int)"),
+        "unexpected Int sort for `x`:\n{all_smt}"
+    );
+}
+
+#[test]
+fn bug_1_wp_for_freezes_mutated_struct_bound() {
+    let src = r#"
+        struct Point { x: i64, y: i64 }
+
+        fn wp_for_soundness_bug(n: i64) -> Point
+            uses(none)
+            requires n == 4
+            ensures result.x < 4
+        {
+            let mut p = Point { x: 0, y: n };
+            for i in 0..p.y
+                invariant p.x == i && p.y == n - i
+                decreases n - i
+            {
+                p = Point { x: p.x + 1, y: p.y - 1 };
+            }
+            return p;
+        }
+
+        fn wp_for_frozen_bound_valid(n: i64) -> Point
+            uses(none)
+            requires n == 4
+            ensures result.x == 4
+        {
+            let mut p = Point { x: 0, y: n };
+            for i in 0..p.y
+                invariant p.x == i && p.y == n - i
+                decreases n - i
+            {
+                p = Point { x: p.x + 1, y: p.y - 1 };
+            }
+            return p;
+        }
+    "#;
+    let hir = build_hir("bug1_wp_for.bld", src);
+    let verifier = builtin_verifier();
+
+    let (s_bad, _, d_bad) = verifier.verify_function(&hir, &NodeId::from("wp_for_soundness_bug"));
+    assert_eq!(s_bad, NodeStatus::Failed, "diags: {d_bad:?}");
+    let err = d_bad.iter().find(|d| d.code == "E4001").expect("E4001");
+    let ce = err.counterexample.as_ref().expect("counterexample");
+    assert_eq!(ce.get("result.x"), Some(&CounterexampleValue::Int(4)));
+
+    let (s_ok, _, d_ok) =
+        verifier.verify_function(&hir, &NodeId::from("wp_for_frozen_bound_valid"));
+    assert_eq!(s_ok, NodeStatus::Verified, "diags: {d_ok:?}");
+    assert!(d_ok.is_empty(), "diags: {d_ok:?}");
+}
+
+#[test]
+fn bug_2_unit_enum_preregisters_all_declared_variants() {
+    let src = r#"
+        enum Color { Red, Green, Blue }
+        enum OrderErr { ZeroQty, TooLarge }
+
+        fn unsound_unmentioned_enum_variant(c: Color) -> i64
+            uses(none)
+            requires c != Color::Red
+            ensures result == 1
+        {
+            if c == Color::Green {
+                return 1;
+            }
+            return 0;
+        }
+
+        fn call_with_blue() -> i64
+            uses(none)
+            ensures result == 1
+        {
+            return unsound_unmentioned_enum_variant(Color::Blue);
+        }
+
+        fn produce_order_err(qty: i64) -> Result<i64, OrderErr>
+            uses(none)
+            ensures qty <= 0 ==> match result {
+                Ok(_) => false,
+                Err(e) => e == OrderErr::ZeroQty || e != OrderErr::ZeroQty,
+            }
+        {
+            if qty <= 0 {
+                return Err(OrderErr::ZeroQty);
+            }
+            if qty > 100 {
+                return Err(OrderErr::TooLarge);
+            }
+            return Ok(qty);
+        }
+
+        fn caller_assumes_only_zero_qty(q: i64) -> bool
+            uses(none)
+            requires q > 0
+            ensures result
+        {
+            let r = produce_order_err(q);
+            return match r {
+                Ok(_) => true,
+                Err(e) => e == OrderErr::ZeroQty,
+            };
+        }
+
+        fn symbolic_enum_lazy_still_works(a: Accion) -> i64
+            uses(none)
+            requires a == Accion::Aislar || a == Accion::Permitir
+            ensures result >= 0
+        {
+            if a == Accion::Aislar {
+                return 1;
+            }
+            return 0;
+        }
+    "#;
+    let hir = build_hir("bug2_enum.bld", src);
+    let (backend, queries) = RecordingBackend::new();
+    let verifier = Verifier::new(Box::new(backend));
+
+    let (s1, _, d1) =
+        verifier.verify_function(&hir, &NodeId::from("unsound_unmentioned_enum_variant"));
+    assert_eq!(s1, NodeStatus::Failed, "diags: {d1:?}");
+    let err1 = d1.iter().find(|d| d.code == "E4001").expect("E4001");
+    let ce1 = err1.counterexample.as_ref().expect("counterexample");
+    assert_eq!(
+        ce1.get("c"),
+        Some(&CounterexampleValue::Str("Color::Blue".to_string()))
+    );
+    assert_eq!(ce1.get("result"), Some(&CounterexampleValue::Int(0)));
+
+    let (s2, _, d2) = verifier.verify_function(&hir, &NodeId::from("call_with_blue"));
+    assert_eq!(s2, NodeStatus::Verified, "diags: {d2:?}");
+
+    queries.borrow_mut().clear();
+    let (s3, _, d3) = verifier.verify_function(&hir, &NodeId::from("caller_assumes_only_zero_qty"));
+    assert_eq!(
+        s3,
+        NodeStatus::Failed,
+        "diags: {d3:?}, queries:\n{}",
+        queries.borrow().join("\n---\n")
+    );
+    assert!(d3.iter().any(|d| d.code == "E4001"), "diags: {d3:?}");
+
+    let (s4, _, d4) =
+        verifier.verify_function(&hir, &NodeId::from("symbolic_enum_lazy_still_works"));
+    assert_eq!(s4, NodeStatus::Verified, "diags: {d4:?}");
+}
+
+#[test]
+fn bug_3_combine_match_arm_values_preserves_bool_real_sorts_in_smtlib2() {
+    let src = r#"
+        fn contract_match_opt_bool(flag: bool) -> bool
+            uses(none)
+            ensures match (match flag { true => Some(true), false => None }) {
+                Some(b) => b == result,
+                None => !result,
+            }
+        {
+            return flag;
+        }
+
+        fn contract_match_res_bool(flag: bool) -> bool
+            uses(none)
+            ensures match (match flag { true => Ok(true), false => Err(1) }) {
+                Ok(b) => b == result,
+                Err(e) => !result && e == 1,
+            }
+        {
+            return flag;
+        }
+
+        fn contract_match_opt_real(flag: bool) -> f64
+            uses(none)
+            ensures match (match flag { true => Some(1.5), false => None }) {
+                Some(v) => result == v,
+                None => result == 0.0,
+            }
+        {
+            if flag {
+                return 1.5;
+            }
+            return 0.0;
+        }
+    "#;
+    let hir = build_hir("bug3_match_sorts.bld", src);
+    let (backend, queries) = RecordingBackend::new();
+    let verifier = Verifier::new(Box::new(backend));
+
+    for name in [
+        "contract_match_opt_bool",
+        "contract_match_res_bool",
+        "contract_match_opt_real",
+    ] {
+        let (status, _, diags) = verifier.verify_function(&hir, &NodeId::from(name));
+        assert_eq!(status, NodeStatus::Verified, "{name}: {diags:?}");
+        assert!(diags.is_empty(), "{name}: {diags:?}");
+    }
+
+    let all_smt = queries.borrow().join("\n");
+    assert!(
+        all_smt.contains("(ite |flag| true false)"),
+        "expected well-sorted Bool ite, got:\n{all_smt}"
+    );
+    assert!(
+        !all_smt.contains("(ite |flag| true 0)"),
+        "found ill-sorted (ite |flag| true 0) in SMT-LIB2:\n{all_smt}"
+    );
+    assert!(
+        all_smt.contains(" 0.0)") || all_smt.contains("(/ 0 1)"),
+        "expected Real default term in SMT-LIB2:\n{all_smt}"
+    );
+}
+
+#[test]
+fn bug_4_callee_array_lit_propagates_sort_and_len_to_caller_smtlib2() {
+    let src = r#"
+        fn get_from_lit_dyn(i: i64) -> i64
+            uses(none)
+            requires i >= 0 && i < 2
+            ensures result == [10, 20][i]
+        {
+            let arr = [10, 20];
+            return arr[i];
+        }
+
+        fn call_get_from_lit_dyn(idx: i64) -> i64
+            uses(none)
+            requires idx >= 0 && idx < 2
+            ensures result == 10 || result == 20
+        {
+            return get_from_lit_dyn(idx);
+        }
+
+        fn callee_req_and_ens_lits(i: i64) -> bool
+            uses(none)
+            requires i >= 0 && i < len([10, 20])
+            ensures result == [true, false][i]
+        {
+            let arr = [true, false];
+            return arr[i];
+        }
+
+        fn caller_req_and_ens_lits(idx: i64) -> bool
+            uses(none)
+            requires idx == 0
+            ensures result
+        {
+            return callee_req_and_ens_lits(idx);
+        }
+    "#;
+    let hir = build_hir("bug4_arr_lit.bld", src);
+    let (backend, queries) = RecordingBackend::new();
+    let verifier = Verifier::new(Box::new(backend));
+
+    for name in [
+        "get_from_lit_dyn",
+        "call_get_from_lit_dyn",
+        "callee_req_and_ens_lits",
+        "caller_req_and_ens_lits",
+    ] {
+        let (status, _, diags) = verifier.verify_function(&hir, &NodeId::from(name));
+        assert_eq!(status, NodeStatus::Verified, "{name}: {diags:?}");
+        assert!(diags.is_empty(), "{name}: {diags:?}");
+    }
+
+    let caller_queries: Vec<String> = queries
+        .borrow()
+        .iter()
+        .filter(|q| q.contains("call#0#get_from_lit_dyn"))
+        .cloned()
+        .collect();
+    assert!(
+        !caller_queries.is_empty(),
+        "expected call#0#get_from_lit_dyn query"
+    );
+    for q in &caller_queries {
+        assert!(
+            q.contains("(declare-const |arr#lit#0| (Array Int Int))"),
+            "expected Array Int Int declaration, got:\n{q}"
+        );
+        assert!(
+            !q.contains("(declare-const |arr#lit#0| Int)"),
+            "unexpected Int declaration for arr#lit#0:\n{q}"
+        );
+        assert!(
+            q.contains("(= |arr#lit#0.len| 2)"),
+            "expected ArrayLen constraint for arr#lit#0, got:\n{q}"
+        );
+    }
+
+    let bool_caller_queries: Vec<String> = queries
+        .borrow()
+        .iter()
+        .filter(|q| q.contains("call#0#callee_req_and_ens_lits"))
+        .cloned()
+        .collect();
+    assert!(!bool_caller_queries.is_empty());
+    for q in &bool_caller_queries {
+        assert!(
+            q.contains("(Array Int Bool)"),
+            "expected Array Int Bool declaration, got:\n{q}"
+        );
+    }
+}
+
+#[test]
+fn bug_5_none_and_err_try_with_composite_target_no_w4003() {
+    let src = r#"
+        struct Point { x: i64, y: i64 }
+        enum MyErr { Fail }
+
+        fn bug_b_none_try_struct() -> Option<Point>
+            uses(none)
+            ensures match result { Some(_) => false, None => true }
+        {
+            let p: Point = None?;
+            return Some(Point { x: p.x, y: p.y });
+        }
+
+        fn err_try_struct() -> Result<Point, MyErr>
+            uses(none)
+            ensures match result { Ok(_) => false, Err(e) => e == MyErr::Fail }
+        {
+            let p: Point = Err(MyErr::Fail)?;
+            return Ok(Point { x: p.x, y: p.y });
+        }
+
+        fn none_try_bool() -> Option<bool>
+            uses(none)
+            ensures match result { Some(_) => false, None => true }
+        {
+            let b: bool = None?;
+            return Some(b);
+        }
+    "#;
+    let hir = build_hir("bug5_try_composite.bld", src);
+    let (backend, queries) = RecordingBackend::new();
+    let verifier = Verifier::new(Box::new(backend));
+
+    for name in ["bug_b_none_try_struct", "err_try_struct", "none_try_bool"] {
+        let (status, _, diags) = verifier.verify_function(&hir, &NodeId::from(name));
+        assert_eq!(status, NodeStatus::Verified, "{name}: {diags:?}");
+        assert!(diags.is_empty(), "{name}: {diags:?}");
+    }
+
+    let all_smt = queries.borrow().join("\n");
+    assert!(
+        all_smt.contains("(declare-const |result.some| Bool)"),
+        "expected Bool sort for result.some, got:\n{all_smt}"
+    );
+}
+
+#[test]
+fn bug_6_refine_partial_local_type_traverses_nested_blocks() {
+    let src = r#"
+        struct Point { x: i64, y: i64 }
+        enum Mode { A, B }
+
+        fn bug_c_partial_local_if(flag: bool) -> i64
+            uses(none)
+            ensures flag ==> result == 3
+            ensures !flag ==> result == 0
+        {
+            let mut opt = None;
+            if flag {
+                opt = Some(Point { x: 1, y: 2 });
+            }
+            return match opt {
+                Some(p) => p.x + p.y,
+                None => 0,
+            };
+        }
+
+        fn partial_local_match_block(m: Mode) -> i64
+            uses(none)
+            ensures m == Mode::A ==> result == 10
+            ensures m == Mode::B ==> result == 0
+        {
+            let mut opt = None;
+            match m {
+                Mode::A => {
+                    opt = Some(Point { x: 4, y: 6 });
+                }
+                Mode::B => {}
+            }
+            return match opt {
+                Some(p) => p.x + p.y,
+                None => 0,
+            };
+        }
+
+        fn partial_local_for(flag: bool) -> i64
+            uses(none)
+            ensures flag ==> result == 5
+            ensures !flag ==> result == 0
+        {
+            let mut opt = None;
+            if flag {
+                for i in 0..1
+                    invariant i == 0 ==> match opt { Some(_) => false, None => true }
+                    invariant i == 1 ==> match opt { Some(p) => p.x == 2 && p.y == 3, None => false }
+                {
+                    opt = Some(Point { x: i + 2, y: 3 });
+                }
+            }
+            return match opt {
+                Some(p) => p.x + p.y,
+                None => 0,
+            };
+        }
+
+        fn partial_local_while(flag: bool) -> i64
+            uses(none)
+            ensures flag ==> result == 7
+            ensures !flag ==> result == 0
+        {
+            let mut opt = None;
+            let mut k = 0;
+            while k < 1
+                invariant k >= 0 && k <= 1
+                invariant (k == 0 || !flag) ==> match opt { Some(_) => false, None => true }
+                invariant (k == 1 && flag) ==> match opt { Some(p) => p.x == 3 && p.y == 4, None => false }
+                decreases 1 - k
+            {
+                if flag {
+                    opt = Some(Point { x: 3, y: 4 });
+                }
+                k += 1;
+            }
+            return match opt {
+                Some(p) => p.x + p.y,
+                None => 0,
+            };
+        }
+    "#;
+    let hir = build_hir("bug6_partial_local.bld", src);
+    let verifier = builtin_verifier();
+
+    for name in [
+        "bug_c_partial_local_if",
+        "partial_local_match_block",
+        "partial_local_for",
+        "partial_local_while",
+    ] {
+        let (status, _, diags) = verifier.verify_function(&hir, &NodeId::from(name));
+        assert_eq!(status, NodeStatus::Verified, "{name}: {diags:?}");
+        assert!(diags.is_empty(), "{name}: {diags:?}");
+    }
+
+    // Verify directly that `refine_partial_local_type` stops on a shadowing `let` inside a block.
+    let shadow_src = r#"
+        struct Point { x: i64, y: i64 }
+        fn shadow_stop(flag: bool) -> i64 uses(none) {
+            let mut opt = None;
+            if flag {
+                let mut opt = None;
+                opt = Some(Point { x: 1, y: 2 });
+                let _ = match opt { Some(p) => p.x, None => 0 };
+            }
+            if !flag {
+                opt = Some(42);
+            }
+            return match opt { Some(v) => v, None => 0 };
+        }
+    "#;
+    let shadow_hir = build_hir("bug6_shadow.bld", shadow_src);
+    let func = match &shadow_hir.get(&NodeId::from("shadow_stop")).unwrap().kind {
+        blodus_hir::HirNodeKind::Function(f) => f,
+        _ => unreachable!(),
+    };
+    let mut enums = crate::encode::EnumTable::default();
+    let mut sorts = BTreeMap::new();
+    let ectx = crate::encode::EncodeCtx::new(&shadow_hir, None, &mut enums, &mut sorts);
+    let refined = crate::encode::refine_partial_local_type(
+        "opt",
+        crate::encode::ResolvedType::Option(Box::new(crate::encode::ResolvedType::Unknown)),
+        &func.body.stmts[1..],
+        &ectx,
+    )
+    .expect("refine_partial_local_type");
+    assert!(
+        matches!(
+            &refined,
+            crate::encode::ResolvedType::Option(inner)
+                if matches!(inner.as_ref(), crate::encode::ResolvedType::Scalar { sort: Sort::Int, .. })
+        ),
+        "expected shadowing `let opt` in `if flag` to be skipped and outer `opt` refined to Option<Int>, got: {refined:?}"
+    );
 }

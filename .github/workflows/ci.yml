@@ -87,3 +87,56 @@ jobs:
             echo "ERROR: Expected '42' from examples/hello_verified.bld, got '$OUT_HELLO'."
             exit 1
           fi
+
+  z3-verify:
+    name: Verify with Z3
+    runs-on: ubuntu-latest
+
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Install Rust toolchain
+        uses: dtolnay/rust-toolchain@stable
+
+      - name: Cache Cargo artifacts
+        uses: Swatinem/rust-cache@v2
+
+      - name: Install Z3
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y z3
+          z3 -version
+
+      - name: Run blodus-verifier tests with Z3 available
+        run: cargo test -p blodus-verifier
+
+      - name: Verify examples with Z3 backend
+        shell: bash
+        run: |
+          cargo build --bin blodusc
+          for ex in \
+            examples/hello_verified.bld \
+            examples/verified_loop_sum.bld \
+            examples/verified_array_search.bld \
+            examples/stdlib_showcase.bld \
+            examples/structs_enums_match.bld \
+            examples/arena_return_slice.bld; do
+            OUT=$(cargo run --quiet --bin blodusc -- verify "$ex" --format=json)
+            echo "[$ex] $OUT"
+            echo "$OUT" | grep -q '"backend":"z3-smtlib2"'
+            echo "$OUT" | grep -q '"status":"ok"'
+          done
+
+          set +e
+          BROKEN_OUT=$(cargo run --quiet --bin blodusc -- verify examples/broken_contract.bld --format=json 2>&1)
+          BROKEN_RC=$?
+          set -e
+          echo "[examples/broken_contract.bld] rc=$BROKEN_RC"
+          echo "$BROKEN_OUT"
+          if [ "$BROKEN_RC" -ne 1 ]; then
+            echo "ERROR: Expected exit code 1 for broken_contract.bld, got $BROKEN_RC"
+            exit 1
+          fi
+          echo "$BROKEN_OUT" | grep -q '"backend":"z3-smtlib2"'
+          echo "$BROKEN_OUT" | grep -q '"code":"E4001"'

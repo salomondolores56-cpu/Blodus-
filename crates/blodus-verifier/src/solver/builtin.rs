@@ -798,7 +798,37 @@ fn preprocess(term: Term, sorts: &mut BTreeMap<String, Sort>) -> Term {
             let pb = preprocess(*b, sorts);
             Term::or(!pa, pb)
         }
-        Term::Not(inner) => !preprocess(*inner, sorts),
+        Term::Not(inner) => match *inner {
+            Term::Bool(b) => Term::Bool(!b),
+            Term::Not(x) => preprocess(*x, sorts),
+            Term::And(items) => {
+                let negs: Vec<Term> = items.into_iter().map(|t| !t).collect();
+                preprocess(Term::or_all(negs), sorts)
+            }
+            Term::Or(items) => {
+                let negs: Vec<Term> = items.into_iter().map(|t| !t).collect();
+                preprocess(Term::and_all(negs), sorts)
+            }
+            Term::Implies(a, b) => preprocess(Term::and(*a, !*b), sorts),
+            Term::Cmp(op, a, b) => preprocess(Term::Cmp(op.negate(), a, b), sorts),
+            other => {
+                let p = preprocess(other, sorts);
+                match p {
+                    Term::Bool(b) => Term::Bool(!b),
+                    Term::Not(x) => *x,
+                    Term::And(items) => {
+                        let negs: Vec<Term> = items.into_iter().map(|t| !t).collect();
+                        preprocess(Term::or_all(negs), sorts)
+                    }
+                    Term::Or(items) => {
+                        let negs: Vec<Term> = items.into_iter().map(|t| !t).collect();
+                        preprocess(Term::and_all(negs), sorts)
+                    }
+                    Term::Cmp(op, a, b) => Term::Cmp(op.negate(), a, b),
+                    p_other => !p_other,
+                }
+            }
+        },
         Term::And(items) => {
             let mut processed: Vec<Term> =
                 items.into_iter().map(|t| preprocess(t, sorts)).collect();

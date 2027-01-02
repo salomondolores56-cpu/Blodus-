@@ -1,0 +1,266 @@
+// Motor realista de validación y liquidación de órdenes (`v0.3.0`).
+// Combina struct, enum, match exhaustivo, Option<T>, Result<T, E>, operador `?`,
+// Arena + uses(io, alloc), std/ v2 (io, string, arena) y contratos verificados sin W4003.
+
+import std/io;
+import std/string;
+import std/arena;
+
+enum OrderTier {
+    Standard,
+    Priority,
+    Institutional,
+}
+
+enum OrderError {
+    InvalidQty,
+    InvalidPrice,
+    RiskLimitExceeded,
+    EmptyTag,
+}
+
+struct Order {
+    id: i64,
+    qty: i64,
+    unit_price: i64,
+    tier: OrderTier,
+    bonus_bps: Option<i64>,
+}
+
+struct Settlement {
+    order_id: i64,
+    gross: i64,
+    fee: i64,
+    net: i64,
+    tier: OrderTier,
+}
+
+struct OrderEnvelope {
+    label: str,
+    settlement: Settlement,
+    installments: [i64],
+}
+
+fn tier_fee(tier: OrderTier) -> i64
+    uses(none)
+    ensures result >= 5 && result <= 25
+{
+    return match tier {
+        OrderTier::Standard => 25,
+        OrderTier::Priority => 15,
+        OrderTier::Institutional => 5,
+    };
+}
+
+fn normalize_bonus(bonus: Option<i64>) -> Option<i64>
+    uses(none)
+    ensures match result {
+        Some(v) => v >= 0 && v <= 10,
+        None => true,
+    }
+{
+    let raw = bonus?;
+    if raw < 0 {
+        return Some(0);
+    }
+    if raw > 10 {
+        return Some(10);
+    }
+    return Some(raw);
+}
+
+fn compute_effective_fee(tier: OrderTier, bonus: Option<i64>) -> i64
+    uses(none)
+    ensures result >= 0 && result <= 25
+{
+    let base_fee = tier_fee(tier);
+    let discount = match normalize_bonus(bonus) {
+        Some(v) => v,
+        None => 0,
+    };
+    let mut fee = base_fee - discount;
+    if fee < 0 {
+        fee = 0;
+    }
+    return fee;
+}
+
+fn validate_order(order: Order) -> Result<i64, OrderError>
+    uses(none)
+    requires order.id > 0 && order.qty <= 1000000 && order.unit_price <= 1000000000
+    ensures match result {
+        Ok(v) => v >= 101 && v <= 1001000000,
+        Err(e) => e != OrderError::EmptyTag,
+    }
+{
+    if order.qty <= 0 {
+        return Err(OrderError::InvalidQty);
+    }
+    if order.unit_price < 100 {
+        return Err(OrderError::InvalidPrice);
+    }
+    return Ok(order.unit_price + order.qty);
+}
+
+fn settle_order(order: Order, max_gross: i64) -> Result<Settlement, OrderError>
+    uses(none)
+    requires order.id > 0 && order.qty <= 1000000 && order.unit_price <= 1000000000
+    requires max_gross >= 100 && max_gross <= 1001000000
+    ensures match result {
+        Ok(s) => s.order_id == order.id && s.net > 0 && s.gross <= max_gross && s.fee >= 5 && s.fee <= 25,
+        Err(e) => e != OrderError::EmptyTag,
+    }
+{
+    let gross = validate_order(order)?;
+    if gross > max_gross {
+        return Err(OrderError::RiskLimitExceeded);
+    }
+    let fee = tier_fee(order.tier);
+    return Ok(Settlement {
+        order_id: order.id,
+        gross: gross,
+        fee: fee,
+        net: gross - fee,
+        tier: order.tier,
+    });
+}
+
+fn apply_bonus_rebate(settled: Settlement, bonus: Option<i64>) -> i64
+    uses(none)
+    requires settled.net > 0 && settled.net <= 1001000000
+    requires settled.fee >= 5 && settled.fee <= 25
+    ensures result >= settled.net && result <= settled.net + 10
+{
+    let rebate = match normalize_bonus(bonus) {
+        Some(v) => v,
+        None => 0,
+    };
+    return settled.net + rebate;
+}
+
+fn tier_label(tier: OrderTier) -> str uses(none) {
+    return match tier {
+        OrderTier::Standard => "standard",
+        OrderTier::Priority => "priority",
+        OrderTier::Institutional => "institutional",
+    };
+}
+
+fn error_label(err: OrderError) -> str uses(none) {
+    return match err {
+        OrderError::InvalidQty => "invalid_qty",
+        OrderError::InvalidPrice => "invalid_price",
+        OrderError::RiskLimitExceeded => "risk_limit_exceeded",
+        OrderError::EmptyTag => "empty_tag",
+    };
+}
+
+fn validate_tag(tag: str) -> Result<str, OrderError> uses(none) {
+    if string::is_empty(tag) {
+        return Err(OrderError::EmptyTag);
+    }
+    if string::eq(tag, "ORD-BLOCKED") || !string::starts_with(tag, "ORD-") {
+        return Err(OrderError::EmptyTag);
+    }
+    return Ok(tag);
+}
+
+fn build_envelope(a: Arena, tag: str, order: Order, max_gross: i64) -> Result<OrderEnvelope, OrderError>
+    uses(alloc)
+{
+    let valid_tag = validate_tag(tag)?;
+    let settled = settle_order(order, max_gross)?;
+    let net_with_rebate = apply_bonus_rebate(settled, order.bonus_bps);
+    let effective_fee = compute_effective_fee(order.tier, order.bonus_bps);
+    let label = arena::join_two(a, valid_tag, ":", tier_label(settled.tier));
+    let baseline = arena::alloc_zeroed(a, 2);
+    let mut installments = arena_alloc_array(a, 2, baseline[0]);
+    installments[0] = net_with_rebate;
+    installments[1] = effective_fee + baseline[1];
+    return Ok(OrderEnvelope {
+        label: label,
+        settlement: settled,
+        installments: installments,
+    });
+}
+
+fn settle_with_scratch_arena(order: Order, max_gross: i64) -> Result<i64, OrderError>
+    uses(alloc)
+{
+    arena scratch {
+        let _audit = arena::clone_str(scratch, "audit");
+        let settled = settle_order(order, max_gross)?;
+        return Ok(settled.net);
+    }
+}
+
+fn dispatch_order(tag: str, order: Order, max_gross: i64) -> i64 uses(io, alloc) {
+    arena a {
+        let res = build_envelope(a, tag, order, max_gross);
+        match res {
+            Ok(env) => {
+                io::write_str("settled:");
+                io::write_str(env.label);
+                io::write_str(" net=");
+                io::write_line_int(env.installments[0]);
+                return env.settlement.net;
+            }
+            Err(err) => {
+                io::write_str("rejected:");
+                io::write_line(error_label(err));
+                return -1;
+            }
+        }
+    }
+}
+
+fn main() -> i64 uses(io, alloc) {
+    let o1 = Order {
+        id: 101,
+        qty: 10,
+        unit_price: 490,
+        tier: OrderTier::Priority,
+        bonus_bps: Some(4),
+    };
+    let o2 = Order {
+        id: 102,
+        qty: 20,
+        unit_price: 980,
+        tier: OrderTier::Institutional,
+        bonus_bps: None,
+    };
+    let o3 = Order {
+        id: 103,
+        qty: 0,
+        unit_price: 200,
+        tier: OrderTier::Standard,
+        bonus_bps: None,
+    };
+    let o4 = Order {
+        id: 104,
+        qty: 50,
+        unit_price: 1500,
+        tier: OrderTier::Standard,
+        bonus_bps: Some(2),
+    };
+
+    let n1 = dispatch_order("ORD-101", o1, 1000);
+    let n2 = dispatch_order("ORD-102", o2, 2000);
+    let n3 = dispatch_order("ORD-103", o3, 1000);
+    let n4 = dispatch_order("ORD-104", o4, 1000);
+    let n5 = dispatch_order("", o1, 1000);
+    let n6 = dispatch_order("ORD-BLOCKED", o1, 1000);
+
+    let scratch_ok = match settle_with_scratch_arena(o1, 1000) {
+        Ok(v) => v,
+        Err(_) => 0,
+    };
+    let scratch_err = match settle_with_scratch_arena(o3, 1000) {
+        Ok(v) => v,
+        Err(_) => -1,
+    };
+
+    io::write_str("checksum=");
+    io::write_line_int(n1 + n2 + n3 + n4 + n5 + n6 + scratch_ok + scratch_err);
+    return 0;
+}

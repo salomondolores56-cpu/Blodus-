@@ -5,6 +5,33 @@ All notable changes to this project will be documented in this file.
 The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## [0.3.0] - 2027-01-02
+
+### Added
+- **Algebraic data types & pattern matching (Hito A):**
+  - `struct` declarations, struct literals, and field mutations (`write` / `mut`).
+  - `enum` declarations with unit and tuple payloads, plus expression and statement `match` with static exhaustiveness checking (`E3005`) and recursive type cycle detection (`E3006`).
+  - Uniform 8-byte `TypeLayout` & `sret` ABI in `blodus-codegen-cranelift` (JIT + AOT) and zero-warning Rust emission in `blodus-codegen-rust` (`examples/structs_enums_match.bld`).
+- **Deterministic `Arena` memory & `uses(alloc)` (Hito B):**
+  - Scoped `arena a { ... }` bump allocator blocks with static `uses(alloc)` effect enforcement (`E3001`), `arena_alloc_array`, `arena_clone_str`, and `arena_concat_str`.
+  - Static escape analysis (`E3008`) rejecting dangling stack slices and local-arena values while enabling safe `str`, `[T]`, and `struct` returns in Cranelift (`examples/arena_return_slice.bld`).
+- **`Option<T>`, `Result<T, E>`, `?` operator & `std/` v2 (Hito C):**
+  - Built-in parameterized `Option<T>` (`Some`/`None`, `Option::Some`/`Option::None`) and `Result<T, E>` (`Ok`/`Err`, `Result::Ok`/`Result::Err`) with `match` exhaustiveness (`E3005`), SMG `BLAKE3` signature tracking, 8-byte Cranelift ABI, and zero-warning Rust codegen.
+  - Early-propagation `?` operator with type/error compatibility checking (`E3009`), payload escape analysis (`E3008`), and deterministic local `Arena` cleanup on early `?` return in Cranelift.
+  - Pure string builtins (`str_len`, `str_eq`, `str_starts_with`), unquoted slash imports (`import std/string;`, `import std/arena;`), and `std/` v2 modules (`std/string.bld`, `std/arena.bld`) embedded in `blodusc`.
+- **Extended formal verifier, Z3 CI & real-world example (Hito D):**
+  - Formal verifier (`blodus-verifier`, `rattle-wp-3`) extended to `struct` fields/literals/mutations, `enum` payloads, `Option<T>`, `Result<T, E>`, `match`, `?` early returns, and composite callee arguments/returns with concrete `E4001` counterexamples.
+  - Dedicated `z3-verify` (`Verify with Z3`) job in `.github/workflows/ci.yml` validating SMT-LIB2 export and Z3 verification (`"backend":"z3-smtlib2"`).
+  - End-to-end example `examples/verified_order_engine.bld` combining `struct`, `enum`, `match`, `Option<T>`, `Result<T, E>`, `?`, `Arena`, `std/io`, `std/string`, `std/arena`, and 6 formally verified pure functions (0 `W4003` warnings).
+  - Expanded `--release` benchmarks in `crates/blodus-cli/tests/examples_e2e_bench.rs` covering `structs_enums_match.bld`, `arena_return_slice.bld`, and `verified_order_engine.bld` (compile+run, cold vs `redb` cache verify, and `blodusc slice`).
+
+### Changed
+- Bumped `[workspace.package] version` from `0.2.0` to `0.3.0` (`blodusc --version` reports `blodusc 0.3.0`).
+- Updated `.github/workflows/ci.yml` CLI smoke tests (both `check`/`verify`/`run` and `build` AOT parity) to include `examples/structs_enums_match.bld`, `examples/arena_return_slice.bld`, and `examples/verified_order_engine.bld`.
+
+### Fixed
+- Synchronized reader startup deterministically in `blodus-runtime` RCU epoch tests.
+
 ## [0.2.0] - 2027-01-01
 
 ### Added

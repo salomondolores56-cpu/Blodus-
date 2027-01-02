@@ -61,7 +61,8 @@ jobs:
             examples/verified_array_search.bld \
             examples/stdlib_showcase.bld \
             examples/structs_enums_match.bld \
-            examples/arena_return_slice.bld; do
+            examples/arena_return_slice.bld \
+            examples/verified_order_engine.bld; do
             cargo run --quiet --bin blodusc -- check "$ex"
             cargo run --quiet --bin blodusc -- verify "$ex"
             OUT_RS=$(cargo run --quiet --bin blodusc -- run "$ex" --backend=rust | tr -d '\r')
@@ -121,7 +122,8 @@ jobs:
             examples/verified_array_search.bld \
             examples/stdlib_showcase.bld \
             examples/structs_enums_match.bld \
-            examples/arena_return_slice.bld; do
+            examples/arena_return_slice.bld \
+            examples/verified_order_engine.bld; do
             OUT=$(cargo run --quiet --bin blodusc -- verify "$ex" --format=json)
             echo "[$ex] $OUT"
             echo "$OUT" | grep -q '"backend":"z3-smtlib2"'

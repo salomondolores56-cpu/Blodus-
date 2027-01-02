@@ -677,6 +677,107 @@ fn arena_return_slice_e2e_parity() {
 }
 
 #[test]
+fn verified_order_engine_e2e_parity_verify_cache_and_slice() {
+    let file_name = "verified_order_engine.bld";
+    assert_example_check_verify_and_backend_parity(
+        file_name,
+        "settled:ORD-101:priority net=489\nsettled:ORD-102:institutional net=995\nrejected:invalid_qty\nrejected:risk_limit_exceeded\nrejected:empty_tag\nrejected:empty_tag\nchecksum=1960\n0",
+    );
+
+    let dir = TempDirGuard::new("order_engine_bench");
+    let bld = examples_dir().join(file_name);
+    let bld_str = bld.to_str().expect("utf-8 bld path");
+    let cache_db = dir.path().join("order_engine.redb");
+    let cache_flag = format!("--cache={}", cache_db.to_string_lossy());
+
+    // Cold verification with redb cache
+    let cold_start = Instant::now();
+    let cold_out = Command::new(blodusc_bin())
+        .args(["verify", bld_str, "--format=json", &cache_flag])
+        .output()
+        .expect("cold verify verified_order_engine");
+    let cold_ms = cold_start.elapsed().as_secs_f64() * 1000.0;
+    assert!(
+        cold_out.status.success(),
+        "cold verify failed: stderr={}",
+        String::from_utf8_lossy(&cold_out.stderr)
+    );
+    let cold_json = String::from_utf8_lossy(&cold_out.stdout);
+    assert!(
+        cold_json.contains("\"status\":\"ok\""),
+        "cold json: {cold_json}"
+    );
+    assert_eq!(
+        extract_json_usize(&cold_json, "failed"),
+        Some(0),
+        "cold json: {cold_json}"
+    );
+    let cold_verified = extract_json_usize(&cold_json, "verified").expect("cold verified");
+    let cold_cached = extract_json_usize(&cold_json, "cached").expect("cold cached");
+    assert!(
+        cold_verified >= 2,
+        "expected >= 2 verified functions (0 W4003), got {cold_verified}: {cold_json}"
+    );
+    assert_eq!(cold_cached, 0, "cold run must not hit cache");
+
+    // Warm verification with redb cache
+    let warm_start = Instant::now();
+    let warm_out = Command::new(blodusc_bin())
+        .args(["verify", bld_str, "--format=json", &cache_flag])
+        .output()
+        .expect("warm verify verified_order_engine");
+    let warm_ms = warm_start.elapsed().as_secs_f64() * 1000.0;
+    assert!(
+        warm_out.status.success(),
+        "warm verify failed: stderr={}",
+        String::from_utf8_lossy(&warm_out.stderr)
+    );
+    let warm_json = String::from_utf8_lossy(&warm_out.stdout);
+    let warm_verified = extract_json_usize(&warm_json, "verified").expect("warm verified");
+    let warm_cached = extract_json_usize(&warm_json, "cached").expect("warm cached");
+    assert_eq!(warm_verified, 0, "warm run must skip re-verification");
+    assert_eq!(
+        warm_cached, cold_verified,
+        "warm run must serve all verified nodes from cache"
+    );
+    let speedup = cold_ms / warm_ms.max(0.001);
+    println!(
+        "[BENCH] {file_name} verify ({cold_verified} nodes): cold={cold_ms:.2} ms, cached={warm_ms:.2} ms, speedup={speedup:.2}x"
+    );
+
+    // Context slice token reduction (including imported std/io.bld, std/string.bld, std/arena.bld)
+    let full_tokens = estimate_tokens(&fs::read_to_string(&bld).expect("read order engine"))
+        + estimate_tokens(&fs::read_to_string(std_dir().join("io.bld")).expect("read io.bld"))
+        + estimate_tokens(
+            &fs::read_to_string(std_dir().join("string.bld")).expect("read string.bld"),
+        )
+        + estimate_tokens(
+            &fs::read_to_string(std_dir().join("arena.bld")).expect("read arena.bld"),
+        );
+
+    let slice_out = Command::new(blodusc_bin())
+        .args(["slice", bld_str, "settle_order", "--format=json"])
+        .output()
+        .expect("run blodusc slice on verified_order_engine.bld");
+    assert!(
+        slice_out.status.success(),
+        "slice failed: stderr={}",
+        String::from_utf8_lossy(&slice_out.stderr)
+    );
+    let slice_json = String::from_utf8_lossy(&slice_out.stdout);
+    let slice_tokens = extract_json_usize(&slice_json, "estimated_tokens")
+        .expect("missing estimated_tokens in slice JSON");
+    let reduction_pct = (1.0 - (slice_tokens as f64 / full_tokens as f64)) * 100.0;
+    assert!(
+        reduction_pct >= 70.0,
+        "expected >= 70% token reduction for settle_order, got {reduction_pct:.2}% ({slice_tokens} / {full_tokens})"
+    );
+    println!(
+        "[BENCH] verified_order_engine slice (settle_order): slice_tokens={slice_tokens}, full_tokens={full_tokens}, reduction={reduction_pct:.2}%"
+    );
+}
+
+#[test]
 fn cli_reports_e3005_e3001_and_e3008_in_text_and_json() {
     let dir = TempDirGuard::new("v030_diags");
 

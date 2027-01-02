@@ -469,6 +469,9 @@ pub enum HirExprKind {
         scrutinee: Box<HirExpr>,
         arms: Vec<HirMatchArm>,
     },
+    Try {
+        expr: Box<HirExpr>,
+    },
 }
 
 /// Campo inicializado en un literal `struct` del HIR.
@@ -552,6 +555,16 @@ fn write_type_expr(ty: &TypeExpr, out: &mut String) {
         out.push(']');
     } else {
         out.push_str(&ty.name);
+        if !ty.type_args.is_empty() {
+            out.push('<');
+            for (i, arg) in ty.type_args.iter().enumerate() {
+                if i > 0 {
+                    out.push(',');
+                }
+                write_type_expr(arg, out);
+            }
+            out.push('>');
+        }
     }
 }
 
@@ -815,6 +828,11 @@ fn write_hir_expr(expr: &HirExpr, out: &mut String) {
             }
             out.push('}');
         }
+        HirExprKind::Try { expr } => {
+            out.push_str("try(");
+            write_hir_expr(expr, out);
+            out.push(')');
+        }
     }
 }
 
@@ -963,6 +981,11 @@ fn write_ast_expr(expr: &blodus_ast::Expr, out: &mut String) {
                 }
             }
             out.push('}');
+        }
+        ExprKind::Try { expr } => {
+            out.push_str("try(");
+            write_ast_expr(expr, out);
+            out.push(')');
         }
     }
 }

@@ -778,6 +778,9 @@ fn infer_hir_expr_sort(expr: &HirExpr, ctx: &EncodeCtx<'_>) -> Result<Sort, Enco
         HirExprKind::Match { .. } => Err(EncodeError::unsupported(
             "Expresión 'match' aún no soportada por el verificador".to_string(),
         )),
+        HirExprKind::Try { .. } => Err(EncodeError::unsupported(
+            "Operador '?' aún no soportado por el verificador".to_string(),
+        )),
         HirExprKind::Range { .. } => Err(EncodeError::unsupported(
             "Rango 'start..end' solo válido dentro de 'for' o cuantificadores".to_string(),
         )),
@@ -923,6 +926,9 @@ pub fn encode_expr(
         )),
         HirExprKind::Match { .. } => Err(EncodeError::unsupported(
             "Expresión 'match' aún no soportada por el verificador".to_string(),
+        )),
+        HirExprKind::Try { .. } => Err(EncodeError::unsupported(
+            "Operador '?' aún no soportado por el verificador".to_string(),
         )),
         HirExprKind::Quantifier {
             kind,

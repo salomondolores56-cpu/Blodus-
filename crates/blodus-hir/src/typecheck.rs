@@ -24,6 +24,8 @@ enum Ty {
     String,
     Arena,
     Slice(Box<Ty>),
+    Option(Box<Ty>),
+    Result(Box<Ty>, Box<Ty>),
     Struct(NodeId),
     Enum(NodeId),
     ImplicitEnum(String),
@@ -59,6 +61,10 @@ impl Ty {
             Ty::String => "String".to_string(),
             Ty::Arena => "Arena".to_string(),
             Ty::Slice(elem) => format!("[{}]", elem.display_name()),
+            Ty::Option(inner) => format!("Option<{}>", inner.display_name()),
+            Ty::Result(ok, err) => {
+                format!("Result<{}, {}>", ok.display_name(), err.display_name())
+            }
             Ty::Struct(id) | Ty::Enum(id) | Ty::Component(id) => id.as_str().to_string(),
             Ty::ImplicitEnum(name) => name.clone(),
             Ty::QueryEntity(_) => "query_entity".to_string(),
@@ -189,6 +195,59 @@ impl<'a> TypeChecker<'a> {
         );
     }
 
+    fn emit_e3009(&mut self, node_id: &NodeId, span: Span, message: impl Into<String>) {
+        self.diagnostics.push(
+            Diagnostic::error(DiagnosticPhase::Hir, "E3009", span, message)
+                .with_kind("invalid_try_operator")
+                .with_node_id(node_id.as_str()),
+        );
+    }
+
+    fn validate_type_expr(&mut self, owner_id: &NodeId, ty: &TypeExpr) {
+        if let Some(elem) = ty.slice_elem() {
+            self.validate_type_expr(owner_id, elem);
+            return;
+        }
+        match ty.name.as_str() {
+            "Option" => {
+                if ty.type_args.len() != 1 {
+                    self.emit_e3007(
+                        owner_id,
+                        ty.span.clone(),
+                        format!(
+                            "'Option' requiere exactamente 1 argumento de tipo, se encontraron {}",
+                            ty.type_args.len()
+                        ),
+                    );
+                }
+            }
+            "Result" => {
+                if ty.type_args.len() != 2 {
+                    self.emit_e3007(
+                        owner_id,
+                        ty.span.clone(),
+                        format!(
+                            "'Result' requiere exactamente 2 argumentos de tipo, se encontraron {}",
+                            ty.type_args.len()
+                        ),
+                    );
+                }
+            }
+            _ => {
+                if !ty.type_args.is_empty() {
+                    self.emit_e3007(
+                        owner_id,
+                        ty.span.clone(),
+                        format!("El tipo '{}' no acepta argumentos de tipo", ty.name),
+                    );
+                }
+            }
+        }
+        for arg in &ty.type_args {
+            self.validate_type_expr(owner_id, arg);
+        }
+    }
+
     fn validate_type_declarations(&mut self) {
         for id in &self.module.order {
             let Some(node) = self.module.get(id) else {
@@ -197,14 +256,23 @@ impl<'a> TypeChecker<'a> {
             match &node.kind {
                 HirNodeKind::Struct(s) => {
                     self.check_duplicate_fields(id, &s.fields);
+                    for f in &s.fields {
+                        self.validate_type_expr(id, &f.ty);
+                    }
                 }
                 HirNodeKind::Type(t) => {
                     if let BaseType::Struct(fields) = &t.base_type {
                         self.check_duplicate_fields(id, fields);
+                        for f in fields {
+                            self.validate_type_expr(id, &f.ty);
+                        }
                     }
                 }
                 HirNodeKind::Component(c) => {
                     self.check_duplicate_fields(id, &c.fields);
+                    for f in &c.fields {
+                        self.validate_type_expr(id, &f.ty);
+                    }
                 }
                 HirNodeKind::Enum(e) => {
                     let mut seen = BTreeSet::new();
@@ -215,6 +283,9 @@ impl<'a> TypeChecker<'a> {
                                 v.span.clone(),
                                 format!("Variante duplicada '{}' en enum '{}'", v.name, e.name),
                             );
+                        }
+                        for fty in &v.fields {
+                            self.validate_type_expr(id, fty);
                         }
                     }
                 }
@@ -300,6 +371,9 @@ impl<'a> TypeChecker<'a> {
         // `[T]` provee indirección (fat pointer), por lo que NO crea un ciclo de tamaño infinito.
         if ty.slice_elem().is_some() {
             return;
+        }
+        for arg in &ty.type_args {
+            self.collect_direct_type_edge(caller_mod, arg, out);
         }
         if let Some(target) = self.resolve_nominal_type_id(caller_mod, &ty.name) {
             out.push(target);
@@ -443,6 +517,23 @@ impl<'a> TypeChecker<'a> {
             let inner = self.resolve_type_expr_inner(caller_mod, elem, visited);
             return Ty::Slice(Box::new(inner));
         }
+        if ty.name == "Option" {
+            return if ty.type_args.len() == 1 {
+                let inner = self.resolve_type_expr_inner(caller_mod, &ty.type_args[0], visited);
+                Ty::Option(Box::new(inner))
+            } else {
+                Ty::Unknown
+            };
+        }
+        if ty.name == "Result" {
+            return if ty.type_args.len() == 2 {
+                let ok = self.resolve_type_expr_inner(caller_mod, &ty.type_args[0], visited);
+                let err = self.resolve_type_expr_inner(caller_mod, &ty.type_args[1], visited);
+                Ty::Result(Box::new(ok), Box::new(err))
+            } else {
+                Ty::Unknown
+            };
+        }
         self.resolve_type_name_inner(caller_mod, &ty.name, visited)
     }
 
@@ -576,9 +667,13 @@ impl<'a> TypeChecker<'a> {
         let caller_mod = node.hot_module.as_deref();
         let mut scope = ScopeStack::new();
         for p in &func.params {
+            self.validate_type_expr(&node.id, &p.ty);
             let ty = self.resolve_type_expr(caller_mod, &p.ty);
             let mutable = p.ty.access == Some(AccessMode::Write);
             scope.insert(p.name.clone(), ty, mutable);
+        }
+        if let Some(rt) = &func.return_type {
+            self.validate_type_expr(&node.id, rt);
         }
 
         let ret_ty = func
@@ -607,6 +702,7 @@ impl<'a> TypeChecker<'a> {
         let caller_mod = node.hot_module.as_deref();
         let mut scope = ScopeStack::new();
         for p in &sys.params {
+            self.validate_type_expr(&node.id, &p.ty);
             let ty = self.resolve_type_expr(caller_mod, &p.ty);
             let mutable = p.ty.access == Some(AccessMode::Write);
             scope.insert(p.name.clone(), ty, mutable);
@@ -668,6 +764,7 @@ impl<'a> TypeChecker<'a> {
             } => {
                 let val_ty = self.check_expr(fctx, scope, value);
                 let bound_ty = if let Some(ann) = ty {
+                    self.validate_type_expr(fctx.fn_id, ann);
                     let ann_ty = self.resolve_type_expr(fctx.caller_mod, ann);
                     if !self.is_assignable(&ann_ty, &val_ty) {
                         self.emit_e3007(
@@ -1040,6 +1137,9 @@ impl<'a> TypeChecker<'a> {
                 if name == "query" && fctx.system_query.is_some() {
                     return Ty::QueryEntity(fctx.fn_id.clone());
                 }
+                if name == "None" {
+                    return Ty::Option(Box::new(Ty::Unknown));
+                }
                 self.emit_e3007(
                     fctx.fn_id,
                     expr.span.clone(),
@@ -1082,6 +1182,23 @@ impl<'a> TypeChecker<'a> {
                             return Ty::Unknown;
                         }
                         return Ty::Enum(enum_id);
+                    }
+                    if segs.as_slice() == ["Option", "None"] {
+                        return Ty::Option(Box::new(Ty::Unknown));
+                    }
+                    if matches!(
+                        segs.iter()
+                            .map(String::as_str)
+                            .collect::<Vec<_>>()
+                            .as_slice(),
+                        ["Option", "Some"] | ["Result", "Ok"] | ["Result", "Err"]
+                    ) {
+                        self.emit_e3007(
+                            fctx.fn_id,
+                            expr.span.clone(),
+                            format!("'{}' requiere 1 argumento", segs.join("::")),
+                        );
+                        return Ty::Unknown;
                     }
                     return Ty::ImplicitEnum(enum_path.join("::"));
                 }
@@ -1155,6 +1272,8 @@ impl<'a> TypeChecker<'a> {
                         let eq_allowed = match (&lt, &rt) {
                             (Ty::Struct(_), _) | (_, Ty::Struct(_)) => false,
                             (Ty::Slice(_), _) | (_, Ty::Slice(_)) => false,
+                            (Ty::Option(_), _) | (_, Ty::Option(_)) => false,
+                            (Ty::Result(_, _), _) | (_, Ty::Result(_, _)) => false,
                             (Ty::Arena, _) | (_, Ty::Arena) => false,
                             (Ty::Enum(e1), Ty::Enum(e2)) if e1 == e2 => self.is_unit_only_enum(e1),
                             _ => self.unify_types(&lt, &rt).is_some(),
@@ -1487,6 +1606,91 @@ impl<'a> TypeChecker<'a> {
             HirExprKind::Match { scrutinee, arms } => {
                 self.check_match(fctx, scope, expr, scrutinee, arms)
             }
+            HirExprKind::Try { expr: inner } => self.check_try(fctx, scope, expr, inner),
+        }
+    }
+
+    fn check_try(
+        &mut self,
+        fctx: &FnCheckCtx<'_>,
+        scope: &mut ScopeStack,
+        try_expr: &HirExpr,
+        inner: &HirExpr,
+    ) -> Ty {
+        let inner_ty = self.check_expr(fctx, scope, inner);
+        if fctx.in_contract {
+            self.emit_e3009(
+                fctx.fn_id,
+                try_expr.span.clone(),
+                "El operador '?' no está permitido dentro de cláusulas de contrato",
+            );
+            return Ty::Unknown;
+        }
+        let Some(ret_ty) = fctx.expected_ret else {
+            self.emit_e3009(
+                fctx.fn_id,
+                try_expr.span.clone(),
+                "El operador '?' requiere una función con tipo de retorno 'Option' o 'Result'",
+            );
+            return Ty::Unknown;
+        };
+        match &inner_ty {
+            Ty::Unknown => Ty::Unknown,
+            Ty::Option(ok_ty) => {
+                if !matches!(ret_ty, Ty::Option(_) | Ty::Unknown) {
+                    self.emit_e3009(
+                        fctx.fn_id,
+                        try_expr.span.clone(),
+                        format!(
+                            "El operador '?' sobre '{}' es incompatible con el tipo de retorno '{}'",
+                            inner_ty.display_name(),
+                            ret_ty.display_name()
+                        ),
+                    );
+                }
+                (**ok_ty).clone()
+            }
+            Ty::Result(ok_ty, err_ty) => {
+                match ret_ty {
+                    Ty::Result(_, ret_err) => {
+                        if !self.same_error_type(err_ty, ret_err) {
+                            self.emit_e3009(
+                                fctx.fn_id,
+                                try_expr.span.clone(),
+                                format!(
+                                    "Tipo de error incompatible en operador '?': se encontró '{}', la función retorna '{}'",
+                                    err_ty.display_name(),
+                                    ret_err.display_name()
+                                ),
+                            );
+                        }
+                    }
+                    Ty::Unknown => {}
+                    _ => {
+                        self.emit_e3009(
+                            fctx.fn_id,
+                            try_expr.span.clone(),
+                            format!(
+                                "El operador '?' sobre '{}' es incompatible con el tipo de retorno '{}'",
+                                inner_ty.display_name(),
+                                ret_ty.display_name()
+                            ),
+                        );
+                    }
+                }
+                (**ok_ty).clone()
+            }
+            other => {
+                self.emit_e3009(
+                    fctx.fn_id,
+                    try_expr.span.clone(),
+                    format!(
+                        "El operador '?' requiere un operando 'Option' o 'Result', se encontró '{}'",
+                        other.display_name()
+                    ),
+                );
+                Ty::Unknown
+            }
         }
     }
 
@@ -1616,15 +1820,139 @@ impl<'a> TypeChecker<'a> {
                     }
                     return Ty::Enum(enum_id);
                 }
+                let path_strs: Vec<&str> = segs.iter().map(String::as_str).collect();
+                match path_strs.as_slice() {
+                    ["Option", "Some"] => {
+                        let arg_tys: Vec<Ty> = args
+                            .iter()
+                            .map(|a| self.check_expr(fctx, scope, a))
+                            .collect();
+                        if arg_tys.len() != 1 {
+                            self.emit_e3007(
+                                fctx.fn_id,
+                                call_expr.span.clone(),
+                                format!(
+                                    "'Option::Some' espera exactamente 1 argumento, se encontraron {}",
+                                    arg_tys.len()
+                                ),
+                            );
+                            return Ty::Option(Box::new(Ty::Unknown));
+                        }
+                        return Ty::Option(Box::new(arg_tys[0].clone()));
+                    }
+                    ["Result", "Ok"] => {
+                        let arg_tys: Vec<Ty> = args
+                            .iter()
+                            .map(|a| self.check_expr(fctx, scope, a))
+                            .collect();
+                        if arg_tys.len() != 1 {
+                            self.emit_e3007(
+                                fctx.fn_id,
+                                call_expr.span.clone(),
+                                format!(
+                                    "'Result::Ok' espera exactamente 1 argumento, se encontraron {}",
+                                    arg_tys.len()
+                                ),
+                            );
+                            return Ty::Result(Box::new(Ty::Unknown), Box::new(Ty::Unknown));
+                        }
+                        return Ty::Result(Box::new(arg_tys[0].clone()), Box::new(Ty::Unknown));
+                    }
+                    ["Result", "Err"] => {
+                        let arg_tys: Vec<Ty> = args
+                            .iter()
+                            .map(|a| self.check_expr(fctx, scope, a))
+                            .collect();
+                        if arg_tys.len() != 1 {
+                            self.emit_e3007(
+                                fctx.fn_id,
+                                call_expr.span.clone(),
+                                format!(
+                                    "'Result::Err' espera exactamente 1 argumento, se encontraron {}",
+                                    arg_tys.len()
+                                ),
+                            );
+                            return Ty::Result(Box::new(Ty::Unknown), Box::new(Ty::Unknown));
+                        }
+                        return Ty::Result(Box::new(Ty::Unknown), Box::new(arg_tys[0].clone()));
+                    }
+                    ["Option", "None"] => {
+                        for a in args {
+                            self.check_expr(fctx, scope, a);
+                        }
+                        self.emit_e3007(
+                            fctx.fn_id,
+                            call_expr.span.clone(),
+                            "'Option::None' no acepta argumentos",
+                        );
+                        return Ty::Option(Box::new(Ty::Unknown));
+                    }
+                    _ => {}
+                }
             }
         }
 
-        // 3. Builtins estándar.
+        // 3. Builtins estándar y constructores cortos Option/Result.
         let arg_tys: Vec<Ty> = args
             .iter()
             .map(|a| self.check_expr(fctx, scope, a))
             .collect();
         if let HirExprKind::Ident(name) = &callee.kind {
+            if scope.lookup(name).is_none() {
+                match name.as_str() {
+                    "Some" => {
+                        if arg_tys.len() != 1 {
+                            self.emit_e3007(
+                                fctx.fn_id,
+                                call_expr.span.clone(),
+                                format!(
+                                    "'Some' espera exactamente 1 argumento, se encontraron {}",
+                                    arg_tys.len()
+                                ),
+                            );
+                            return Ty::Option(Box::new(Ty::Unknown));
+                        }
+                        return Ty::Option(Box::new(arg_tys[0].clone()));
+                    }
+                    "Ok" => {
+                        if arg_tys.len() != 1 {
+                            self.emit_e3007(
+                                fctx.fn_id,
+                                call_expr.span.clone(),
+                                format!(
+                                    "'Ok' espera exactamente 1 argumento, se encontraron {}",
+                                    arg_tys.len()
+                                ),
+                            );
+                            return Ty::Result(Box::new(Ty::Unknown), Box::new(Ty::Unknown));
+                        }
+                        return Ty::Result(Box::new(arg_tys[0].clone()), Box::new(Ty::Unknown));
+                    }
+                    "Err" => {
+                        if arg_tys.len() != 1 {
+                            self.emit_e3007(
+                                fctx.fn_id,
+                                call_expr.span.clone(),
+                                format!(
+                                    "'Err' espera exactamente 1 argumento, se encontraron {}",
+                                    arg_tys.len()
+                                ),
+                            );
+                            return Ty::Result(Box::new(Ty::Unknown), Box::new(Ty::Unknown));
+                        }
+                        return Ty::Result(Box::new(Ty::Unknown), Box::new(arg_tys[0].clone()));
+                    }
+                    "None" => {
+                        self.emit_e3007(
+                            fctx.fn_id,
+                            call_expr.span.clone(),
+                            "'None' no acepta argumentos",
+                        );
+                        return Ty::Option(Box::new(Ty::Unknown));
+                    }
+                    _ => {}
+                }
+            }
             match name.as_str() {
                 "len" => {
                     if arg_tys.len() != 1 {
@@ -1885,6 +2213,53 @@ impl<'a> TypeChecker<'a> {
                     }
                     return Ty::Str;
                 }
+                "str_len" => {
+                    if arg_tys.len() != 1 {
+                        self.emit_e3007(
+                            fctx.fn_id,
+                            call_expr.span.clone(),
+                            "'str_len' espera exactamente 1 argumento 'str'",
+                        );
+                    } else if !matches!(arg_tys[0], Ty::Str | Ty::Unknown) {
+                        self.emit_e3007(
+                            fctx.fn_id,
+                            args[0].span.clone(),
+                            format!(
+                                "'str_len' requiere 'str', se encontró '{}'",
+                                arg_tys[0].display_name()
+                            ),
+                        );
+                    }
+                    return Ty::Int {
+                        signed: true,
+                        bits: 64,
+                    };
+                }
+                "str_eq" | "str_starts_with" => {
+                    if arg_tys.len() != 2 {
+                        self.emit_e3007(
+                            fctx.fn_id,
+                            call_expr.span.clone(),
+                            format!("'{name}' espera exactamente 2 argumentos 'str'"),
+                        );
+                    } else {
+                        for (idx, (arg_expr, arg_ty)) in args.iter().zip(arg_tys.iter()).enumerate()
+                        {
+                            if !matches!(arg_ty, Ty::Str | Ty::Unknown) {
+                                self.emit_e3007(
+                                    fctx.fn_id,
+                                    arg_expr.span.clone(),
+                                    format!(
+                                        "El argumento {} de '{name}' debe ser 'str', se encontró '{}'",
+                                        idx + 1,
+                                        arg_ty.display_name()
+                                    ),
+                                );
+                            }
+                        }
+                    }
+                    return Ty::Bool;
+                }
                 _ => {}
             }
         }
@@ -1908,7 +2283,13 @@ impl<'a> TypeChecker<'a> {
         let scrut_ty = self.check_expr(fctx, scope, scrutinee);
         let scrut_matchable = matches!(
             scrut_ty,
-            Ty::Enum(_) | Ty::Bool | Ty::Int { .. } | Ty::IntLit | Ty::Unknown
+            Ty::Enum(_)
+                | Ty::Option(_)
+                | Ty::Result(_, _)
+                | Ty::Bool
+                | Ty::Int { .. }
+                | Ty::IntLit
+                | Ty::Unknown
         );
         if !scrut_matchable {
             self.emit_e3007(
@@ -1963,17 +2344,111 @@ impl<'a> TypeChecker<'a> {
                     }
                 }
                 PatternKind::Variant { path, bindings } => {
-                    if path.len() < 2 {
-                        self.emit_e3007(
-                            fctx.fn_id,
-                            arm.pattern.span.clone(),
-                            "Patrón de variante inválido",
-                        );
-                    } else {
-                        let enum_path = &path[..path.len() - 1];
-                        let variant_name = path.last().unwrap();
-                        match &scrut_ty {
-                            Ty::Enum(expected_enum_id) => {
+                    let path_strs: Vec<&str> = path.iter().map(String::as_str).collect();
+                    match &scrut_ty {
+                        Ty::Option(inner_ty) => match path_strs.as_slice() {
+                            ["Some"] | ["Option", "Some"] => {
+                                if bindings.len() != 1 {
+                                    self.emit_e3007(
+                                        fctx.fn_id,
+                                        arm.pattern.span.clone(),
+                                        format!(
+                                            "Aridad incorrecta en patrón 'Option::Some': se esperaba 1 binding, se encontraron {}",
+                                            bindings.len()
+                                        ),
+                                    );
+                                } else {
+                                    if let PatternBindingKind::Ident(b_name) = &bindings[0].kind {
+                                        scope.insert(b_name.clone(), (**inner_ty).clone(), false);
+                                    }
+                                    covered_variants.insert("Some".to_string());
+                                }
+                            }
+                            ["None"] | ["Option", "None"] => {
+                                if !bindings.is_empty() {
+                                    self.emit_e3007(
+                                        fctx.fn_id,
+                                        arm.pattern.span.clone(),
+                                        format!(
+                                            "Aridad incorrecta en patrón 'Option::None': se esperaban 0 bindings, se encontraron {}",
+                                            bindings.len()
+                                        ),
+                                    );
+                                } else {
+                                    covered_variants.insert("None".to_string());
+                                }
+                            }
+                            _ => {
+                                self.emit_e3007(
+                                    fctx.fn_id,
+                                    arm.pattern.span.clone(),
+                                    format!(
+                                        "La variante '{}' no pertenece a 'Option'",
+                                        path.join("::")
+                                    ),
+                                );
+                            }
+                        },
+                        Ty::Result(ok_ty, err_ty) => match path_strs.as_slice() {
+                            ["Ok"] | ["Result", "Ok"] => {
+                                if bindings.len() != 1 {
+                                    self.emit_e3007(
+                                        fctx.fn_id,
+                                        arm.pattern.span.clone(),
+                                        format!(
+                                            "Aridad incorrecta en patrón 'Result::Ok': se esperaba 1 binding, se encontraron {}",
+                                            bindings.len()
+                                        ),
+                                    );
+                                } else {
+                                    if let PatternBindingKind::Ident(b_name) = &bindings[0].kind {
+                                        scope.insert(b_name.clone(), (**ok_ty).clone(), false);
+                                    }
+                                    covered_variants.insert("Ok".to_string());
+                                }
+                            }
+                            ["Err"] | ["Result", "Err"] => {
+                                if bindings.len() != 1 {
+                                    self.emit_e3007(
+                                        fctx.fn_id,
+                                        arm.pattern.span.clone(),
+                                        format!(
+                                            "Aridad incorrecta en patrón 'Result::Err': se esperaba 1 binding, se encontraron {}",
+                                            bindings.len()
+                                        ),
+                                    );
+                                } else {
+                                    if let PatternBindingKind::Ident(b_name) = &bindings[0].kind {
+                                        scope.insert(b_name.clone(), (**err_ty).clone(), false);
+                                    }
+                                    covered_variants.insert("Err".to_string());
+                                }
+                            }
+                            _ => {
+                                self.emit_e3007(
+                                    fctx.fn_id,
+                                    arm.pattern.span.clone(),
+                                    format!(
+                                        "La variante '{}' no pertenece a 'Result'",
+                                        path.join("::")
+                                    ),
+                                );
+                            }
+                        },
+                        Ty::Enum(expected_enum_id) => {
+                            if path.len() < 2 {
+                                self.emit_e3007(
+                                    fctx.fn_id,
+                                    arm.pattern.span.clone(),
+                                    format!(
+                                        "Patrón de variante '{}' incompatible con enum '{}'",
+                                        path.join("::"),
+                                        expected_enum_id
+                                    ),
+                                );
+                            } else {
+                                let enum_path = &path[..path.len() - 1];
+                                let variant_name = path.last().unwrap();
                                 let pat_enum_id =
                                     self.resolve_enum_path(fctx.caller_mod, enum_path);
                                 if pat_enum_id.as_ref() != Some(expected_enum_id) {
@@ -2039,18 +2514,18 @@ impl<'a> TypeChecker<'a> {
                                     }
                                 }
                             }
-                            Ty::Unknown => {}
-                            other => {
-                                self.emit_e3007(
-                                    fctx.fn_id,
-                                    arm.pattern.span.clone(),
-                                    format!(
-                                        "Patrón de variante '{}' incompatible con escrutador '{}'",
-                                        path.join("::"),
-                                        other.display_name()
-                                    ),
-                                );
-                            }
+                        }
+                        Ty::Unknown => {}
+                        other => {
+                            self.emit_e3007(
+                                fctx.fn_id,
+                                arm.pattern.span.clone(),
+                                format!(
+                                    "Patrón de variante '{}' incompatible con escrutador '{}'",
+                                    path.join("::"),
+                                    other.display_name()
+                                ),
+                            );
                         }
                     }
                 }
@@ -2097,6 +2572,54 @@ impl<'a> TypeChecker<'a> {
                                 .with_node_id(fctx.fn_id.as_str()),
                             );
                         }
+                    }
+                }
+                Ty::Option(_) => {
+                    let mut missing = Vec::new();
+                    if !covered_variants.contains("Some") {
+                        missing.push("Option::Some");
+                    }
+                    if !covered_variants.contains("None") {
+                        missing.push("Option::None");
+                    }
+                    if !missing.is_empty() {
+                        self.diagnostics.push(
+                            Diagnostic::error(
+                                DiagnosticPhase::Hir,
+                                "E3005",
+                                match_expr.span.clone(),
+                                format!(
+                                    "match no exhaustivo sobre 'Option': faltan variantes {}",
+                                    missing.join(", ")
+                                ),
+                            )
+                            .with_kind("non_exhaustive_match")
+                            .with_node_id(fctx.fn_id.as_str()),
+                        );
+                    }
+                }
+                Ty::Result(_, _) => {
+                    let mut missing = Vec::new();
+                    if !covered_variants.contains("Ok") {
+                        missing.push("Result::Ok");
+                    }
+                    if !covered_variants.contains("Err") {
+                        missing.push("Result::Err");
+                    }
+                    if !missing.is_empty() {
+                        self.diagnostics.push(
+                            Diagnostic::error(
+                                DiagnosticPhase::Hir,
+                                "E3005",
+                                match_expr.span.clone(),
+                                format!(
+                                    "match no exhaustivo sobre 'Result': faltan variantes {}",
+                                    missing.join(", ")
+                                ),
+                            )
+                            .with_kind("non_exhaustive_match")
+                            .with_node_id(fctx.fn_id.as_str()),
+                        );
                     }
                 }
                 Ty::Bool => {
@@ -2209,6 +2732,10 @@ impl<'a> TypeChecker<'a> {
             (Ty::Arena, Ty::Arena) => true,
             (Ty::Unit, Ty::Unit) => true,
             (Ty::Slice(e1), Ty::Slice(e2)) => self.is_assignable(e1, e2),
+            (Ty::Option(e1), Ty::Option(e2)) => self.same_error_type(e1, e2),
+            (Ty::Result(ok1, err1), Ty::Result(ok2, err2)) => {
+                self.same_error_type(ok1, ok2) && self.same_error_type(err1, err2)
+            }
             (Ty::Struct(id1), Ty::Struct(id2)) => id1 == id2,
             (Ty::Enum(id1), Ty::Enum(id2)) => id1 == id2,
             (Ty::ImplicitEnum(n1), Ty::ImplicitEnum(n2)) => n1 == n2,
@@ -2263,6 +2790,58 @@ impl<'a> TypeChecker<'a> {
                 let u = self.unify_types(e1, e2)?;
                 Some(Ty::Slice(Box::new(u)))
             }
+            (Ty::Option(e1), Ty::Option(e2)) => {
+                let u = self.unify_exact_or_lit(e1, e2)?;
+                Some(Ty::Option(Box::new(u)))
+            }
+            (Ty::Result(ok1, err1), Ty::Result(ok2, err2)) => {
+                let u_ok = self.unify_exact_or_lit(ok1, ok2)?;
+                let u_err = self.unify_exact_or_lit(err1, err2)?;
+                Some(Ty::Result(Box::new(u_ok), Box::new(u_err)))
+            }
+            _ if a == b => Some(a.clone()),
+            _ => None,
+        }
+    }
+
+    fn same_error_type(&self, a: &Ty, b: &Ty) -> bool {
+        if matches!(a, Ty::Unknown | Ty::Never) || matches!(b, Ty::Unknown | Ty::Never) {
+            return true;
+        }
+        match (a, b) {
+            (Ty::IntLit, t) | (t, Ty::IntLit) => t.is_integer(),
+            (Ty::FloatLit, t) | (t, Ty::FloatLit) => t.is_float(),
+            (Ty::Slice(e1), Ty::Slice(e2)) => self.same_error_type(e1, e2),
+            (Ty::Option(e1), Ty::Option(e2)) => self.same_error_type(e1, e2),
+            (Ty::Result(ok1, err1), Ty::Result(ok2, err2)) => {
+                self.same_error_type(ok1, ok2) && self.same_error_type(err1, err2)
+            }
+            _ => a == b,
+        }
+    }
+
+    fn unify_exact_or_lit(&self, a: &Ty, b: &Ty) -> Option<Ty> {
+        if matches!(a, Ty::Unknown | Ty::Never) {
+            return Some(b.clone());
+        }
+        if matches!(b, Ty::Unknown | Ty::Never) {
+            return Some(a.clone());
+        }
+        match (a, b) {
+            (Ty::IntLit, Ty::IntLit) => Some(Ty::IntLit),
+            (Ty::IntLit, t) | (t, Ty::IntLit) if t.is_integer() => Some(t.clone()),
+            (Ty::FloatLit, Ty::FloatLit) => Some(Ty::FloatLit),
+            (Ty::FloatLit, t) | (t, Ty::FloatLit) if t.is_float() => Some(t.clone()),
+            (Ty::Slice(e1), Ty::Slice(e2)) => {
+                Some(Ty::Slice(Box::new(self.unify_exact_or_lit(e1, e2)?)))
+            }
+            (Ty::Option(e1), Ty::Option(e2)) => {
+                Some(Ty::Option(Box::new(self.unify_exact_or_lit(e1, e2)?)))
+            }
+            (Ty::Result(ok1, err1), Ty::Result(ok2, err2)) => Some(Ty::Result(
+                Box::new(self.unify_exact_or_lit(ok1, ok2)?),
+                Box::new(self.unify_exact_or_lit(err1, err2)?),
+            )),
             _ if a == b => Some(a.clone()),
             _ => None,
         }

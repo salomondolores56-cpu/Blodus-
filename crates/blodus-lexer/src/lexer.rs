@@ -214,6 +214,7 @@ impl<'a> Lexer<'a> {
             '/' => TokenKind::Slash,
             '%' => TokenKind::Percent,
             '!' => TokenKind::Bang,
+            '?' => TokenKind::Question,
             other => {
                 let span = Span::new(&self.file, start, self.pos, line, col);
                 self.diagnostics.push(Diagnostic::error(

@@ -921,6 +921,9 @@ fn collect_modified_vars_in_expr(
                 collect_modified_vars_in_expr(&f.value, inner_locals, out);
             }
         }
+        HirExprKind::Try { expr } => {
+            collect_modified_vars_in_expr(expr, inner_locals, out);
+        }
         HirExprKind::Call { callee, args } => {
             collect_modified_vars_in_expr(callee, inner_locals, out);
             for a in args {

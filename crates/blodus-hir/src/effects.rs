@@ -564,6 +564,17 @@ fn check_expr(
                 }
             }
         }
+        HirExprKind::Try { expr } => {
+            check_expr(
+                module,
+                caller_id,
+                caller_mod,
+                caller_effects,
+                expr,
+                for_bindings,
+                diagnostics,
+            );
+        }
         HirExprKind::IntLit(_)
         | HirExprKind::FloatLit(_)
         | HirExprKind::BoolLit(_)

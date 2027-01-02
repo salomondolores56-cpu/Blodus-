@@ -38,6 +38,8 @@ enum ExprTy {
     Str,
     Arena,
     Slice(Box<ExprTy>),
+    Option(Box<ExprTy>),
+    Result(Box<ExprTy>, Box<ExprTy>),
     Struct(NodeId),
     Enum(NodeId),
     Component(NodeId),
@@ -46,8 +48,26 @@ enum ExprTy {
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
+struct EvalVal {
+    prov: Prov,
+    err_prov: Prov,
+    ty: ExprTy,
+}
+
+impl EvalVal {
+    fn scalar() -> Self {
+        Self {
+            prov: Prov::Static,
+            err_prov: Prov::Static,
+            ty: ExprTy::Scalar,
+        }
+    }
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
 struct VarEntry {
     prov: Prov,
+    err_prov: Prov,
     decl_depth: usize,
     is_param: bool,
     ty: ExprTy,
@@ -105,6 +125,7 @@ impl Env {
             for (k, v) in &mut self.scopes[i] {
                 if let Some(ov) = other.scopes[i].get(k) {
                     v.prov = v.prov.join(ov.prov);
+                    v.err_prov = v.err_prov.join(ov.err_prov);
                 }
             }
         }
@@ -153,10 +174,16 @@ impl<'a> EscapeAnalyzer<'a> {
             } else {
                 Prov::Static
             };
+            let err_prov = if self.expr_ty_has_err_ref(&ty) {
+                Prov::Param
+            } else {
+                Prov::Static
+            };
             env.insert(
                 p.name.clone(),
                 VarEntry {
                     prov,
+                    err_prov,
                     decl_depth: 0,
                     is_param: true,
                     ty,
@@ -184,10 +211,16 @@ impl<'a> EscapeAnalyzer<'a> {
             } else {
                 Prov::Static
             };
+            let err_prov = if self.expr_ty_has_err_ref(&ty) {
+                Prov::Param
+            } else {
+                Prov::Static
+            };
             env.insert(
                 p.name.clone(),
                 VarEntry {
                     prov,
+                    err_prov,
                     decl_depth: 0,
                     is_param: true,
                     ty,
@@ -248,14 +281,19 @@ impl<'a> EscapeAnalyzer<'a> {
             HirStmtKind::Let {
                 name, ty, value, ..
             } => {
-                let (prov, inferred_ty) = self.eval_expr(ctx, value, env, diags);
+                let val = self.eval_expr(ctx, value, env, diags);
                 let bound_ty = if let Some(ann) = ty {
                     self.resolve_type_expr(ctx.caller_mod, ann)
                 } else {
-                    inferred_ty
+                    val.ty
                 };
                 let effective_prov = if self.expr_ty_has_ref(&bound_ty) {
-                    prov
+                    val.prov
+                } else {
+                    Prov::Static
+                };
+                let effective_err_prov = if self.expr_ty_has_err_ref(&bound_ty) {
+                    val.err_prov
                 } else {
                     Prov::Static
                 };
@@ -263,6 +301,7 @@ impl<'a> EscapeAnalyzer<'a> {
                     name.clone(),
                     VarEntry {
                         prov: effective_prov,
+                        err_prov: effective_err_prov,
                         decl_depth: ctx.arena_depth,
                         is_param: false,
                         ty: bound_ty,
@@ -271,14 +310,16 @@ impl<'a> EscapeAnalyzer<'a> {
                 false
             }
             HirStmtKind::Assign { target, value } => {
-                let (val_prov, val_ty) = self.eval_expr(ctx, value, env, diags);
+                let val = self.eval_expr(ctx, value, env, diags);
                 let _ = self.eval_expr(ctx, target, env, diags);
                 let overwrite_whole = matches!(target.kind, HirExprKind::Ident(_));
                 self.propagate_to_target(
                     ctx,
                     target,
-                    val_prov,
-                    self.expr_ty_has_ref(&val_ty),
+                    val.prov,
+                    val.err_prov,
+                    self.expr_ty_has_ref(&val.ty),
+                    self.expr_ty_has_err_ref(&val.ty),
                     overwrite_whole,
                     &stmt.span,
                     env,
@@ -358,6 +399,7 @@ impl<'a> EscapeAnalyzer<'a> {
                         binding.clone(),
                         VarEntry {
                             prov: Prov::Static,
+                            err_prov: Prov::Static,
                             decl_depth: ctx.arena_depth,
                             is_param: false,
                             ty: ExprTy::Scalar,
@@ -384,6 +426,10 @@ impl<'a> EscapeAnalyzer<'a> {
                     ExprTy::Unknown
                 };
                 let iter_prov = env.lookup(iterable).map(|e| e.prov).unwrap_or(Prov::Static);
+                let iter_err_prov = env
+                    .lookup(iterable)
+                    .map(|e| e.err_prov)
+                    .unwrap_or(Prov::Static);
 
                 self.check_loop_fixed_point(ctx, env, diags, |this, ctx, loop_env, loop_diags| {
                     loop_env.push();
@@ -392,6 +438,11 @@ impl<'a> EscapeAnalyzer<'a> {
                         VarEntry {
                             prov: if this.expr_ty_has_ref(&elem_ty) {
                                 iter_prov
+                            } else {
+                                Prov::Static
+                            },
+                            err_prov: if this.expr_ty_has_err_ref(&elem_ty) {
+                                iter_err_prov
                             } else {
                                 Prov::Static
                             },
@@ -419,6 +470,7 @@ impl<'a> EscapeAnalyzer<'a> {
                     name.clone(),
                     VarEntry {
                         prov: Prov::LocalArena(ctx.arena_depth),
+                        err_prov: Prov::Static,
                         decl_depth: ctx.arena_depth,
                         is_param: false,
                         ty: ExprTy::Arena,
@@ -431,8 +483,8 @@ impl<'a> EscapeAnalyzer<'a> {
             }
             HirStmtKind::Return(opt_expr) => {
                 if let Some(expr) = opt_expr {
-                    let (prov, ty) = self.eval_expr(ctx, expr, env, diags);
-                    if self.expr_ty_contains_arena(&ty) {
+                    let val = self.eval_expr(ctx, expr, env, diags);
+                    if self.expr_ty_contains_arena(&val.ty) {
                         self.emit_e3008(
                             ctx.fn_id,
                             stmt.span.clone(),
@@ -440,7 +492,7 @@ impl<'a> EscapeAnalyzer<'a> {
                             diags,
                         );
                     } else {
-                        match prov {
+                        match val.prov.join(val.err_prov) {
                             Prov::LocalStack => {
                                 self.emit_e3008(
                                     ctx.fn_id,
@@ -505,17 +557,35 @@ impl<'a> EscapeAnalyzer<'a> {
         expr: &HirExpr,
         env: &mut Env,
         diags: &mut Vec<Diagnostic>,
-    ) -> (Prov, ExprTy) {
+    ) -> EvalVal {
         match &expr.kind {
             HirExprKind::IntLit(_) | HirExprKind::FloatLit(_) | HirExprKind::BoolLit(_) => {
-                (Prov::Static, ExprTy::Scalar)
+                EvalVal::scalar()
             }
-            HirExprKind::StringLit(_) => (Prov::Static, ExprTy::Str),
+            HirExprKind::StringLit(_) => EvalVal {
+                prov: Prov::Static,
+                err_prov: Prov::Static,
+                ty: ExprTy::Str,
+            },
             HirExprKind::Ident(name) => {
                 if let Some(entry) = env.lookup(name) {
-                    (entry.prov, entry.ty.clone())
+                    EvalVal {
+                        prov: entry.prov,
+                        err_prov: entry.err_prov,
+                        ty: entry.ty.clone(),
+                    }
+                } else if name == "None" {
+                    EvalVal {
+                        prov: Prov::Static,
+                        err_prov: Prov::Static,
+                        ty: ExprTy::Option(Box::new(ExprTy::Unknown)),
+                    }
                 } else {
-                    (Prov::Static, ExprTy::Unknown)
+                    EvalVal {
+                        prov: Prov::Static,
+                        err_prov: Prov::Static,
+                        ty: ExprTy::Unknown,
+                    }
                 }
             }
             HirExprKind::Path(segs) => {
@@ -523,56 +593,91 @@ impl<'a> EscapeAnalyzer<'a> {
                     if let Some(enum_id) =
                         self.resolve_enum_path(ctx.caller_mod, &segs[..segs.len() - 1])
                     {
-                        return (Prov::Static, ExprTy::Enum(enum_id));
+                        return EvalVal {
+                            prov: Prov::Static,
+                            err_prov: Prov::Static,
+                            ty: ExprTy::Enum(enum_id),
+                        };
+                    }
+                    if segs.as_slice() == ["Option", "None"] {
+                        return EvalVal {
+                            prov: Prov::Static,
+                            err_prov: Prov::Static,
+                            ty: ExprTy::Option(Box::new(ExprTy::Unknown)),
+                        };
                     }
                 }
-                (Prov::Static, ExprTy::Scalar)
+                EvalVal::scalar()
             }
             HirExprKind::Unary { expr: inner, .. } => {
                 let _ = self.eval_expr(ctx, inner, env, diags);
-                (Prov::Static, ExprTy::Scalar)
+                EvalVal::scalar()
             }
             HirExprKind::Binary { left, right, .. } => {
                 let _ = self.eval_expr(ctx, left, env, diags);
                 let _ = self.eval_expr(ctx, right, env, diags);
-                (Prov::Static, ExprTy::Scalar)
+                EvalVal::scalar()
             }
             HirExprKind::FieldAccess { object, field } => {
-                let (obj_prov, obj_ty) = self.eval_expr(ctx, object, env, diags);
-                let field_ty = self.resolve_field_ty(&obj_ty, field);
-                if self.expr_ty_has_ref(&field_ty) {
-                    (obj_prov, field_ty)
+                let obj = self.eval_expr(ctx, object, env, diags);
+                let field_ty = self.resolve_field_ty(&obj.ty, field);
+                let prov = if self.expr_ty_has_ref(&field_ty) {
+                    obj.prov
                 } else {
-                    (Prov::Static, field_ty)
+                    Prov::Static
+                };
+                let err_prov = if self.expr_ty_has_err_ref(&field_ty) {
+                    obj.prov
+                } else {
+                    Prov::Static
+                };
+                EvalVal {
+                    prov,
+                    err_prov,
+                    ty: field_ty,
                 }
             }
             HirExprKind::Index { object, index } => {
-                let (obj_prov, obj_ty) = self.eval_expr(ctx, object, env, diags);
+                let obj = self.eval_expr(ctx, object, env, diags);
                 let _ = self.eval_expr(ctx, index, env, diags);
-                let elem_ty = match obj_ty {
+                let elem_ty = match obj.ty {
                     ExprTy::Slice(elem) => *elem,
                     _ => ExprTy::Unknown,
                 };
-                if self.expr_ty_has_ref(&elem_ty) {
-                    (obj_prov, elem_ty)
+                let prov = if self.expr_ty_has_ref(&elem_ty) {
+                    obj.prov
                 } else {
-                    (Prov::Static, elem_ty)
+                    Prov::Static
+                };
+                let err_prov = if self.expr_ty_has_err_ref(&elem_ty) {
+                    obj.prov
+                } else {
+                    Prov::Static
+                };
+                EvalVal {
+                    prov,
+                    err_prov,
+                    ty: elem_ty,
                 }
             }
             HirExprKind::ArrayLit(elems) => {
                 let mut elem_ty = ExprTy::Unknown;
                 for (i, el) in elems.iter().enumerate() {
-                    let (_, t) = self.eval_expr(ctx, el, env, diags);
+                    let v = self.eval_expr(ctx, el, env, diags);
                     if i == 0 {
-                        elem_ty = t;
+                        elem_ty = v.ty;
                     }
                 }
-                (Prov::LocalStack, ExprTy::Slice(Box::new(elem_ty)))
+                EvalVal {
+                    prov: Prov::LocalStack,
+                    err_prov: Prov::Static,
+                    ty: ExprTy::Slice(Box::new(elem_ty)),
+                }
             }
             HirExprKind::Range { start, end } => {
                 let _ = self.eval_expr(ctx, start, env, diags);
                 let _ = self.eval_expr(ctx, end, env, diags);
-                (Prov::Static, ExprTy::Scalar)
+                EvalVal::scalar()
             }
             HirExprKind::Quantifier {
                 binding,
@@ -586,6 +691,7 @@ impl<'a> EscapeAnalyzer<'a> {
                     binding.clone(),
                     VarEntry {
                         prov: Prov::Static,
+                        err_prov: Prov::Static,
                         decl_depth: ctx.arena_depth,
                         is_param: false,
                         ty: ExprTy::Scalar,
@@ -593,7 +699,7 @@ impl<'a> EscapeAnalyzer<'a> {
                 );
                 let _ = self.eval_expr(ctx, body, env, diags);
                 env.pop();
-                (Prov::Static, ExprTy::Scalar)
+                EvalVal::scalar()
             }
             HirExprKind::StructLit { path, fields } => {
                 let struct_ty = self
@@ -602,23 +708,32 @@ impl<'a> EscapeAnalyzer<'a> {
                     .unwrap_or(ExprTy::Unknown);
                 let mut joined = Prov::Static;
                 for f in fields {
-                    let (fp, _) = self.eval_expr(ctx, &f.value, env, diags);
-                    joined = joined.join(fp);
+                    let fv = self.eval_expr(ctx, &f.value, env, diags);
+                    joined = joined.join(fv.prov).join(fv.err_prov);
                 }
                 if self.expr_ty_has_ref(&struct_ty) {
-                    (joined, struct_ty)
+                    EvalVal {
+                        prov: joined,
+                        err_prov: Prov::Static,
+                        ty: struct_ty,
+                    }
                 } else {
-                    (Prov::Static, struct_ty)
+                    EvalVal {
+                        prov: Prov::Static,
+                        err_prov: Prov::Static,
+                        ty: struct_ty,
+                    }
                 }
             }
             HirExprKind::Call { callee, args } => {
                 self.eval_call(ctx, expr, callee, args, env, diags)
             }
             HirExprKind::Match { scrutinee, arms } => {
-                let (scrut_prov, scrut_ty) = self.eval_expr(ctx, scrutinee, env, diags);
+                let scrut = self.eval_expr(ctx, scrutinee, env, diags);
                 let pre_env = env.clone();
                 let mut merged_env: Option<Env> = None;
                 let mut res_prov: Option<Prov> = None;
+                let mut res_err_prov: Option<Prov> = None;
                 let mut res_ty: Option<ExprTy> = None;
 
                 for arm in arms {
@@ -626,31 +741,37 @@ impl<'a> EscapeAnalyzer<'a> {
                     arm_env.push();
                     self.bind_pattern(
                         &arm.pattern.kind,
-                        scrut_prov,
-                        &scrut_ty,
+                        scrut.prov,
+                        scrut.err_prov,
+                        &scrut.ty,
                         ctx.arena_depth,
                         &mut arm_env,
                     );
 
-                    let (arm_prov, arm_ty, arm_div) = match &arm.body {
+                    let (arm_val, arm_div) = match &arm.body {
                         HirMatchArmBody::Expr(e) => {
-                            let (p, t) = self.eval_expr(ctx, e, &mut arm_env, diags);
-                            (p, t, false)
+                            let v = self.eval_expr(ctx, e, &mut arm_env, diags);
+                            (v, false)
                         }
                         HirMatchArmBody::Block(b) => {
                             let d = self.check_block(ctx, b, &mut arm_env, diags);
-                            (Prov::Static, ExprTy::Scalar, d)
+                            (EvalVal::scalar(), d)
                         }
                     };
                     arm_env.pop();
 
                     if !arm_div {
-                        if res_ty.is_none() {
-                            res_ty = Some(arm_ty);
-                        }
+                        res_ty = Some(match res_ty {
+                            None => arm_val.ty,
+                            Some(prev) => Self::merge_expr_ty(prev, arm_val.ty),
+                        });
                         res_prov = Some(match res_prov {
-                            None => arm_prov,
-                            Some(prev) => prev.join(arm_prov),
+                            None => arm_val.prov,
+                            Some(prev) => prev.join(arm_val.prov),
+                        });
+                        res_err_prov = Some(match res_err_prov {
+                            None => arm_val.err_prov,
+                            Some(prev) => prev.join(arm_val.err_prov),
                         });
                         match &mut merged_env {
                             None => merged_env = Some(arm_env),
@@ -669,7 +790,114 @@ impl<'a> EscapeAnalyzer<'a> {
                 } else {
                     Prov::Static
                 };
-                (final_prov, final_ty)
+                let final_err_prov = if self.expr_ty_has_err_ref(&final_ty) {
+                    res_err_prov.unwrap_or(Prov::Static)
+                } else {
+                    Prov::Static
+                };
+                EvalVal {
+                    prov: final_prov,
+                    err_prov: final_err_prov,
+                    ty: final_ty,
+                }
+            }
+            HirExprKind::Try { expr: inner } => {
+                let val = self.eval_expr(ctx, inner, env, diags);
+                match val.ty {
+                    ExprTy::Option(inner_ty) => {
+                        let prov = if self.expr_ty_has_ref(&inner_ty) {
+                            val.prov
+                        } else {
+                            Prov::Static
+                        };
+                        let err_prov = if self.expr_ty_has_err_ref(&inner_ty) {
+                            val.prov
+                        } else {
+                            Prov::Static
+                        };
+                        EvalVal {
+                            prov,
+                            err_prov,
+                            ty: *inner_ty,
+                        }
+                    }
+                    ExprTy::Result(ok_ty, err_ty) => {
+                        if self.expr_ty_contains_arena(&err_ty) {
+                            self.emit_e3008(
+                                ctx.fn_id,
+                                expr.span.clone(),
+                                "Escape de arena (dangling_escape): el operador '?' no puede retornar un manejador 'Arena' en 'Err'",
+                                diags,
+                            );
+                        } else {
+                            match val.err_prov {
+                                Prov::LocalStack => {
+                                    self.emit_e3008(
+                                        ctx.fn_id,
+                                        expr.span.clone(),
+                                        "Escape de pila local (dangling_escape): el operador '?' no puede retornar una referencia a un literal de array local en 'Err'",
+                                        diags,
+                                    );
+                                }
+                                Prov::LocalArena(depth) => {
+                                    self.emit_e3008(
+                                        ctx.fn_id,
+                                        expr.span.clone(),
+                                        format!(
+                                            "Escape de arena local (dangling_escape): el operador '?' no puede retornar un valor asignado en una arena local (profundidad {depth}) en 'Err'"
+                                        ),
+                                        diags,
+                                    );
+                                }
+                                Prov::Static | Prov::Param => {}
+                            }
+                        }
+                        let prov = if self.expr_ty_has_ref(&ok_ty) {
+                            val.prov
+                        } else {
+                            Prov::Static
+                        };
+                        let err_prov = if self.expr_ty_has_err_ref(&ok_ty) {
+                            val.prov
+                        } else {
+                            Prov::Static
+                        };
+                        EvalVal {
+                            prov,
+                            err_prov,
+                            ty: *ok_ty,
+                        }
+                    }
+                    ExprTy::Unknown => {
+                        match val.err_prov {
+                            Prov::LocalStack => {
+                                self.emit_e3008(
+                                    ctx.fn_id,
+                                    expr.span.clone(),
+                                    "Escape de pila local (dangling_escape): el operador '?' no puede retornar una referencia local en 'Err'",
+                                    diags,
+                                );
+                            }
+                            Prov::LocalArena(depth) => {
+                                self.emit_e3008(
+                                    ctx.fn_id,
+                                    expr.span.clone(),
+                                    format!(
+                                        "Escape de arena local (dangling_escape): el operador '?' no puede retornar un valor de arena local (profundidad {depth}) en 'Err'"
+                                    ),
+                                    diags,
+                                );
+                            }
+                            Prov::Static | Prov::Param => {}
+                        }
+                        EvalVal {
+                            prov: val.prov,
+                            err_prov: Prov::Static,
+                            ty: ExprTy::Unknown,
+                        }
+                    }
+                    _ => EvalVal::scalar(),
+                }
             }
         }
     }
@@ -680,7 +908,9 @@ impl<'a> EscapeAnalyzer<'a> {
         ctx: &FnCtx<'_>,
         target: &HirExpr,
         val_prov: Prov,
+        val_err_prov: Prov,
         val_has_ref: bool,
+        val_has_err_ref: bool,
         overwrite_whole: bool,
         span: &Span,
         env: &mut Env,
@@ -692,7 +922,8 @@ impl<'a> EscapeAnalyzer<'a> {
         let Some(info) = env.lookup(root_name).cloned() else {
             return;
         };
-        if info.is_param && val_prov == Prov::LocalStack {
+        let combined = val_prov.join(val_err_prov);
+        if info.is_param && combined == Prov::LocalStack {
             self.emit_e3008(
                 ctx.fn_id,
                 span.clone(),
@@ -702,7 +933,7 @@ impl<'a> EscapeAnalyzer<'a> {
                 diags,
             );
         }
-        if let Prov::LocalArena(val_depth) = val_prov {
+        if let Prov::LocalArena(val_depth) = combined {
             if val_depth > info.decl_depth {
                 self.emit_e3008(
                     ctx.fn_id,
@@ -717,10 +948,17 @@ impl<'a> EscapeAnalyzer<'a> {
         }
         if let Some(entry) = env.lookup_mut(root_name) {
             let effective_val_prov = if val_has_ref { val_prov } else { Prov::Static };
+            let effective_err_prov = if val_has_err_ref {
+                val_err_prov
+            } else {
+                Prov::Static
+            };
             if overwrite_whole {
                 entry.prov = effective_val_prov;
+                entry.err_prov = effective_err_prov;
             } else {
                 entry.prov = entry.prov.join(effective_val_prov);
+                entry.err_prov = entry.err_prov.join(effective_err_prov);
             }
         }
     }
@@ -733,8 +971,8 @@ impl<'a> EscapeAnalyzer<'a> {
         args: &[HirExpr],
         env: &mut Env,
         diags: &mut Vec<Diagnostic>,
-    ) -> (Prov, ExprTy) {
-        let arg_results: Vec<(Prov, ExprTy)> = args
+    ) -> EvalVal {
+        let arg_results: Vec<EvalVal> = args
             .iter()
             .map(|a| self.eval_expr(ctx, a, env, diags))
             .collect();
@@ -777,9 +1015,9 @@ impl<'a> EscapeAnalyzer<'a> {
                     continue;
                 };
                 let mut incoming = Prov::Static;
-                for (j, (aprov, aty)) in arg_results.iter().enumerate() {
-                    if j != i && self.expr_ty_has_ref(aty) {
-                        incoming = incoming.join(*aprov);
+                for (j, aval) in arg_results.iter().enumerate() {
+                    if j != i && self.expr_ty_has_ref(&aval.ty) {
+                        incoming = incoming.join(aval.prov).join(aval.err_prov);
                     }
                 }
                 if incoming != Prov::Static {
@@ -787,7 +1025,9 @@ impl<'a> EscapeAnalyzer<'a> {
                         ctx,
                         arg_expr,
                         incoming,
+                        Prov::Static,
                         true,
+                        false,
                         false,
                         &call_expr.span,
                         env,
@@ -796,20 +1036,30 @@ impl<'a> EscapeAnalyzer<'a> {
                 }
             }
 
-            if !self.expr_ty_has_ref(&ret_ty) {
-                return (Prov::Static, ret_ty);
-            }
-
             let mut joined = Prov::Static;
-            for (aprov, aty) in &arg_results {
-                if self.expr_ty_has_ref(aty) {
-                    joined = joined.join(*aprov);
+            for aval in &arg_results {
+                if self.expr_ty_has_ref(&aval.ty) {
+                    joined = joined.join(aval.prov).join(aval.err_prov);
                 }
             }
-            return (joined, ret_ty);
+            let prov = if self.expr_ty_has_ref(&ret_ty) {
+                joined
+            } else {
+                Prov::Static
+            };
+            let err_prov = if self.expr_ty_has_err_ref(&ret_ty) {
+                joined
+            } else {
+                Prov::Static
+            };
+            return EvalVal {
+                prov,
+                err_prov,
+                ty: ret_ty,
+            };
         }
 
-        // 2. Constructor de variante `Enum::Variant(args...)`.
+        // 2. Constructor de variante `Enum::Variant(args...)` y `Option::Some` / `Result::Ok` / `Result::Err`.
         if let HirExprKind::Path(segs) = &callee.kind {
             if segs.len() >= 2 {
                 if let Some(enum_id) =
@@ -817,44 +1067,139 @@ impl<'a> EscapeAnalyzer<'a> {
                 {
                     let enum_ty = ExprTy::Enum(enum_id);
                     if !self.expr_ty_has_ref(&enum_ty) {
-                        return (Prov::Static, enum_ty);
+                        return EvalVal {
+                            prov: Prov::Static,
+                            err_prov: Prov::Static,
+                            ty: enum_ty,
+                        };
                     }
                     let mut joined = Prov::Static;
-                    for (aprov, _) in &arg_results {
-                        joined = joined.join(*aprov);
+                    for aval in &arg_results {
+                        joined = joined.join(aval.prov).join(aval.err_prov);
                     }
-                    return (joined, enum_ty);
+                    return EvalVal {
+                        prov: joined,
+                        err_prov: Prov::Static,
+                        ty: enum_ty,
+                    };
+                }
+                let path_strs: Vec<&str> = segs.iter().map(String::as_str).collect();
+                match path_strs.as_slice() {
+                    ["Option", "Some"] => return self.eval_some_ctor(&arg_results),
+                    ["Result", "Ok"] => return self.eval_ok_ctor(&arg_results),
+                    ["Result", "Err"] => return self.eval_err_ctor(&arg_results),
+                    _ => {}
                 }
             }
         }
 
-        // 3. Builtins de arena y estándar.
+        // 3. Builtins de arena, strings y constructores cortos Option/Result.
         if let HirExprKind::Ident(name) = &callee.kind {
+            if env.lookup(name).is_none() {
+                match name.as_str() {
+                    "Some" => return self.eval_some_ctor(&arg_results),
+                    "Ok" => return self.eval_ok_ctor(&arg_results),
+                    "Err" => return self.eval_err_ctor(&arg_results),
+                    _ => {}
+                }
+            }
             match name.as_str() {
                 "arena_alloc_array" => {
-                    let a_prov = arg_results.first().map(|(p, _)| *p).unwrap_or(Prov::Param);
-                    let init_prov = arg_results.get(2).map(|(p, _)| *p).unwrap_or(Prov::Static);
+                    let a_prov = arg_results.first().map(|v| v.prov).unwrap_or(Prov::Param);
+                    let init_prov = arg_results.get(2).map(|v| v.prov).unwrap_or(Prov::Static);
                     let elem_ty = arg_results
                         .get(2)
-                        .map(|(_, t)| t.clone())
+                        .map(|v| v.ty.clone())
                         .unwrap_or(ExprTy::Scalar);
-                    return (a_prov.join(init_prov), ExprTy::Slice(Box::new(elem_ty)));
+                    return EvalVal {
+                        prov: a_prov.join(init_prov),
+                        err_prov: Prov::Static,
+                        ty: ExprTy::Slice(Box::new(elem_ty)),
+                    };
                 }
                 "arena_clone_str" | "arena_concat_str" => {
-                    let a_prov = arg_results.first().map(|(p, _)| *p).unwrap_or(Prov::Param);
-                    return (a_prov, ExprTy::Str);
+                    let a_prov = arg_results.first().map(|v| v.prov).unwrap_or(Prov::Param);
+                    return EvalVal {
+                        prov: a_prov,
+                        err_prov: Prov::Static,
+                        ty: ExprTy::Str,
+                    };
+                }
+                "str_len" | "str_eq" | "str_starts_with" => {
+                    return EvalVal::scalar();
                 }
                 _ => {}
             }
         }
 
-        (Prov::Static, ExprTy::Scalar)
+        EvalVal::scalar()
+    }
+
+    fn eval_some_ctor(&self, arg_results: &[EvalVal]) -> EvalVal {
+        let Some(v) = arg_results.first() else {
+            return EvalVal {
+                prov: Prov::Static,
+                err_prov: Prov::Static,
+                ty: ExprTy::Option(Box::new(ExprTy::Unknown)),
+            };
+        };
+        let prov = if self.expr_ty_has_ref(&v.ty) {
+            v.prov.join(v.err_prov)
+        } else {
+            Prov::Static
+        };
+        EvalVal {
+            prov,
+            err_prov: Prov::Static,
+            ty: ExprTy::Option(Box::new(v.ty.clone())),
+        }
+    }
+
+    fn eval_ok_ctor(&self, arg_results: &[EvalVal]) -> EvalVal {
+        let Some(v) = arg_results.first() else {
+            return EvalVal {
+                prov: Prov::Static,
+                err_prov: Prov::Static,
+                ty: ExprTy::Result(Box::new(ExprTy::Unknown), Box::new(ExprTy::Unknown)),
+            };
+        };
+        let prov = if self.expr_ty_has_ref(&v.ty) {
+            v.prov.join(v.err_prov)
+        } else {
+            Prov::Static
+        };
+        EvalVal {
+            prov,
+            err_prov: Prov::Static,
+            ty: ExprTy::Result(Box::new(v.ty.clone()), Box::new(ExprTy::Unknown)),
+        }
+    }
+
+    fn eval_err_ctor(&self, arg_results: &[EvalVal]) -> EvalVal {
+        let Some(v) = arg_results.first() else {
+            return EvalVal {
+                prov: Prov::Static,
+                err_prov: Prov::Static,
+                ty: ExprTy::Result(Box::new(ExprTy::Unknown), Box::new(ExprTy::Unknown)),
+            };
+        };
+        let err_prov = if self.expr_ty_has_ref(&v.ty) {
+            v.prov.join(v.err_prov)
+        } else {
+            Prov::Static
+        };
+        EvalVal {
+            prov: Prov::Static,
+            err_prov,
+            ty: ExprTy::Result(Box::new(ExprTy::Unknown), Box::new(v.ty.clone())),
+        }
     }
 
     fn bind_pattern(
         &self,
         pat: &PatternKind,
         scrut_prov: Prov,
+        scrut_err_prov: Prov,
         scrut_ty: &ExprTy,
         arena_depth: usize,
         env: &mut Env,
@@ -862,6 +1207,96 @@ impl<'a> EscapeAnalyzer<'a> {
         let PatternKind::Variant { path, bindings } = pat else {
             return;
         };
+        let path_strs: Vec<&str> = path.iter().map(String::as_str).collect();
+        match scrut_ty {
+            ExprTy::Option(inner_ty) => {
+                if matches!(path_strs.as_slice(), ["Some"] | ["Option", "Some"]) {
+                    if let Some(b) = bindings.first() {
+                        if let PatternBindingKind::Ident(b_name) = &b.kind {
+                            let ty = (**inner_ty).clone();
+                            let prov = if self.expr_ty_has_ref(&ty) {
+                                scrut_prov
+                            } else {
+                                Prov::Static
+                            };
+                            let err_prov = if self.expr_ty_has_err_ref(&ty) {
+                                scrut_prov
+                            } else {
+                                Prov::Static
+                            };
+                            env.insert(
+                                b_name.clone(),
+                                VarEntry {
+                                    prov,
+                                    err_prov,
+                                    decl_depth: arena_depth,
+                                    is_param: false,
+                                    ty,
+                                },
+                            );
+                        }
+                    }
+                }
+                return;
+            }
+            ExprTy::Result(ok_ty, err_ty) => {
+                if matches!(path_strs.as_slice(), ["Ok"] | ["Result", "Ok"]) {
+                    if let Some(b) = bindings.first() {
+                        if let PatternBindingKind::Ident(b_name) = &b.kind {
+                            let ty = (**ok_ty).clone();
+                            let prov = if self.expr_ty_has_ref(&ty) {
+                                scrut_prov
+                            } else {
+                                Prov::Static
+                            };
+                            let err_prov = if self.expr_ty_has_err_ref(&ty) {
+                                scrut_prov
+                            } else {
+                                Prov::Static
+                            };
+                            env.insert(
+                                b_name.clone(),
+                                VarEntry {
+                                    prov,
+                                    err_prov,
+                                    decl_depth: arena_depth,
+                                    is_param: false,
+                                    ty,
+                                },
+                            );
+                        }
+                    }
+                } else if matches!(path_strs.as_slice(), ["Err"] | ["Result", "Err"]) {
+                    if let Some(b) = bindings.first() {
+                        if let PatternBindingKind::Ident(b_name) = &b.kind {
+                            let ty = (**err_ty).clone();
+                            let prov = if self.expr_ty_has_ref(&ty) {
+                                scrut_err_prov
+                            } else {
+                                Prov::Static
+                            };
+                            let err_prov = if self.expr_ty_has_err_ref(&ty) {
+                                scrut_err_prov
+                            } else {
+                                Prov::Static
+                            };
+                            env.insert(
+                                b_name.clone(),
+                                VarEntry {
+                                    prov,
+                                    err_prov,
+                                    decl_depth: arena_depth,
+                                    is_param: false,
+                                    ty,
+                                },
+                            );
+                        }
+                    }
+                }
+                return;
+            }
+            _ => {}
+        }
         let ExprTy::Enum(enum_id) = scrut_ty else {
             return;
         };
@@ -890,6 +1325,7 @@ impl<'a> EscapeAnalyzer<'a> {
                     b_name.clone(),
                     VarEntry {
                         prov,
+                        err_prov: Prov::Static,
                         decl_depth: arena_depth,
                         is_param: false,
                         ty,
@@ -971,6 +1407,27 @@ impl<'a> EscapeAnalyzer<'a> {
             return ExprTy::Slice(Box::new(
                 self.resolve_type_expr_inner(caller_mod, elem, visited),
             ));
+        }
+        if ty.name == "Option" {
+            return if ty.type_args.len() == 1 {
+                ExprTy::Option(Box::new(self.resolve_type_expr_inner(
+                    caller_mod,
+                    &ty.type_args[0],
+                    visited,
+                )))
+            } else {
+                ExprTy::Unknown
+            };
+        }
+        if ty.name == "Result" {
+            return if ty.type_args.len() == 2 {
+                ExprTy::Result(
+                    Box::new(self.resolve_type_expr_inner(caller_mod, &ty.type_args[0], visited)),
+                    Box::new(self.resolve_type_expr_inner(caller_mod, &ty.type_args[1], visited)),
+                )
+            } else {
+                ExprTy::Unknown
+            };
         }
         self.resolve_type_name_inner(caller_mod, &ty.name, visited)
     }
@@ -1067,6 +1524,31 @@ impl<'a> EscapeAnalyzer<'a> {
         matches!(node.kind, HirNodeKind::Enum(_)).then_some(candidate)
     }
 
+    fn expr_ty_has_err_ref(&self, ty: &ExprTy) -> bool {
+        match ty {
+            ExprTy::Result(_, err) => self.expr_ty_has_ref(err),
+            ExprTy::Unknown => true,
+            _ => false,
+        }
+    }
+
+    fn merge_expr_ty(a: ExprTy, b: ExprTy) -> ExprTy {
+        match (a, b) {
+            (ExprTy::Unknown, other) | (other, ExprTy::Unknown) => other,
+            (ExprTy::Option(x), ExprTy::Option(y)) => {
+                ExprTy::Option(Box::new(Self::merge_expr_ty(*x, *y)))
+            }
+            (ExprTy::Result(ok1, err1), ExprTy::Result(ok2, err2)) => ExprTy::Result(
+                Box::new(Self::merge_expr_ty(*ok1, *ok2)),
+                Box::new(Self::merge_expr_ty(*err1, *err2)),
+            ),
+            (ExprTy::Slice(x), ExprTy::Slice(y)) => {
+                ExprTy::Slice(Box::new(Self::merge_expr_ty(*x, *y)))
+            }
+            (x, _) => x,
+        }
+    }
+
     fn expr_ty_has_ref(&self, ty: &ExprTy) -> bool {
         let mut visited = BTreeSet::new();
         self.expr_ty_has_ref_inner(ty, &mut visited)
@@ -1076,6 +1558,10 @@ impl<'a> EscapeAnalyzer<'a> {
         match ty {
             ExprTy::Scalar => false,
             ExprTy::Str | ExprTy::Arena | ExprTy::Slice(_) | ExprTy::Unknown => true,
+            ExprTy::Option(inner) => self.expr_ty_has_ref_inner(inner, visited),
+            ExprTy::Result(ok, err) => {
+                self.expr_ty_has_ref_inner(ok, visited) || self.expr_ty_has_ref_inner(err, visited)
+            }
             ExprTy::Component(_) | ExprTy::QueryEntity(_) => false,
             ExprTy::Struct(id) => {
                 if !visited.insert(id.clone()) {
@@ -1128,6 +1614,11 @@ impl<'a> EscapeAnalyzer<'a> {
         match ty {
             ExprTy::Arena => true,
             ExprTy::Slice(elem) => self.expr_ty_contains_arena_inner(elem, visited),
+            ExprTy::Option(inner) => self.expr_ty_contains_arena_inner(inner, visited),
+            ExprTy::Result(ok, err) => {
+                self.expr_ty_contains_arena_inner(ok, visited)
+                    || self.expr_ty_contains_arena_inner(err, visited)
+            }
             ExprTy::Struct(id) => {
                 if !visited.insert(id.clone()) {
                     return false;

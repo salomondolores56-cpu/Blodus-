@@ -334,6 +334,8 @@ struct ModuleInfo {
 impl ModuleInfo {
     fn analyze(module: &HirModule) -> Self {
         let mut declared_names = BTreeSet::new();
+        declared_names.insert("Option".to_string());
+        declared_names.insert("Result".to_string());
         let mut fn_param_kinds = BTreeMap::new();
         let mut uses_arena = false;
 
@@ -639,6 +641,13 @@ fn is_type_expr_copy_with_sets(
     if ty.name == "str" {
         return true;
     }
+    if (ty.name == "Option" && ty.type_args.len() == 1)
+        || (ty.name == "Result" && ty.type_args.len() == 2)
+    {
+        return ty.type_args.iter().all(|arg| {
+            is_type_expr_copy_with_sets(module, caller_mod, arg, non_copy_nodes, non_copy_names)
+        });
+    }
     if let Some(id) = resolve_type_node_id(module, caller_mod, &ty.name) {
         !non_copy_nodes.contains(&id)
     } else {
@@ -759,6 +768,13 @@ fn type_expr_has_lifetime(
     if ty.slice_elem().is_some() || ty.name == "str" || ty.access.is_some() {
         return true;
     }
+    if (ty.name == "Option" && ty.type_args.len() == 1)
+        || (ty.name == "Result" && ty.type_args.len() == 2)
+    {
+        return ty.type_args.iter().any(|arg| {
+            type_expr_has_lifetime(module, caller_mod, arg, lifetime_nodes, lifetime_names)
+        });
+    }
     if let Some(id) = resolve_type_node_id(module, caller_mod, &ty.name) {
         lifetime_nodes.contains(&id)
     } else {
@@ -870,7 +886,7 @@ fn type_expr_uses_arena(ty: &TypeExpr) -> bool {
     if let Some(elem) = ty.slice_elem() {
         type_expr_uses_arena(elem)
     } else {
-        ty.name == "Arena"
+        ty.name == "Arena" || ty.type_args.iter().any(type_expr_uses_arena)
     }
 }
 
@@ -1220,6 +1236,17 @@ fn scan_expr(
                 }
             }
         }
+        HirExprKind::Try { expr } => {
+            scan_expr(
+                module,
+                caller_mod,
+                expr,
+                declared_names,
+                enums,
+                check_builtins,
+                flags,
+            );
+        }
         HirExprKind::IntLit(_)
         | HirExprKind::FloatLit(_)
         | HirExprKind::BoolLit(_)
@@ -1556,6 +1583,16 @@ fn collect_expr_mut_slice_vars(
                 }
             }
         }
+        HirExprKind::Try { expr } => {
+            collect_expr_mut_slice_vars(
+                module,
+                caller_mod,
+                fn_param_kinds,
+                expr,
+                mut_slice_vars,
+                reassigned_vars,
+            );
+        }
         HirExprKind::IntLit(_)
         | HirExprKind::FloatLit(_)
         | HirExprKind::BoolLit(_)
@@ -1724,6 +1761,8 @@ fn compute_fn_lifetime_sigs(
 #[derive(Debug, Clone, PartialEq, Eq)]
 enum FlowTy {
     Slice(Box<FlowTy>),
+    Option(Box<FlowTy>),
+    Result(Box<FlowTy>, Box<FlowTy>),
     Struct(NodeId),
     Enum(NodeId),
     HasLifetime,
@@ -1744,6 +1783,30 @@ impl FlowTy {
                 module,
                 lifetime_names,
             )));
+        }
+        if ty.name == "Option" && ty.type_args.len() == 1 {
+            return Self::Option(Box::new(Self::from_type_expr(
+                &ty.type_args[0],
+                caller_mod,
+                module,
+                lifetime_names,
+            )));
+        }
+        if ty.name == "Result" && ty.type_args.len() == 2 {
+            return Self::Result(
+                Box::new(Self::from_type_expr(
+                    &ty.type_args[0],
+                    caller_mod,
+                    module,
+                    lifetime_names,
+                )),
+                Box::new(Self::from_type_expr(
+                    &ty.type_args[1],
+                    caller_mod,
+                    module,
+                    lifetime_names,
+                )),
+            );
         }
         if ty.name == "str" {
             return Self::HasLifetime;
@@ -1798,8 +1861,24 @@ impl FlowTy {
     fn has_lifetime(&self, lifetime_nodes: &BTreeSet<NodeId>) -> bool {
         match self {
             Self::Slice(_) | Self::HasLifetime => true,
+            Self::Option(inner) => inner.has_lifetime(lifetime_nodes),
+            Self::Result(ok, err) => {
+                ok.has_lifetime(lifetime_nodes) || err.has_lifetime(lifetime_nodes)
+            }
             Self::Struct(id) | Self::Enum(id) => lifetime_nodes.contains(id),
             Self::NoLifetime => false,
+        }
+    }
+
+    fn merge(self, other: Self) -> Self {
+        match (self, other) {
+            (Self::Option(a), Self::Option(b)) => Self::Option(Box::new(a.merge(*b))),
+            (Self::Result(ok1, err1), Self::Result(ok2, err2)) => {
+                Self::Result(Box::new(ok1.merge(*ok2)), Box::new(err1.merge(*err2)))
+            }
+            (Self::NoLifetime, b) => b,
+            (a, Self::NoLifetime) => a,
+            (a, _) => a,
         }
     }
 }
@@ -2051,6 +2130,11 @@ impl<'a> ParamFlowTracker<'a> {
                     return BTreeSet::new();
                 }
                 if let HirExprKind::Ident(name) = &callee.kind {
+                    if !self.var_types.contains_key(name)
+                        && matches!(name.as_str(), "Some" | "Ok" | "Err")
+                    {
+                        return arg_deps.into_iter().next().unwrap_or_default();
+                    }
                     match name.as_str() {
                         "arena_alloc_array" => {
                             let mut out = arg_deps.first().cloned().unwrap_or_default();
@@ -2066,6 +2150,13 @@ impl<'a> ParamFlowTracker<'a> {
                     }
                 }
                 if let HirExprKind::Path(segs) = &callee.kind {
+                    let path_strs: Vec<&str> = segs.iter().map(String::as_str).collect();
+                    if matches!(
+                        path_strs.as_slice(),
+                        ["Option", "Some"] | ["Result", "Ok"] | ["Result", "Err"]
+                    ) {
+                        return arg_deps.into_iter().next().unwrap_or_default();
+                    }
                     if segs.len() >= 2 {
                         let mut out = BTreeSet::new();
                         for d in arg_deps {
@@ -2087,29 +2178,78 @@ impl<'a> ParamFlowTracker<'a> {
                     self.var_deps = pre.clone();
                     self.var_types = pre_types.clone();
                     if let PatternKind::Variant { path, bindings } = &arm.pattern.kind {
-                        if let Some((enum_mod, variant)) =
-                            self.resolve_variant_for_flow(path, &scrut_ty)
-                        {
-                            for (b, fty) in bindings.iter().zip(variant.fields.iter()) {
-                                if let PatternBindingKind::Ident(b_name) = &b.kind {
-                                    let b_ty = FlowTy::from_type_expr(
-                                        fty,
-                                        enum_mod,
-                                        self.module,
-                                        self.lifetime_names,
-                                    );
-                                    if b_ty.has_lifetime(self.lifetime_nodes) {
-                                        self.var_deps.insert(b_name.clone(), scrut_deps.clone());
-                                    } else {
-                                        self.var_deps.insert(b_name.clone(), BTreeSet::new());
+                        let path_strs: Vec<&str> = path.iter().map(String::as_str).collect();
+                        match &scrut_ty {
+                            FlowTy::Option(inner_ty) => {
+                                if matches!(path_strs.as_slice(), ["Some"] | ["Option", "Some"]) {
+                                    if let Some(b) = bindings.first() {
+                                        if let PatternBindingKind::Ident(b_name) = &b.kind {
+                                            let deps = if inner_ty.has_lifetime(self.lifetime_nodes)
+                                            {
+                                                scrut_deps.clone()
+                                            } else {
+                                                BTreeSet::new()
+                                            };
+                                            self.var_deps.insert(b_name.clone(), deps);
+                                            self.var_types
+                                                .insert(b_name.clone(), (**inner_ty).clone());
+                                        }
                                     }
-                                    self.var_types.insert(b_name.clone(), b_ty);
                                 }
                             }
-                        } else {
-                            for b in bindings {
-                                if let PatternBindingKind::Ident(b_name) = &b.kind {
-                                    self.var_deps.insert(b_name.clone(), scrut_deps.clone());
+                            FlowTy::Result(ok_ty, err_ty) => {
+                                let bound_ty =
+                                    if matches!(path_strs.as_slice(), ["Ok"] | ["Result", "Ok"]) {
+                                        Some((**ok_ty).clone())
+                                    } else if matches!(
+                                        path_strs.as_slice(),
+                                        ["Err"] | ["Result", "Err"]
+                                    ) {
+                                        Some((**err_ty).clone())
+                                    } else {
+                                        None
+                                    };
+                                if let (Some(b), Some(b_ty)) = (bindings.first(), bound_ty) {
+                                    if let PatternBindingKind::Ident(b_name) = &b.kind {
+                                        let deps = if b_ty.has_lifetime(self.lifetime_nodes) {
+                                            scrut_deps.clone()
+                                        } else {
+                                            BTreeSet::new()
+                                        };
+                                        self.var_deps.insert(b_name.clone(), deps);
+                                        self.var_types.insert(b_name.clone(), b_ty);
+                                    }
+                                }
+                            }
+                            _ => {
+                                if let Some((enum_mod, variant)) =
+                                    self.resolve_variant_for_flow(path, &scrut_ty)
+                                {
+                                    for (b, fty) in bindings.iter().zip(variant.fields.iter()) {
+                                        if let PatternBindingKind::Ident(b_name) = &b.kind {
+                                            let b_ty = FlowTy::from_type_expr(
+                                                fty,
+                                                enum_mod,
+                                                self.module,
+                                                self.lifetime_names,
+                                            );
+                                            if b_ty.has_lifetime(self.lifetime_nodes) {
+                                                self.var_deps
+                                                    .insert(b_name.clone(), scrut_deps.clone());
+                                            } else {
+                                                self.var_deps
+                                                    .insert(b_name.clone(), BTreeSet::new());
+                                            }
+                                            self.var_types.insert(b_name.clone(), b_ty);
+                                        }
+                                    }
+                                } else {
+                                    for b in bindings {
+                                        if let PatternBindingKind::Ident(b_name) = &b.kind {
+                                            self.var_deps
+                                                .insert(b_name.clone(), scrut_deps.clone());
+                                        }
+                                    }
                                 }
                             }
                         }
@@ -2128,6 +2268,29 @@ impl<'a> ParamFlowTracker<'a> {
                 self.var_types = pre_types;
                 out
             }
+            HirExprKind::Try { expr: inner } => {
+                let deps = self.eval_expr(inner);
+                match self.infer_flow_ty(inner) {
+                    FlowTy::Option(ok) => {
+                        if ok.has_lifetime(self.lifetime_nodes) {
+                            deps
+                        } else {
+                            BTreeSet::new()
+                        }
+                    }
+                    FlowTy::Result(ok, err) => {
+                        if err.has_lifetime(self.lifetime_nodes) {
+                            self.ret_deps.extend(deps.iter().copied());
+                        }
+                        if ok.has_lifetime(self.lifetime_nodes) {
+                            deps
+                        } else {
+                            BTreeSet::new()
+                        }
+                    }
+                    _ => deps,
+                }
+            }
         }
     }
 
@@ -2141,12 +2304,25 @@ impl<'a> ParamFlowTracker<'a> {
             | HirExprKind::Range { .. }
             | HirExprKind::Quantifier { .. } => FlowTy::NoLifetime,
             HirExprKind::StringLit(_) => FlowTy::HasLifetime,
-            HirExprKind::Ident(name) => self
-                .var_types
-                .get(name)
-                .cloned()
-                .unwrap_or(FlowTy::NoLifetime),
+            HirExprKind::Ident(name) => {
+                if let Some(ty) = self.var_types.get(name) {
+                    ty.clone()
+                } else if name == "None" {
+                    FlowTy::Option(Box::new(FlowTy::NoLifetime))
+                } else {
+                    FlowTy::NoLifetime
+                }
+            }
             HirExprKind::Path(segs) => {
+                if segs
+                    .iter()
+                    .map(String::as_str)
+                    .collect::<Vec<_>>()
+                    .as_slice()
+                    == ["Option", "None"]
+                {
+                    return FlowTy::Option(Box::new(FlowTy::NoLifetime));
+                }
                 if segs.len() >= 2 {
                     if let Some(id) =
                         resolve_path_node_id(self.module, self.caller_mod, &segs[..segs.len() - 1])
@@ -2213,6 +2389,26 @@ impl<'a> ParamFlowTracker<'a> {
                     return FlowTy::NoLifetime;
                 }
                 if let HirExprKind::Ident(name) = &callee.kind {
+                    if !self.var_types.contains_key(name) {
+                        match name.as_str() {
+                            "Some" if args.len() == 1 => {
+                                return FlowTy::Option(Box::new(self.infer_flow_ty(&args[0])));
+                            }
+                            "Ok" if args.len() == 1 => {
+                                return FlowTy::Result(
+                                    Box::new(self.infer_flow_ty(&args[0])),
+                                    Box::new(FlowTy::NoLifetime),
+                                );
+                            }
+                            "Err" if args.len() == 1 => {
+                                return FlowTy::Result(
+                                    Box::new(FlowTy::NoLifetime),
+                                    Box::new(self.infer_flow_ty(&args[0])),
+                                );
+                            }
+                            _ => {}
+                        }
+                    }
                     match name.as_str() {
                         "arena_alloc_array" if args.len() == 3 => {
                             let elem = self.infer_flow_ty(&args[2]);
@@ -2225,6 +2421,25 @@ impl<'a> ParamFlowTracker<'a> {
                     }
                 }
                 if let HirExprKind::Path(segs) = &callee.kind {
+                    let path_strs: Vec<&str> = segs.iter().map(String::as_str).collect();
+                    match path_strs.as_slice() {
+                        ["Option", "Some"] if args.len() == 1 => {
+                            return FlowTy::Option(Box::new(self.infer_flow_ty(&args[0])));
+                        }
+                        ["Result", "Ok"] if args.len() == 1 => {
+                            return FlowTy::Result(
+                                Box::new(self.infer_flow_ty(&args[0])),
+                                Box::new(FlowTy::NoLifetime),
+                            );
+                        }
+                        ["Result", "Err"] if args.len() == 1 => {
+                            return FlowTy::Result(
+                                Box::new(FlowTy::NoLifetime),
+                                Box::new(self.infer_flow_ty(&args[0])),
+                            );
+                        }
+                        _ => {}
+                    }
                     if segs.len() >= 2 {
                         if let Some(id) = resolve_path_node_id(
                             self.module,
@@ -2243,58 +2458,93 @@ impl<'a> ParamFlowTracker<'a> {
             }
             HirExprKind::Match { scrutinee, arms } => {
                 let scrut_ty = self.infer_flow_ty(scrutinee);
+                let mut acc = FlowTy::NoLifetime;
                 for arm in arms {
                     if let HirMatchArmBody::Expr(e) = &arm.body {
                         if let PatternKind::Variant { path, bindings } = &arm.pattern.kind {
-                            if let Some((enum_mod, variant)) =
-                                self.resolve_variant_for_flow(path, &scrut_ty)
-                            {
-                                let mut saved = Vec::new();
-                                for (b, fty) in bindings.iter().zip(variant.fields.iter()) {
-                                    if let PatternBindingKind::Ident(b_name) = &b.kind {
-                                        let b_ty = FlowTy::from_type_expr(
-                                            fty,
-                                            enum_mod,
-                                            self.module,
-                                            self.lifetime_names,
-                                        );
-                                        saved.push((b_name.clone(), b_ty));
+                            let path_strs: Vec<&str> = path.iter().map(String::as_str).collect();
+                            let mut saved = Vec::new();
+                            match &scrut_ty {
+                                FlowTy::Option(inner_ty) => {
+                                    if matches!(path_strs.as_slice(), ["Some"] | ["Option", "Some"])
+                                    {
+                                        if let Some(b) = bindings.first() {
+                                            if let PatternBindingKind::Ident(b_name) = &b.kind {
+                                                saved.push((b_name.clone(), (**inner_ty).clone()));
+                                            }
+                                        }
                                     }
                                 }
-                                // Resolver en clon ligero cuando el brazo introduce bindings.
-                                if !saved.is_empty() {
-                                    let mut sub_types = self.var_types.clone();
-                                    for (k, v) in saved {
-                                        sub_types.insert(k, v);
-                                    }
-                                    let sub = ParamFlowTracker {
-                                        module: self.module,
-                                        caller_mod: self.caller_mod,
-                                        lifetime_nodes: self.lifetime_nodes,
-                                        lifetime_names: self.lifetime_names,
-                                        fn_ret_deps: self.fn_ret_deps,
-                                        var_deps: BTreeMap::new(),
-                                        var_types: sub_types,
-                                        write_param_idx: BTreeMap::new(),
-                                        ret_deps: BTreeSet::new(),
-                                        write_links: Vec::new(),
+                                FlowTy::Result(ok_ty, err_ty) => {
+                                    let bound_ty = if matches!(
+                                        path_strs.as_slice(),
+                                        ["Ok"] | ["Result", "Ok"]
+                                    ) {
+                                        Some((**ok_ty).clone())
+                                    } else if matches!(
+                                        path_strs.as_slice(),
+                                        ["Err"] | ["Result", "Err"]
+                                    ) {
+                                        Some((**err_ty).clone())
+                                    } else {
+                                        None
                                     };
-                                    let t = sub.infer_flow_ty(e);
-                                    if t != FlowTy::NoLifetime {
-                                        return t;
+                                    if let (Some(b), Some(b_ty)) = (bindings.first(), bound_ty) {
+                                        if let PatternBindingKind::Ident(b_name) = &b.kind {
+                                            saved.push((b_name.clone(), b_ty));
+                                        }
                                     }
-                                    continue;
                                 }
+                                _ => {
+                                    if let Some((enum_mod, variant)) =
+                                        self.resolve_variant_for_flow(path, &scrut_ty)
+                                    {
+                                        for (b, fty) in bindings.iter().zip(variant.fields.iter()) {
+                                            if let PatternBindingKind::Ident(b_name) = &b.kind {
+                                                let b_ty = FlowTy::from_type_expr(
+                                                    fty,
+                                                    enum_mod,
+                                                    self.module,
+                                                    self.lifetime_names,
+                                                );
+                                                saved.push((b_name.clone(), b_ty));
+                                            }
+                                        }
+                                    }
+                                }
+                            }
+                            if !saved.is_empty() {
+                                let mut sub_types = self.var_types.clone();
+                                for (k, v) in saved {
+                                    sub_types.insert(k, v);
+                                }
+                                let sub = ParamFlowTracker {
+                                    module: self.module,
+                                    caller_mod: self.caller_mod,
+                                    lifetime_nodes: self.lifetime_nodes,
+                                    lifetime_names: self.lifetime_names,
+                                    fn_ret_deps: self.fn_ret_deps,
+                                    var_deps: BTreeMap::new(),
+                                    var_types: sub_types,
+                                    write_param_idx: BTreeMap::new(),
+                                    ret_deps: BTreeSet::new(),
+                                    write_links: Vec::new(),
+                                };
+                                let t = sub.infer_flow_ty(e);
+                                acc = acc.merge(t);
+                                continue;
                             }
                         }
                         let t = self.infer_flow_ty(e);
-                        if t != FlowTy::NoLifetime {
-                            return t;
-                        }
+                        acc = acc.merge(t);
                     }
                 }
-                FlowTy::NoLifetime
+                acc
             }
+            HirExprKind::Try { expr: inner } => match self.infer_flow_ty(inner) {
+                FlowTy::Option(ok) | FlowTy::Result(ok, _) => *ok,
+                _ => FlowTy::NoLifetime,
+            },
         }
     }
 
@@ -2672,7 +2922,7 @@ impl<'a> EmitCtx<'a> {
                 let param_lt = sig.and_then(|s| s.param_lts.get(i).copied().flatten());
                 format!(
                     "{}: {}",
-                    p.name,
+                    sanitize_local_name(&p.name),
                     self.format_fn_type_expr(&p.ty, caller_mod, param_lt)
                 )
             })
@@ -2729,7 +2979,7 @@ impl<'a> EmitCtx<'a> {
             .map(|p| {
                 format!(
                     "{}: {}",
-                    p.name,
+                    sanitize_local_name(&p.name),
                     self.format_fn_type_expr(&p.ty, caller_mod, None)
                 )
             })
@@ -2825,17 +3075,37 @@ impl<'a> EmitCtx<'a> {
                 _ => "&BlodusArena".to_string(),
             };
         }
+        let is_option_or_result_lt = ((ty.name == "Option" && ty.type_args.len() == 1)
+            || (ty.name == "Result" && ty.type_args.len() == 2))
+            && type_expr_has_lifetime(
+                self.module,
+                caller_mod,
+                ty,
+                &self.info.lifetime_nodes,
+                &self.info.lifetime_names,
+            );
         if ty.slice_elem().is_none()
             && ty.name != "str"
             && ty.access.is_some()
-            && self
+            && (self
                 .info
                 .is_nominal_lifetime(self.module, caller_mod, &ty.name)
+                || is_option_or_result_lt)
         {
             let inner_lt = lt.unwrap_or("'_");
+            let inner_ty = TypeExpr {
+                access: None,
+                name: ty.name.clone(),
+                elem: None,
+                type_args: ty.type_args.clone(),
+                refinement: None,
+                span: ty.span.clone(),
+            };
+            let inner_str =
+                self.format_type_expr_with_lifetime(&inner_ty, caller_mod, Some(inner_lt));
             return match ty.access {
-                Some(AccessMode::Read) => format!("&{}<{inner_lt}>", ty.name),
-                Some(AccessMode::Write) => format!("&mut {}<{inner_lt}>", ty.name),
+                Some(AccessMode::Read) => format!("&{inner_str}"),
+                Some(AccessMode::Write) => format!("&mut {inner_str}"),
                 None => unreachable!(),
             };
         }
@@ -2889,7 +3159,20 @@ impl<'a> EmitCtx<'a> {
                 None | Some(AccessMode::Read) => format!("&{lt_prefix}str"),
             };
         }
-        let base = if self
+        let base = if (ty.name == "Option" && ty.type_args.len() == 1)
+            || (ty.name == "Result" && ty.type_args.len() == 2)
+        {
+            let arg_lt = match lt {
+                Some("'a") | Some("'static") => lt,
+                _ => Some("'_"),
+            };
+            let args_str: Vec<String> = ty
+                .type_args
+                .iter()
+                .map(|arg| self.format_type_expr_with_lifetime(arg, caller_mod, arg_lt))
+                .collect();
+            format!("{}<{}>", ty.name, args_str.join(", "))
+        } else if self
             .info
             .is_nominal_lifetime(self.module, caller_mod, &ty.name)
         {
@@ -2963,6 +3246,52 @@ impl<'a> EmitCtx<'a> {
         if exp_ty.slice_elem().is_some() {
             let mode = exp_ty.access.unwrap_or(AccessMode::Read);
             return self.emit_slice_init(value, mode, scope, indent);
+        }
+        if let HirExprKind::Call { callee, args } = &value.kind {
+            if args.len() == 1 && resolve_callee(self.module, scope.caller_mod, callee).is_none() {
+                let ctor_target: Option<&TypeExpr> = if exp_ty.name == "Option"
+                    && exp_ty.type_args.len() == 1
+                {
+                    let is_some = match &callee.kind {
+                        HirExprKind::Ident(n) => n == "Some" && !scope.var_types.contains_key(n),
+                        HirExprKind::Path(segs) => segs.as_slice() == ["Option", "Some"],
+                        _ => false,
+                    };
+                    is_some.then_some(&exp_ty.type_args[0])
+                } else if exp_ty.name == "Result" && exp_ty.type_args.len() == 2 {
+                    match &callee.kind {
+                        HirExprKind::Ident(n) if n == "Ok" && !scope.var_types.contains_key(n) => {
+                            Some(&exp_ty.type_args[0])
+                        }
+                        HirExprKind::Path(segs) if segs.as_slice() == ["Result", "Ok"] => {
+                            Some(&exp_ty.type_args[0])
+                        }
+                        HirExprKind::Ident(n) if n == "Err" && !scope.var_types.contains_key(n) => {
+                            Some(&exp_ty.type_args[1])
+                        }
+                        HirExprKind::Path(segs) if segs.as_slice() == ["Result", "Err"] => {
+                            Some(&exp_ty.type_args[1])
+                        }
+                        _ => None,
+                    }
+                } else {
+                    None
+                };
+                if let Some(inner_exp) = ctor_target {
+                    let callee_str = if let HirExprKind::Ident(name) = &callee.kind {
+                        name.clone()
+                    } else {
+                        self.emit_expr_with_indent(callee, scope, 8, indent)?
+                    };
+                    let arg_str = self.emit_value_for_type(
+                        &args[0],
+                        Some((expected.unwrap().0, inner_exp)),
+                        scope,
+                        indent,
+                    )?;
+                    return Ok(format!("{callee_str}({arg_str})"));
+                }
+            }
         }
         let base = self.emit_expr_with_indent(value, scope, 0, indent)?;
         if exp_ty.name == "String" && matches!(value.kind, HirExprKind::StringLit(_)) {
@@ -3160,7 +3489,9 @@ impl<'a> EmitCtx<'a> {
                     }
                 }
 
-                let _ = writeln!(out, "{pad}let {mut_kw}{name}{ty_ann} = {val_str};");
+                scope.bind_local_name(name);
+                let rust_name = scope.emit_ident(name);
+                let _ = writeln!(out, "{pad}let {mut_kw}{rust_name}{ty_ann} = {val_str};");
             }
             HirStmtKind::Assign { target, value } => {
                 let tgt = self.emit_expr_with_indent(target, scope, 0, indent)?;
@@ -3235,12 +3566,17 @@ impl<'a> EmitCtx<'a> {
                 self.emit_loop_comments(invariants, decreases.as_ref(), &pad, out);
                 let start_str = self.emit_expr(start, scope, 0)?;
                 let end_str = self.emit_expr(end, scope, 0)?;
-                let _ = writeln!(out, "{pad}for {binding} in ({start_str})..({end_str}) {{");
                 let mut loop_scope = scope.clone();
                 loop_scope.clear_var(binding);
                 loop_scope
                     .var_types
                     .insert(binding.clone(), InferTy::Scalar("i64".to_string()));
+                loop_scope.bind_local_name(binding);
+                let rust_binding = loop_scope.emit_ident(binding);
+                let _ = writeln!(
+                    out,
+                    "{pad}for {rust_binding} in ({start_str})..({end_str}) {{"
+                );
                 self.emit_block_stmts(body, indent + 1, &mut loop_scope, out)?;
                 let _ = writeln!(out, "{pad}}}");
             }
@@ -3286,14 +3622,19 @@ impl<'a> EmitCtx<'a> {
                     }
                     None => "4096".to_string(),
                 };
-                let _ = writeln!(out, "{pad}{{");
-                let _ = writeln!(out, "{inner_pad}let {name} = BlodusArena::new({cap_str});");
                 let mut arena_scope = scope.clone();
                 arena_scope.clear_var(name);
                 arena_scope.arena_vars.insert(name.clone());
                 arena_scope
                     .var_types
                     .insert(name.clone(), InferTy::Arena { is_ref: false });
+                arena_scope.bind_local_name(name);
+                let rust_name = arena_scope.emit_ident(name);
+                let _ = writeln!(out, "{pad}{{");
+                let _ = writeln!(
+                    out,
+                    "{inner_pad}let {rust_name} = BlodusArena::new({cap_str});"
+                );
                 self.emit_block_stmts(body, indent + 1, &mut arena_scope, out)?;
                 let _ = writeln!(out, "{pad}}}");
             }
@@ -3391,7 +3732,7 @@ impl<'a> EmitCtx<'a> {
             HirExprKind::FloatLit(v) => format_float(*v),
             HirExprKind::BoolLit(v) => Ok(if *v { "true" } else { "false" }.to_string()),
             HirExprKind::StringLit(s) => Ok(format!("{s:?}")),
-            HirExprKind::Ident(id) => Ok(id.clone()),
+            HirExprKind::Ident(id) => Ok(scope.emit_ident(id)),
             HirExprKind::Path(segs) => Ok(segs.join("::")),
             HirExprKind::FieldAccess { object, field } => {
                 if let (Some(binding), HirExprKind::Ident(obj_name)) =
@@ -3491,12 +3832,30 @@ impl<'a> EmitCtx<'a> {
                             let s2 = self.emit_expr_with_indent(&args[2], scope, 0, indent)?;
                             return Ok(format!("{a}.concat_str({s1}, {s2})"));
                         }
+                        if name == "str_len" && args.len() == 1 {
+                            let s = self.emit_expr_with_indent(&args[0], scope, 8, indent)?;
+                            return Ok(maybe_wrap(format!("{s}.len() as i64"), parent_prec > 6));
+                        }
+                        if name == "str_eq" && args.len() == 2 {
+                            let a = self.emit_expr_with_indent(&args[0], scope, 5, indent)?;
+                            let b = self.emit_expr_with_indent(&args[1], scope, 5, indent)?;
+                            return Ok(maybe_wrap(format!("{a} == {b}"), 4 < parent_prec));
+                        }
+                        if name == "str_starts_with" && args.len() == 2 {
+                            let s = self.emit_expr_with_indent(&args[0], scope, 8, indent)?;
+                            let prefix = self.emit_expr_with_indent(&args[1], scope, 0, indent)?;
+                            return Ok(format!("{s}.starts_with({prefix})"));
+                        }
                     }
 
                     if let Some((enum_mod, variant)) =
                         self.resolve_enum_variant_callee(callee, scope.caller_mod)
                     {
-                        let callee_str = self.emit_expr_with_indent(callee, scope, 8, indent)?;
+                        let callee_str = if let HirExprKind::Ident(name) = &callee.kind {
+                            name.clone()
+                        } else {
+                            self.emit_expr_with_indent(callee, scope, 8, indent)?
+                        };
                         let mut rendered_args = Vec::with_capacity(args.len());
                         for (i, arg) in args.iter().enumerate() {
                             let expected = variant.fields.get(i).map(|fty| (enum_mod, fty));
@@ -3510,11 +3869,25 @@ impl<'a> EmitCtx<'a> {
                 let param_kinds = resolved
                     .as_ref()
                     .and_then(|id| self.info.fn_param_kinds.get(id));
-                let callee_str = self.emit_expr_with_indent(callee, scope, 8, indent)?;
+                let callee_fn_info = resolved.as_ref().and_then(|id| {
+                    let node = self.module.get(id)?;
+                    match &node.kind {
+                        HirNodeKind::Function(f) => Some((node.hot_module.as_deref(), &f.params)),
+                        _ => None,
+                    }
+                });
+                let callee_str = if let HirExprKind::Ident(name) = &callee.kind {
+                    name.clone()
+                } else {
+                    self.emit_expr_with_indent(callee, scope, 8, indent)?
+                };
                 let mut rendered_args = Vec::with_capacity(args.len());
                 for (i, arg) in args.iter().enumerate() {
                     let expected = param_kinds.and_then(|kinds| kinds.get(i)).copied();
-                    let arg_str = self.emit_call_arg(arg, expected, scope, indent)?;
+                    let expected_ty = callee_fn_info
+                        .and_then(|(c_mod, params)| params.get(i).map(|p| (c_mod, &p.ty)));
+                    let arg_str =
+                        self.emit_call_arg_with_ty(arg, expected, expected_ty, scope, indent)?;
                     rendered_args.push(arg_str);
                 }
                 Ok(format!("{callee_str}({})", rendered_args.join(", ")))
@@ -3560,6 +3933,10 @@ impl<'a> EmitCtx<'a> {
             HirExprKind::Quantifier { .. } => Err(CodegenError::Unsupported(
                 "cuantificadores lógicos solo están permitidos en contratos".to_string(),
             )),
+            HirExprKind::Try { expr: inner } => {
+                let inner_str = self.emit_expr_with_indent(inner, scope, 8, indent)?;
+                Ok(format!("{inner_str}?"))
+            }
         }
     }
 
@@ -3577,17 +3954,11 @@ impl<'a> EmitCtx<'a> {
 
         if let HirExprKind::Ident(name) = &scrutinee.kind {
             if let Some(Some(_)) = scope.param_modes.get(name) {
-                if !scope.slice_vars.contains(name) && !scope.str_vars.contains(name) {
-                    let is_copy = match &scrut_ty {
-                        InferTy::Enum(id) | InferTy::Struct(id) => {
-                            !self.info.non_copy_nodes.contains(id)
-                        }
-                        InferTy::Scalar(_) => true,
-                        _ => false,
-                    };
-                    if is_copy {
-                        scrut_str = format!("*{scrut_str}");
-                    }
+                if !scope.slice_vars.contains(name)
+                    && !scope.str_vars.contains(name)
+                    && self.infer_ty_is_copy(&scrut_ty)
+                {
+                    scrut_str = format!("*{scrut_str}");
                 }
             }
         }
@@ -3596,22 +3967,59 @@ impl<'a> EmitCtx<'a> {
         let _ = writeln!(out, "match {scrut_str} {{");
 
         for arm in arms {
-            let pat_str = format_pattern(&arm.pattern);
+            let pat_str = format_pattern_for_code(&arm.pattern);
             let mut arm_scope = scope.clone();
 
             if let PatternKind::Variant { path, bindings } = &arm.pattern.kind {
-                if let Some((enum_mod, variant)) =
-                    self.resolve_enum_variant_pattern(path, &scrut_ty, scope.caller_mod)
-                {
-                    for (b, fty) in bindings.iter().zip(variant.fields.iter()) {
-                        if let PatternBindingKind::Ident(b_name) = &b.kind {
-                            arm_scope.set_var_from_type_expr(
-                                b_name,
-                                fty,
-                                enum_mod,
-                                self.module,
-                                fty.access,
-                            );
+                let path_strs: Vec<&str> = path.iter().map(String::as_str).collect();
+                match &scrut_ty {
+                    InferTy::Option(inner_ty) => {
+                        if matches!(path_strs.as_slice(), ["Some"] | ["Option", "Some"]) {
+                            if let Some(b) = bindings.first() {
+                                if let PatternBindingKind::Ident(b_name) = &b.kind {
+                                    arm_scope.set_var_from_inferred(b_name, (**inner_ty).clone());
+                                    arm_scope.bind_local_name(b_name);
+                                }
+                            }
+                        }
+                    }
+                    InferTy::Result(ok_ty, err_ty) => {
+                        let bound = if matches!(path_strs.as_slice(), ["Ok"] | ["Result", "Ok"]) {
+                            Some((**ok_ty).clone())
+                        } else if matches!(path_strs.as_slice(), ["Err"] | ["Result", "Err"]) {
+                            Some((**err_ty).clone())
+                        } else {
+                            None
+                        };
+                        if let (Some(b), Some(b_ty)) = (bindings.first(), bound) {
+                            if let PatternBindingKind::Ident(b_name) = &b.kind {
+                                arm_scope.set_var_from_inferred(b_name, b_ty);
+                                arm_scope.bind_local_name(b_name);
+                            }
+                        }
+                    }
+                    _ => {
+                        if let Some((enum_mod, variant)) =
+                            self.resolve_enum_variant_pattern(path, &scrut_ty, scope.caller_mod)
+                        {
+                            for (b, fty) in bindings.iter().zip(variant.fields.iter()) {
+                                if let PatternBindingKind::Ident(b_name) = &b.kind {
+                                    arm_scope.set_var_from_type_expr(
+                                        b_name,
+                                        fty,
+                                        enum_mod,
+                                        self.module,
+                                        fty.access,
+                                    );
+                                    arm_scope.bind_local_name(b_name);
+                                }
+                            }
+                        } else {
+                            for b in bindings {
+                                if let PatternBindingKind::Ident(b_name) = &b.kind {
+                                    arm_scope.bind_local_name(b_name);
+                                }
+                            }
                         }
                     }
                 }
@@ -3641,6 +4049,26 @@ impl<'a> EmitCtx<'a> {
         scope: &Scope<'_>,
         indent: usize,
     ) -> Result<String, CodegenError> {
+        self.emit_call_arg_with_ty(arg, expected, None, scope, indent)
+    }
+
+    fn emit_call_arg_with_ty(
+        &self,
+        arg: &HirExpr,
+        expected: Option<ParamKind>,
+        expected_ty: Option<(Option<&str>, &TypeExpr)>,
+        scope: &Scope<'_>,
+        indent: usize,
+    ) -> Result<String, CodegenError> {
+        if let Some(ParamKind::Value(None)) = expected {
+            if let Some((_, ty)) = expected_ty {
+                if (ty.name == "Option" && ty.type_args.len() == 1)
+                    || (ty.name == "Result" && ty.type_args.len() == 2)
+                {
+                    return self.emit_value_for_type(arg, expected_ty, scope, indent);
+                }
+            }
+        }
         let base = self.emit_expr_with_indent(arg, scope, 0, indent)?;
         let Some(kind) = expected else {
             return Ok(base);
@@ -3650,12 +4078,7 @@ impl<'a> EmitCtx<'a> {
                 if let HirExprKind::Ident(name) = &arg.kind {
                     if let Some(Some(_)) = scope.param_modes.get(name) {
                         if !scope.slice_vars.contains(name) && !scope.str_vars.contains(name) {
-                            let is_copy = match self.infer_expr_type(arg, scope) {
-                                InferTy::Struct(id) | InferTy::Enum(id) => {
-                                    !self.info.non_copy_nodes.contains(&id)
-                                }
-                                _ => true,
-                            };
+                            let is_copy = self.infer_ty_is_copy(&self.infer_expr_type(arg, scope));
                             return Ok(if is_copy {
                                 format!("*{base}")
                             } else {
@@ -3800,18 +4223,41 @@ impl<'a> EmitCtx<'a> {
         Some((node.hot_module.as_deref(), variant))
     }
 
+    fn infer_ty_is_copy(&self, ty: &InferTy) -> bool {
+        match ty {
+            InferTy::Struct(id) | InferTy::Enum(id) => !self.info.non_copy_nodes.contains(id),
+            InferTy::Option(inner) => self.infer_ty_is_copy(inner),
+            InferTy::Result(ok, err) => self.infer_ty_is_copy(ok) && self.infer_ty_is_copy(err),
+            InferTy::Scalar(_) | InferTy::Str(_) | InferTy::Slice(_, AccessMode::Read) => true,
+            _ => false,
+        }
+    }
+
     fn infer_expr_type(&self, expr: &HirExpr, scope: &Scope<'_>) -> InferTy {
         match &expr.kind {
             HirExprKind::IntLit(_) => InferTy::Scalar("i64".to_string()),
             HirExprKind::FloatLit(_) => InferTy::Scalar("f64".to_string()),
             HirExprKind::BoolLit(_) => InferTy::Scalar("bool".to_string()),
             HirExprKind::StringLit(_) => InferTy::Str(AccessMode::Read),
-            HirExprKind::Ident(name) => scope
-                .var_types
-                .get(name)
-                .cloned()
-                .unwrap_or(InferTy::Unknown),
+            HirExprKind::Ident(name) => {
+                if let Some(ty) = scope.var_types.get(name) {
+                    ty.clone()
+                } else if name == "None" {
+                    InferTy::Option(Box::new(InferTy::Unknown))
+                } else {
+                    InferTy::Unknown
+                }
+            }
             HirExprKind::Path(segs) => {
+                if segs
+                    .iter()
+                    .map(String::as_str)
+                    .collect::<Vec<_>>()
+                    .as_slice()
+                    == ["Option", "None"]
+                {
+                    return InferTy::Option(Box::new(InferTy::Unknown));
+                }
                 if segs.len() >= 2 {
                     if let Some(id) =
                         resolve_path_node_id(self.module, scope.caller_mod, &segs[..segs.len() - 1])
@@ -3882,6 +4328,28 @@ impl<'a> EmitCtx<'a> {
                         }
                     }
                 } else if let HirExprKind::Ident(name) = &callee.kind {
+                    if !scope.var_types.contains_key(name) {
+                        match name.as_str() {
+                            "Some" if args.len() == 1 => {
+                                return InferTy::Option(Box::new(
+                                    self.infer_expr_type(&args[0], scope),
+                                ));
+                            }
+                            "Ok" if args.len() == 1 => {
+                                return InferTy::Result(
+                                    Box::new(self.infer_expr_type(&args[0], scope)),
+                                    Box::new(InferTy::Unknown),
+                                );
+                            }
+                            "Err" if args.len() == 1 => {
+                                return InferTy::Result(
+                                    Box::new(InferTy::Unknown),
+                                    Box::new(self.infer_expr_type(&args[0], scope)),
+                                );
+                            }
+                            _ => {}
+                        }
+                    }
                     if name == "arena_alloc_array" && args.len() == 3 {
                         let elem = self.infer_expr_type(&args[2], scope);
                         return InferTy::Slice(Box::new(elem), AccessMode::Read);
@@ -3891,7 +4359,34 @@ impl<'a> EmitCtx<'a> {
                     {
                         return InferTy::Str(AccessMode::Read);
                     }
+                    if name == "str_len" && args.len() == 1 {
+                        return InferTy::Scalar("i64".to_string());
+                    }
+                    if (name == "str_eq" || name == "str_starts_with") && args.len() == 2 {
+                        return InferTy::Scalar("bool".to_string());
+                    }
                 } else if let HirExprKind::Path(segs) = &callee.kind {
+                    let path_strs: Vec<&str> = segs.iter().map(String::as_str).collect();
+                    match path_strs.as_slice() {
+                        ["Option", "Some"] if args.len() == 1 => {
+                            return InferTy::Option(Box::new(
+                                self.infer_expr_type(&args[0], scope),
+                            ));
+                        }
+                        ["Result", "Ok"] if args.len() == 1 => {
+                            return InferTy::Result(
+                                Box::new(self.infer_expr_type(&args[0], scope)),
+                                Box::new(InferTy::Unknown),
+                            );
+                        }
+                        ["Result", "Err"] if args.len() == 1 => {
+                            return InferTy::Result(
+                                Box::new(InferTy::Unknown),
+                                Box::new(self.infer_expr_type(&args[0], scope)),
+                            );
+                        }
+                        _ => {}
+                    }
                     if segs.len() >= 2 {
                         if let Some(id) = resolve_path_node_id(
                             self.module,
@@ -3910,34 +4405,79 @@ impl<'a> EmitCtx<'a> {
             }
             HirExprKind::Match { scrutinee, arms } => {
                 let scrut_ty = self.infer_expr_type(scrutinee, scope);
+                let mut acc = InferTy::Unknown;
                 for arm in arms {
                     if let HirMatchArmBody::Expr(e) = &arm.body {
                         let mut arm_scope = scope.clone();
                         if let PatternKind::Variant { path, bindings } = &arm.pattern.kind {
-                            if let Some((enum_mod, variant)) =
-                                self.resolve_enum_variant_pattern(path, &scrut_ty, scope.caller_mod)
-                            {
-                                for (b, fty) in bindings.iter().zip(variant.fields.iter()) {
-                                    if let PatternBindingKind::Ident(b_name) = &b.kind {
-                                        arm_scope.set_var_from_type_expr(
-                                            b_name,
-                                            fty,
-                                            enum_mod,
-                                            self.module,
-                                            fty.access,
-                                        );
+                            let path_strs: Vec<&str> = path.iter().map(String::as_str).collect();
+                            match &scrut_ty {
+                                InferTy::Option(inner_ty) => {
+                                    if matches!(path_strs.as_slice(), ["Some"] | ["Option", "Some"])
+                                    {
+                                        if let Some(b) = bindings.first() {
+                                            if let PatternBindingKind::Ident(b_name) = &b.kind {
+                                                arm_scope.set_var_from_inferred(
+                                                    b_name,
+                                                    (**inner_ty).clone(),
+                                                );
+                                            }
+                                        }
+                                    }
+                                }
+                                InferTy::Result(ok_ty, err_ty) => {
+                                    let bound = if matches!(
+                                        path_strs.as_slice(),
+                                        ["Ok"] | ["Result", "Ok"]
+                                    ) {
+                                        Some((**ok_ty).clone())
+                                    } else if matches!(
+                                        path_strs.as_slice(),
+                                        ["Err"] | ["Result", "Err"]
+                                    ) {
+                                        Some((**err_ty).clone())
+                                    } else {
+                                        None
+                                    };
+                                    if let (Some(b), Some(b_ty)) = (bindings.first(), bound) {
+                                        if let PatternBindingKind::Ident(b_name) = &b.kind {
+                                            arm_scope.set_var_from_inferred(b_name, b_ty);
+                                        }
+                                    }
+                                }
+                                _ => {
+                                    if let Some((enum_mod, variant)) = self
+                                        .resolve_enum_variant_pattern(
+                                            path,
+                                            &scrut_ty,
+                                            scope.caller_mod,
+                                        )
+                                    {
+                                        for (b, fty) in bindings.iter().zip(variant.fields.iter()) {
+                                            if let PatternBindingKind::Ident(b_name) = &b.kind {
+                                                arm_scope.set_var_from_type_expr(
+                                                    b_name,
+                                                    fty,
+                                                    enum_mod,
+                                                    self.module,
+                                                    fty.access,
+                                                );
+                                            }
+                                        }
                                     }
                                 }
                             }
                         }
                         let t = self.infer_expr_type(e, &arm_scope);
-                        if t != InferTy::Unknown {
-                            return t;
-                        }
+                        acc = acc.merge(t);
                     }
                 }
-                InferTy::Unknown
+                acc
             }
+            HirExprKind::Try { expr: inner } => match self.infer_expr_type(inner, scope) {
+                InferTy::Option(ok) | InferTy::Result(ok, _) => *ok,
+                _ => InferTy::Unknown,
+            },
             _ => InferTy::Unknown,
         }
     }
@@ -3962,12 +4502,28 @@ impl<'a> EmitCtx<'a> {
 enum InferTy {
     Slice(Box<InferTy>, AccessMode),
     Array(Box<InferTy>),
+    Option(Box<InferTy>),
+    Result(Box<InferTy>, Box<InferTy>),
     Str(AccessMode),
     Arena { is_ref: bool },
     Struct(NodeId),
     Enum(NodeId),
     Scalar(String),
     Unknown,
+}
+
+impl InferTy {
+    fn merge(self, other: Self) -> Self {
+        match (self, other) {
+            (Self::Option(a), Self::Option(b)) => Self::Option(Box::new(a.merge(*b))),
+            (Self::Result(ok1, err1), Self::Result(ok2, err2)) => {
+                Self::Result(Box::new(ok1.merge(*ok2)), Box::new(err1.merge(*err2)))
+            }
+            (Self::Unknown, b) => b,
+            (a, Self::Unknown) => a,
+            (a, _) => a,
+        }
+    }
 }
 
 fn infer_type_from_type_expr(
@@ -3986,6 +4542,30 @@ fn infer_type_from_type_expr(
                 elem.access,
             )),
             mode,
+        );
+    }
+    if ty.name == "Option" && ty.type_args.len() == 1 {
+        return InferTy::Option(Box::new(infer_type_from_type_expr(
+            &ty.type_args[0],
+            caller_mod,
+            module,
+            ty.type_args[0].access,
+        )));
+    }
+    if ty.name == "Result" && ty.type_args.len() == 2 {
+        return InferTy::Result(
+            Box::new(infer_type_from_type_expr(
+                &ty.type_args[0],
+                caller_mod,
+                module,
+                ty.type_args[0].access,
+            )),
+            Box::new(infer_type_from_type_expr(
+                &ty.type_args[1],
+                caller_mod,
+                module,
+                ty.type_args[1].access,
+            )),
         );
     }
     if ty.name == "str" {
@@ -4041,6 +4621,7 @@ struct Scope<'a> {
     struct_vars: BTreeMap<String, NodeId>,
     enum_vars: BTreeMap<String, NodeId>,
     var_types: BTreeMap<String, InferTy>,
+    renamed_locals: BTreeMap<String, String>,
     query_slices: BTreeMap<String, String>,
     active_loop_binding: Option<String>,
     expected_ret: Option<&'a TypeExpr>,
@@ -4068,14 +4649,30 @@ impl<'a> Scope<'a> {
             struct_vars: BTreeMap::new(),
             enum_vars: BTreeMap::new(),
             var_types: BTreeMap::new(),
+            renamed_locals: BTreeMap::new(),
             query_slices,
             active_loop_binding: None,
             expected_ret,
         };
         for p in params {
             scope.set_var_from_type_expr(&p.name, &p.ty, caller_mod, module, p.ty.access);
+            scope.bind_local_name(&p.name);
         }
         scope
+    }
+
+    fn bind_local_name(&mut self, name: &str) {
+        if is_prelude_variant_name(name) {
+            self.renamed_locals
+                .insert(name.to_string(), sanitize_local_name(name));
+        }
+    }
+
+    fn emit_ident(&self, name: &str) -> String {
+        self.renamed_locals
+            .get(name)
+            .cloned()
+            .unwrap_or_else(|| name.to_string())
     }
 
     fn clear_var(&mut self, name: &str) {
@@ -4197,7 +4794,29 @@ fn format_slice_type_str(elem_str: &str, mode: AccessMode) -> String {
     }
 }
 
+fn is_prelude_variant_name(name: &str) -> bool {
+    matches!(name, "Some" | "None" | "Ok" | "Err")
+}
+
+fn sanitize_local_name(name: &str) -> String {
+    match name {
+        "Some" => "__blodus_local_some".to_string(),
+        "None" => "__blodus_local_none".to_string(),
+        "Ok" => "__blodus_local_ok".to_string(),
+        "Err" => "__blodus_local_err".to_string(),
+        _ => name.to_string(),
+    }
+}
+
 fn format_pattern(pat: &Pattern) -> String {
+    format_pattern_impl(pat, false)
+}
+
+fn format_pattern_for_code(pat: &Pattern) -> String {
+    format_pattern_impl(pat, true)
+}
+
+fn format_pattern_impl(pat: &Pattern, sanitize_bindings: bool) -> String {
     match &pat.kind {
         PatternKind::Wildcard => "_".to_string(),
         PatternKind::BoolLit(b) => if *b { "true" } else { "false" }.to_string(),
@@ -4210,7 +4829,13 @@ fn format_pattern(pat: &Pattern) -> String {
                 let args: Vec<String> = bindings
                     .iter()
                     .map(|b| match &b.kind {
-                        PatternBindingKind::Ident(id) => id.clone(),
+                        PatternBindingKind::Ident(id) => {
+                            if sanitize_bindings {
+                                sanitize_local_name(id)
+                            } else {
+                                id.clone()
+                            }
+                        }
                         PatternBindingKind::Wildcard => "_".to_string(),
                     })
                     .collect();
@@ -4392,6 +5017,7 @@ fn format_hir_expr(expr: &HirExpr) -> String {
                 arm_strs.join(", ")
             )
         }
+        HirExprKind::Try { expr } => format!("{}?", format_hir_expr(expr)),
     }
 }
 
@@ -4476,5 +5102,6 @@ fn format_ast_expr(expr: &Expr) -> String {
                 arm_strs.join(", ")
             )
         }
+        ExprKind::Try { expr } => format!("{}?", format_ast_expr(expr)),
     }
 }

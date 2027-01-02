@@ -84,8 +84,21 @@ impl Parser {
             TokenKind::Ident(first) => {
                 self.advance();
                 let mut segments = vec![first];
-                while self.match_kind(&TokenKind::ColonColon).is_some() {
-                    let (seg, _) = self.expect_ident("un segmento de módulo")?;
+                while self.match_kind(&TokenKind::ColonColon).is_some()
+                    || self.match_kind(&TokenKind::Slash).is_some()
+                {
+                    let (seg, _) = self.expect_module_segment("un segmento de módulo")?;
+                    segments.push(seg);
+                }
+                ImportTarget::Module(segments)
+            }
+            TokenKind::Arena => {
+                let tok = self.advance();
+                let mut segments = vec![tok.lexeme];
+                while self.match_kind(&TokenKind::ColonColon).is_some()
+                    || self.match_kind(&TokenKind::Slash).is_some()
+                {
+                    let (seg, _) = self.expect_module_segment("un segmento de módulo")?;
                     segments.push(seg);
                 }
                 ImportTarget::Module(segments)
@@ -213,6 +226,21 @@ impl Parser {
             if let TokenKind::Ident(name) = tok.kind {
                 return Some((name, tok.span));
             }
+        }
+        let span = self.current().span.clone();
+        let got = self.current_display();
+        self.emit_error(
+            "E2001",
+            span,
+            format!("Se esperaba {label}, se encontró {got}"),
+        );
+        None
+    }
+
+    fn expect_module_segment(&mut self, label: &str) -> Option<(String, Span)> {
+        if matches!(self.peek_kind(), TokenKind::Ident(_) | TokenKind::Arena) {
+            let tok = self.advance();
+            return Some((tok.lexeme, tok.span));
         }
         let span = self.current().span.clone();
         let got = self.current_display();
@@ -442,7 +470,7 @@ impl Parser {
 
     fn parse_hot_module_decl(&mut self) -> Option<HotModuleDecl> {
         let start = self.advance().span; // "hot_module"
-        let (name, _) = self.expect_ident("un nombre de módulo")?;
+        let (name, _) = self.expect_module_segment("un nombre de módulo")?;
         self.module_stack.push(name.clone());
 
         let result = (|| {
@@ -762,19 +790,31 @@ impl Parser {
             None
         };
 
-        let (name, elem, mut span) = if let Some(lbracket) = self.match_kind(&TokenKind::LBracket) {
-            let inner = self.parse_type_expr()?;
-            let rbracket = self.expect(&TokenKind::RBracket, "']'")?.span;
-            let name = format!("[{}]", inner.name);
-            let span = start_span
-                .unwrap_or_else(|| lbracket.span.clone())
-                .merge(&rbracket);
-            (name, Some(Box::new(inner)), span)
-        } else {
-            let (name, name_span) = self.expect_ident("un tipo")?;
-            let span = start_span.map(|s| s.merge(&name_span)).unwrap_or(name_span);
-            (name, None, span)
-        };
+        let (name, elem, type_args, mut span) =
+            if let Some(lbracket) = self.match_kind(&TokenKind::LBracket) {
+                let inner = self.parse_type_expr()?;
+                let rbracket = self.expect(&TokenKind::RBracket, "']'")?.span;
+                let name = format!("[{}]", inner.name);
+                let span = start_span
+                    .unwrap_or_else(|| lbracket.span.clone())
+                    .merge(&rbracket);
+                (name, Some(Box::new(inner)), Vec::new(), span)
+            } else {
+                let (name, name_span) = self.expect_ident("un tipo")?;
+                let mut span = start_span.map(|s| s.merge(&name_span)).unwrap_or(name_span);
+                let mut type_args = Vec::new();
+                if self.match_kind(&TokenKind::Lt).is_some() {
+                    while !self.check(&TokenKind::Gt) && !self.is_eof() {
+                        type_args.push(self.parse_type_expr()?);
+                        if self.match_kind(&TokenKind::Comma).is_none() {
+                            break;
+                        }
+                    }
+                    let gt_span = self.expect(&TokenKind::Gt, "'>'")?.span;
+                    span = span.merge(&gt_span);
+                }
+                (name, None, type_args, span)
+            };
 
         let refinement = if self.match_kind(&TokenKind::Where).is_some() {
             let expr = self.parse_expr()?;
@@ -788,6 +828,7 @@ impl Parser {
             access,
             name,
             elem,
+            type_args,
             refinement,
             span,
         })
@@ -834,7 +875,9 @@ impl Parser {
                     span,
                 })
             }
-            TokenKind::Arena => self.parse_arena_stmt(),
+            TokenKind::Arena if !matches!(self.peek_next_kind(), TokenKind::ColonColon) => {
+                self.parse_arena_stmt()
+            }
             TokenKind::Return => self.parse_return_stmt(),
             _ => self.parse_assign_or_expr_stmt(),
         }
@@ -1135,6 +1178,20 @@ impl Parser {
                     };
                     continue;
                 }
+                TokenKind::Question => {
+                    if 17 < min_bp {
+                        break;
+                    }
+                    let end = self.advance().span; // '?'
+                    let span = lhs.span.merge(&end);
+                    lhs = Expr {
+                        kind: ExprKind::Try {
+                            expr: Box::new(lhs),
+                        },
+                        span,
+                    };
+                    continue;
+                }
                 _ => {}
             }
 
@@ -1336,6 +1393,20 @@ impl Parser {
                     })
                 }
             }
+            TokenKind::Arena if matches!(self.peek_next_kind(), TokenKind::ColonColon) => {
+                self.advance();
+                let mut end = tok.span.clone();
+                let mut path = vec![tok.lexeme];
+                while self.match_kind(&TokenKind::ColonColon).is_some() {
+                    let (seg, seg_span) = self.expect_ident("un segmento de ruta")?;
+                    end = seg_span;
+                    path.push(seg);
+                }
+                Some(Expr {
+                    kind: ExprKind::Path(path),
+                    span: tok.span.merge(&end),
+                })
+            }
             _ => {
                 let got = self.current_display();
                 self.emit_error(
@@ -1451,7 +1522,8 @@ impl Parser {
             }
             TokenKind::Ident(first) => {
                 self.advance();
-                if !self.check(&TokenKind::ColonColon) {
+                let is_short_opt_res = matches!(first.as_str(), "Some" | "None" | "Ok" | "Err");
+                if !self.check(&TokenKind::ColonColon) && !is_short_opt_res {
                     self.emit_error(
                         "E2001",
                         tok.span,

@@ -274,6 +274,9 @@ fn collect_expr_type_refs(
             collect_expr_type_refs(module, caller_mod, domain, out);
             collect_expr_type_refs(module, caller_mod, body, out);
         }
+        HirExprKind::Try { expr } => {
+            collect_expr_type_refs(module, caller_mod, expr, out);
+        }
         HirExprKind::IntLit(_)
         | HirExprKind::FloatLit(_)
         | HirExprKind::BoolLit(_)
@@ -291,6 +294,9 @@ fn collect_type_expr_refs(
     if let Some(r) = &ty.refinement {
         let hir_r = lower_expr(r);
         collect_expr_type_refs(module, caller_mod, &hir_r, out);
+    }
+    for arg in &ty.type_args {
+        collect_type_expr_refs(module, caller_mod, arg, out);
     }
     if let Some(elem) = ty.slice_elem() {
         collect_type_expr_refs(module, caller_mod, elem, out);

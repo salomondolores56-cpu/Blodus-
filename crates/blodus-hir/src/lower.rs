@@ -402,6 +402,9 @@ pub fn lower_expr(expr: &Expr) -> HirExpr {
                 })
                 .collect(),
         },
+        ExprKind::Try { expr } => HirExprKind::Try {
+            expr: Box::new(lower_expr(expr)),
+        },
     };
 
     HirExpr {
@@ -588,6 +591,9 @@ fn collect_deps_in_expr(
                     }
                 }
             }
+        }
+        HirExprKind::Try { expr } => {
+            collect_deps_in_expr(module, caller_mod, expr, out);
         }
         HirExprKind::IntLit(_)
         | HirExprKind::FloatLit(_)

@@ -576,3 +576,254 @@ fn main() -> i64 uses(io, alloc) {
         "job-full\nnone\nhi-blodus\n30\nnode-fast\n80\ngrow:ok\n",
     );
 }
+
+#[test]
+fn option_result_payloads_and_match_across_jit_aot_and_rust() {
+    let src = r#"
+struct Item {
+    id: i64,
+    label: str,
+}
+
+enum Status {
+    Idle,
+    Active(i64),
+}
+
+fn opt_bool(flag: bool) -> Option<bool> uses(none) {
+    if flag {
+        return Option::Some(true);
+    }
+    return Option::None;
+}
+
+fn opt_str(give: bool) -> Option<str> uses(none) {
+    if give {
+        return Some("blodus");
+    }
+    return None;
+}
+
+fn opt_slice(give: bool, xs: read [i64]) -> Option<[i64]> uses(none) {
+    if give {
+        return Some(xs);
+    }
+    return None;
+}
+
+fn res_struct(ok: bool) -> Result<Item, Status> uses(none) {
+    if ok {
+        return Result::Ok(Item { id: 19, label: "ok-item" });
+    }
+    return Result::Err(Status::Active(503));
+}
+
+fn res_enum(ok: bool) -> Result<Status, str> uses(none) {
+    if ok {
+        return Ok(Status::Idle);
+    }
+    return Err("unavailable");
+}
+
+fn main() -> i64 uses(io) {
+    let mut score: i64 = 0;
+
+    let mut partial_opt = None;
+    partial_opt = Some(12);
+    match partial_opt {
+        Some(v) => { score += v; }
+        None => {}
+    }
+
+    let mut partial_res = Ok(8);
+    partial_res = Err("err");
+    match partial_res {
+        Ok(v) => { score += v; }
+        Err(msg) => {
+            println(msg);
+            score += str_len(msg);
+        }
+    }
+
+    match opt_bool(true) {
+        Option::Some(b) => {
+            if b { score += 1; }
+        }
+        Option::None => {}
+    }
+
+    match opt_str(true) {
+        Some(s) => {
+            println(s);
+            score += str_len(s);
+        }
+        None => {}
+    }
+
+    let xs = [4, 5, 6];
+    score += match opt_slice(true, xs) {
+        Some(arr) => arr[0] + arr[2],
+        None => 0,
+    };
+
+    let r_ok = res_struct(true);
+    match r_ok {
+        Result::Ok(it) => {
+            println(it.label);
+            score += it.id;
+        }
+        Result::Err(_) => {}
+    }
+
+    score += match res_struct(false) {
+        Ok(it) => it.id,
+        Err(st) => match st {
+            Status::Idle => 0,
+            Status::Active(code) => code,
+        },
+    };
+
+    let r_err = res_enum(false);
+    match r_err {
+        Ok(_) => {}
+        Err(msg) => {
+            println(msg);
+            score += str_len(msg);
+        }
+    }
+
+    return score;
+}
+"#;
+    // 12 + 3 + 1 + 6 + 10 + 19 + 503 + 11 = 565
+    assert_program_equivalence(
+        "opt_res_match_equiv",
+        src,
+        Some(JitValue::Int(565)),
+        "err\nblodus\nok-item\nunavailable\n",
+    );
+}
+
+#[test]
+fn try_operator_and_arena_cleanup_across_jit_aot_and_rust() {
+    let src = r#"
+struct BigPayload {
+    x: i64,
+    y: i64,
+    z: i64,
+}
+
+fn find_opt(ok: bool) -> Option<i64> uses(none) {
+    if ok {
+        return Some(21);
+    }
+    return None;
+}
+
+fn combine_opts(a: bool, b: bool) -> Option<i64> uses(none) {
+    let x = find_opt(a)?;
+    let y = find_opt(b)?;
+    return Some(x + y);
+}
+
+fn slice_res(ok: bool, xs: read [i64]) -> Result<[i64], i64> uses(none) {
+    if ok {
+        return Ok(xs);
+    }
+    return Err(-77);
+}
+
+fn big_res(ok: bool) -> Result<BigPayload, i64> uses(none) {
+    if ok {
+        return Ok(BigPayload { x: 10, y: 20, z: 30 });
+    }
+    return Err(-88);
+}
+
+fn check_differing_payloads(use_slice: bool, use_big: bool, xs: read [i64]) -> Result<i32, i64> uses(alloc) {
+    arena a(64) {
+        let scratch = arena_alloc_array(a, 4, 7);
+        let s = slice_res(use_slice, xs)?;
+        let b = big_res(use_big)?;
+        let sum: i64 = s[0] + s[1] + b.x + b.y + b.z + scratch[0];
+        if sum == 77 {
+            return Ok(100);
+        }
+    }
+    return Ok(1);
+}
+
+fn main() -> i64 uses(io, alloc) {
+    let mut total: i64 = 0;
+
+    total += match combine_opts(true, true) {
+        Some(v) => v,
+        None => 0,
+    };
+    total += match combine_opts(true, false) {
+        Some(v) => v,
+        None => 5,
+    };
+
+    let xs = [4, 6];
+    let r1 = check_differing_payloads(true, true, xs);
+    match r1 {
+        Ok(v) => {
+            println_int(v);
+            total += 1000;
+        }
+        Err(e) => {
+            total += e;
+        }
+    }
+    total += match check_differing_payloads(false, true, xs) {
+        Ok(_) => 0,
+        Err(e) => e,
+    };
+    total += match check_differing_payloads(true, false, xs) {
+        Ok(_) => 0,
+        Err(e) => e,
+    };
+
+    return total;
+}
+"#;
+    // 42 + 5 + 1000 + (-77) + (-88) = 882
+    assert_program_equivalence("try_arena_equiv", src, Some(JitValue::Int(882)), "100\n");
+}
+
+#[test]
+fn string_builtins_match_across_jit_aot_and_rust() {
+    let src = r#"
+fn main() -> i64 uses(io, alloc) {
+    let mut score: i64 = 0;
+    if str_len("") == 0 && str_len("blodus") == 6 && str_len("ñ") == 2 {
+        score += 10;
+    }
+    if str_eq("abc", "abc") && !str_eq("abc", "abd") && !str_eq("ab", "abc") {
+        score += 20;
+    }
+    if str_starts_with("blodus-v0.3", "blodus")
+        && str_starts_with("blodus", "")
+        && !str_starts_with("hi", "hello")
+    {
+        score += 30;
+    }
+    arena a {
+        let joined = arena_concat_str(a, "std/", "arena");
+        let cloned = arena_clone_str(a, "std/arena");
+        println(joined);
+        if str_len(joined) == 9 && str_eq(joined, cloned) && str_starts_with(joined, "std/") {
+            score += 40;
+        }
+    }
+    return score;
+}
+"#;
+    assert_program_equivalence(
+        "string_builtins_equiv",
+        src,
+        Some(JitValue::Int(100)),
+        "std/arena\n",
+    );
+}

@@ -1,0 +1,22 @@
+// Módulo estándar de utilidades de memoria determinista con `Arena` (`std/arena.bld`).
+
+hot_module arena {
+    fn alloc_zeroed(a: Arena, count: i64) -> [i64]
+        uses(alloc)
+    {
+        return arena_alloc_array(a, count, 0);
+    }
+
+    fn clone_str(a: Arena, s: str) -> str
+        uses(alloc)
+    {
+        return arena_clone_str(a, s);
+    }
+
+    fn join_two(a: Arena, left: str, sep: str, right: str) -> str
+        uses(alloc)
+    {
+        let tmp = arena_concat_str(a, left, sep);
+        return arena_concat_str(a, tmp, right);
+    }
+}

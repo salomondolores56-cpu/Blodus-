@@ -20,8 +20,9 @@ use cranelift_module::{DataDescription, DataId, FuncId, Linkage, Module};
 use crate::error::CraneliftError;
 use crate::runtime::{runtime_signature, RuntimeRegistry};
 use crate::types::{
-    compute_enum_layout, compute_struct_layout, resolve_enum_path, resolve_struct_path,
-    resolve_type_expr, slice_elem_stride, EnumLayout, IrTy, ScalarTy, StructLayout,
+    compute_enum_layout, compute_option_layout, compute_result_layout, compute_struct_layout,
+    compute_type_layout, resolve_enum_path, resolve_struct_path, resolve_type_expr,
+    slice_elem_stride, EnumLayout, IrTy, ScalarTy, StructLayout,
 };
 
 /// Modo de selección de funciones al compilar un módulo HIR con Cranelift.
@@ -76,12 +77,26 @@ impl LayoutCache {
         Ok(layout)
     }
 
+    fn enum_like_layout(&self, ty: &IrTy, hir: &HirModule) -> Result<EnumLayout, CraneliftError> {
+        match ty {
+            IrTy::Enum(id) => self.enum_layout(id, hir),
+            IrTy::Option(inner) => compute_option_layout(inner, hir),
+            IrTy::Result(ok, err) => compute_result_layout(ok, err, hir),
+            other => Err(CraneliftError::Type(format!(
+                "se esperaba enum, Option o Result, encontrado '{}'",
+                other.name()
+            ))),
+        }
+    }
+
     fn aggregate_size(&self, ty: &IrTy, hir: &HirModule) -> Result<u32, CraneliftError> {
         match ty {
             IrTy::Struct(id) => Ok(self.struct_layout(id, hir)?.size),
             IrTy::Enum(id) => Ok(self.enum_layout(id, hir)?.size),
+            IrTy::Option(inner) => Ok(compute_option_layout(inner, hir)?.size),
+            IrTy::Result(ok, err) => Ok(compute_result_layout(ok, err, hir)?.size),
             other => Err(CraneliftError::Type(format!(
-                "se esperaba un tipo agregado (struct/enum), encontrado '{}'",
+                "se esperaba un tipo agregado (struct/enum/Option/Result), encontrado '{}'",
                 other.name()
             ))),
         }
@@ -434,6 +449,9 @@ fn collect_expr_callees(
                 }
             }
         }
+        HirExprKind::Try { expr } => {
+            collect_expr_callees(hir, caller_mod, expr, out);
+        }
         HirExprKind::IntLit(_)
         | HirExprKind::FloatLit(_)
         | HirExprKind::BoolLit(_)
@@ -502,6 +520,95 @@ impl IrValue {
                 out.push(len);
             }
             Self::Addr { ptr, .. } => out.push(ptr),
+        }
+    }
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+enum PartialTy {
+    Concrete(IrTy),
+    IntLit,
+    Slice(Box<PartialTy>),
+    Option(Box<PartialTy>),
+    Result(Box<PartialTy>, Box<PartialTy>),
+    Unknown,
+}
+
+impl PartialTy {
+    fn from_ir(ty: &IrTy) -> Self {
+        match ty {
+            IrTy::Slice(elem) => Self::Slice(Box::new(Self::from_ir(elem))),
+            IrTy::Option(inner) => Self::Option(Box::new(Self::from_ir(inner))),
+            IrTy::Result(ok, err) => {
+                Self::Result(Box::new(Self::from_ir(ok)), Box::new(Self::from_ir(err)))
+            }
+            other => Self::Concrete(other.clone()),
+        }
+    }
+
+    fn unify(a: &Self, b: &Self) -> Option<Self> {
+        match (a, b) {
+            (Self::Unknown, other) | (other, Self::Unknown) => Some(other.clone()),
+            (Self::IntLit, Self::IntLit) => Some(Self::IntLit),
+            (Self::IntLit, Self::Concrete(IrTy::Scalar(s)))
+            | (Self::Concrete(IrTy::Scalar(s)), Self::IntLit)
+                if s.is_integer() =>
+            {
+                Some(Self::Concrete(IrTy::Scalar(*s)))
+            }
+            (Self::Slice(e1), Self::Slice(e2)) => Some(Self::Slice(Box::new(Self::unify(e1, e2)?))),
+            (Self::Slice(e1), Self::Concrete(IrTy::Slice(e2)))
+            | (Self::Concrete(IrTy::Slice(e2)), Self::Slice(e1)) => {
+                Some(Self::Slice(Box::new(Self::unify(e1, &Self::from_ir(e2))?)))
+            }
+            (Self::Option(o1), Self::Option(o2)) => {
+                Some(Self::Option(Box::new(Self::unify(o1, o2)?)))
+            }
+            (Self::Option(o1), Self::Concrete(IrTy::Option(o2)))
+            | (Self::Concrete(IrTy::Option(o2)), Self::Option(o1)) => {
+                Some(Self::Option(Box::new(Self::unify(o1, &Self::from_ir(o2))?)))
+            }
+            (Self::Result(ok1, err1), Self::Result(ok2, err2)) => Some(Self::Result(
+                Box::new(Self::unify(ok1, ok2)?),
+                Box::new(Self::unify(err1, err2)?),
+            )),
+            (Self::Result(ok1, err1), Self::Concrete(IrTy::Result(ok2, err2)))
+            | (Self::Concrete(IrTy::Result(ok2, err2)), Self::Result(ok1, err1)) => {
+                Some(Self::Result(
+                    Box::new(Self::unify(ok1, &Self::from_ir(ok2))?),
+                    Box::new(Self::unify(err1, &Self::from_ir(err2))?),
+                ))
+            }
+            (Self::Concrete(t1), Self::Concrete(t2)) if t1 == t2 => {
+                Some(Self::Concrete(t1.clone()))
+            }
+            _ => None,
+        }
+    }
+
+    fn to_ir(&self) -> Option<IrTy> {
+        match self {
+            Self::Concrete(t) => Some(t.clone()),
+            Self::Slice(e) => Some(IrTy::Slice(Box::new(e.to_ir()?))),
+            Self::Option(inner) => Some(IrTy::Option(Box::new(inner.to_ir()?))),
+            Self::Result(ok, err) => {
+                Some(IrTy::Result(Box::new(ok.to_ir()?), Box::new(err.to_ir()?)))
+            }
+            Self::IntLit | Self::Unknown => None,
+        }
+    }
+
+    fn to_ir_with_default_int(&self) -> Option<IrTy> {
+        match self {
+            Self::Concrete(t) => Some(t.clone()),
+            Self::IntLit => Some(IrTy::Scalar(ScalarTy::I32)),
+            Self::Slice(e) => Some(IrTy::Slice(Box::new(e.to_ir_with_default_int()?))),
+            Self::Option(inner) => Some(IrTy::Option(Box::new(inner.to_ir_with_default_int()?))),
+            Self::Result(ok, err) => Some(IrTy::Result(
+                Box::new(ok.to_ir_with_default_int()?),
+                Box::new(err.to_ir_with_default_int()?),
+            )),
+            Self::Unknown => None,
         }
     }
 }
@@ -626,7 +733,7 @@ impl<'a, M: Module> FunctionLowerer<'a, M> {
                         len: len_var,
                     }
                 }
-                IrTy::Struct(_) | IrTy::Enum(_) => {
+                IrTy::Struct(_) | IrTy::Enum(_) | IrTy::Option(_) | IrTy::Result(_, _) => {
                     let passed_ptr = entry_params[param_idx];
                     param_idx += 1;
                     let size = self.layouts.aggregate_size(ty, self.hir)?;
@@ -776,7 +883,7 @@ impl<'a, M: Module> FunctionLowerer<'a, M> {
                     .ins()
                     .store(trusted, len, base, (offset + 8) as i32);
             }
-            IrTy::Struct(_) | IrTy::Enum(_) => {
+            IrTy::Struct(_) | IrTy::Enum(_) | IrTy::Option(_) | IrTy::Result(_, _) => {
                 let (src_ptr, size) = val.expect_addr("copia de campo agregado")?;
                 let dst_ptr = self.emit_offset_ptr(base, offset);
                 self.emit_copy_words(src_ptr, dst_ptr, size);
@@ -835,7 +942,7 @@ impl<'a, M: Module> FunctionLowerer<'a, M> {
                         .load(clif_types::I64, trusted, base, (offset + 8) as i32);
                 IrValue::Fat { ptr, len }
             }
-            IrTy::Struct(_) | IrTy::Enum(_) => {
+            IrTy::Struct(_) | IrTy::Enum(_) | IrTy::Option(_) | IrTy::Result(_, _) => {
                 let size = self.layouts.aggregate_size(ty, self.hir)?;
                 let addr = self.emit_offset_ptr(base, offset);
                 IrValue::Addr { ptr: addr, size }
@@ -944,13 +1051,25 @@ impl<'a, M: Module> FunctionLowerer<'a, M> {
             } => {
                 let target_ty = match ty {
                     Some(ty_expr) => resolve_type_expr(ty_expr, self.hir, self.caller_mod)?,
-                    None => match self.infer_type(value)? {
-                        Some(inferred) => inferred,
-                        None => IrTy::Scalar(
-                            self.infer_local_hint(name, remaining)
-                                .unwrap_or(ScalarTy::I32),
-                        ),
-                    },
+                    None => {
+                        let init_partial = self.infer_partial_type(value)?;
+                        if let Some(concrete) = init_partial.to_ir() {
+                            concrete
+                        } else {
+                            let hinted = self.infer_local_partial_hint(name, remaining, 0);
+                            let combined = match hinted {
+                                Some(h) => {
+                                    PartialTy::unify(&init_partial, &h).unwrap_or(init_partial)
+                                }
+                                None => init_partial,
+                            };
+                            combined.to_ir_with_default_int().ok_or_else(|| {
+                                CraneliftError::Type(format!(
+                                    "no se pudo inferir el tipo completo de la variable local '{name}'"
+                                ))
+                            })?
+                        }
+                    }
                 };
                 let tv = self.lower_expr(value, Some(target_ty))?;
                 let ptr_ty = self.pointer_type();
@@ -1499,34 +1618,90 @@ impl<'a, M: Module> FunctionLowerer<'a, M> {
     }
 
     fn infer_local_hint(&self, var_name: &str, stmts: &[HirStmt]) -> Option<ScalarTy> {
-        for stmt in stmts {
+        self.infer_local_partial_hint(var_name, stmts, 0)
+            .and_then(|p| p.to_ir_with_default_int())
+            .and_then(|t| t.as_scalar())
+            .filter(|s| s.is_integer())
+    }
+
+    fn infer_local_partial_hint(
+        &self,
+        var_name: &str,
+        stmts: &[HirStmt],
+        depth: usize,
+    ) -> Option<PartialTy> {
+        if depth > 4 {
+            return None;
+        }
+        let mut acc: Option<PartialTy> = None;
+        let merge = |acc: &mut Option<PartialTy>, h: PartialTy| -> bool {
+            let next = match acc.take() {
+                Some(prev) => PartialTy::unify(&prev, &h).unwrap_or(prev),
+                None => h,
+            };
+            let done = next.to_ir().is_some();
+            *acc = Some(next);
+            done
+        };
+
+        for (idx, stmt) in stmts.iter().enumerate() {
             match &stmt.kind {
-                HirStmtKind::Let { name, value, .. } => {
-                    if let Some(h) = self.hint_from_expr(var_name, value) {
-                        return Some(h);
+                HirStmtKind::Let {
+                    name, ty, value, ..
+                } => {
+                    let expected_ctx = if let Some(ty_expr) = ty {
+                        resolve_type_expr(ty_expr, self.hir, self.caller_mod)
+                            .ok()
+                            .map(|t| PartialTy::from_ir(&t))
+                    } else if matches!(
+                        &value.kind,
+                        HirExprKind::Try { expr } if expr_mentions_ident(expr, var_name)
+                    ) {
+                        self.infer_local_partial_hint(name, &stmts[idx + 1..], depth + 1)
+                    } else {
+                        None
+                    };
+                    if let Some(h) =
+                        self.hint_from_expr_with_ctx(var_name, value, expected_ctx.as_ref(), depth)
+                    {
+                        if merge(&mut acc, h) {
+                            return acc;
+                        }
                     }
                     if name == var_name {
-                        return None;
+                        break;
                     }
                 }
                 HirStmtKind::Assign { target, value } => {
                     if let HirExprKind::Ident(name) = &target.kind {
                         if name == var_name {
-                            if let Ok(Some(IrTy::Scalar(s))) = self.infer_type(value) {
-                                if s.is_integer() {
-                                    return Some(s);
+                            if let Ok(p) = self.infer_partial_type(value) {
+                                if !matches!(p, PartialTy::Unknown) && merge(&mut acc, p) {
+                                    return acc;
                                 }
                             }
-                            if let Some(h) = self.hint_from_expr(var_name, value) {
-                                return Some(h);
+                            if let Some(h) =
+                                self.hint_from_expr_with_ctx(var_name, value, None, depth)
+                            {
+                                if merge(&mut acc, h) {
+                                    return acc;
+                                }
                             }
+                            continue;
                         }
                     }
-                    if let Some(h) = self
-                        .hint_from_expr(var_name, target)
-                        .or_else(|| self.hint_from_expr(var_name, value))
+                    if let Some(h) = self.hint_from_expr_with_ctx(var_name, target, None, depth) {
+                        if merge(&mut acc, h) {
+                            return acc;
+                        }
+                    }
+                    let target_ctx = self.infer_partial_type(target).ok();
+                    if let Some(h) =
+                        self.hint_from_expr_with_ctx(var_name, value, target_ctx.as_ref(), depth)
                     {
-                        return Some(h);
+                        if merge(&mut acc, h) {
+                            return acc;
+                        }
                     }
                 }
                 HirStmtKind::If {
@@ -1534,26 +1709,43 @@ impl<'a, M: Module> FunctionLowerer<'a, M> {
                     then_branch,
                     else_branch,
                 } => {
-                    if let Some(h) = self
-                        .hint_from_expr(var_name, condition)
-                        .or_else(|| self.infer_local_hint(var_name, &then_branch.stmts))
-                        .or_else(|| {
-                            else_branch
-                                .as_ref()
-                                .and_then(|b| self.infer_local_hint(var_name, &b.stmts))
-                        })
+                    if let Some(h) = self.hint_from_expr_with_ctx(var_name, condition, None, depth)
                     {
-                        return Some(h);
+                        if merge(&mut acc, h) {
+                            return acc;
+                        }
+                    }
+                    if let Some(h) =
+                        self.infer_local_partial_hint(var_name, &then_branch.stmts, depth + 1)
+                    {
+                        if merge(&mut acc, h) {
+                            return acc;
+                        }
+                    }
+                    if let Some(els) = else_branch {
+                        if let Some(h) =
+                            self.infer_local_partial_hint(var_name, &els.stmts, depth + 1)
+                        {
+                            if merge(&mut acc, h) {
+                                return acc;
+                            }
+                        }
                     }
                 }
                 HirStmtKind::While {
                     condition, body, ..
                 } => {
-                    if let Some(h) = self
-                        .hint_from_expr(var_name, condition)
-                        .or_else(|| self.infer_local_hint(var_name, &body.stmts))
+                    if let Some(h) = self.hint_from_expr_with_ctx(var_name, condition, None, depth)
                     {
-                        return Some(h);
+                        if merge(&mut acc, h) {
+                            return acc;
+                        }
+                    }
+                    if let Some(h) = self.infer_local_partial_hint(var_name, &body.stmts, depth + 1)
+                    {
+                        if merge(&mut acc, h) {
+                            return acc;
+                        }
                     }
                 }
                 HirStmtKind::For {
@@ -1563,15 +1755,23 @@ impl<'a, M: Module> FunctionLowerer<'a, M> {
                     body,
                     ..
                 } => {
-                    if let Some(h) = self
-                        .hint_from_expr(var_name, start)
-                        .or_else(|| self.hint_from_expr(var_name, end))
-                    {
-                        return Some(h);
+                    if let Some(h) = self.hint_from_expr_with_ctx(var_name, start, None, depth) {
+                        if merge(&mut acc, h) {
+                            return acc;
+                        }
+                    }
+                    if let Some(h) = self.hint_from_expr_with_ctx(var_name, end, None, depth) {
+                        if merge(&mut acc, h) {
+                            return acc;
+                        }
                     }
                     if binding != var_name {
-                        if let Some(h) = self.infer_local_hint(var_name, &body.stmts) {
-                            return Some(h);
+                        if let Some(h) =
+                            self.infer_local_partial_hint(var_name, &body.stmts, depth + 1)
+                        {
+                            if merge(&mut acc, h) {
+                                return acc;
+                            }
                         }
                     }
                 }
@@ -1582,100 +1782,175 @@ impl<'a, M: Module> FunctionLowerer<'a, M> {
                     body,
                 } => {
                     if let Some(cap) = capacity {
-                        if expr_mentions_ident(cap, var_name) {
-                            return Some(ScalarTy::I64);
+                        if matches!(&cap.kind, HirExprKind::Ident(id) if id == var_name)
+                            && merge(&mut acc, PartialTy::Concrete(IrTy::Scalar(ScalarTy::I64)))
+                        {
+                            return acc;
                         }
-                        if let Some(h) = self.hint_from_expr(var_name, cap) {
-                            return Some(h);
+                        if let Some(h) = self.hint_from_expr_with_ctx(var_name, cap, None, depth) {
+                            if merge(&mut acc, h) {
+                                return acc;
+                            }
                         }
                     }
                     if name != var_name {
-                        if let Some(h) = self.infer_local_hint(var_name, &body.stmts) {
-                            return Some(h);
+                        if let Some(h) =
+                            self.infer_local_partial_hint(var_name, &body.stmts, depth + 1)
+                        {
+                            if merge(&mut acc, h) {
+                                return acc;
+                            }
                         }
                     }
                 }
                 HirStmtKind::Return(Some(expr)) => {
-                    if expr_mentions_ident(expr, var_name) {
-                        if let Some(IrTy::Scalar(ret)) = &self.ret {
-                            if ret.is_integer() {
-                                return Some(*ret);
-                            }
+                    let ret_ctx = self.ret.as_ref().map(PartialTy::from_ir);
+                    if let Some(h) =
+                        self.hint_from_expr_with_ctx(var_name, expr, ret_ctx.as_ref(), depth)
+                    {
+                        if merge(&mut acc, h) {
+                            return acc;
                         }
-                    }
-                    if let Some(h) = self.hint_from_expr(var_name, expr) {
-                        return Some(h);
                     }
                 }
                 HirStmtKind::Return(None) => {}
                 HirStmtKind::Expr(expr) => {
-                    if let Some(h) = self.hint_from_expr(var_name, expr) {
-                        return Some(h);
+                    if let Some(h) = self.hint_from_expr_with_ctx(var_name, expr, None, depth) {
+                        if merge(&mut acc, h) {
+                            return acc;
+                        }
                     }
                 }
             }
         }
-        None
+        acc
     }
 
-    fn hint_from_expr(&self, var_name: &str, expr: &HirExpr) -> Option<ScalarTy> {
+    fn hint_from_expr_with_ctx(
+        &self,
+        var_name: &str,
+        expr: &HirExpr,
+        expected_ctx: Option<&PartialTy>,
+        depth: usize,
+    ) -> Option<PartialTy> {
         match &expr.kind {
-            HirExprKind::Binary { left, right, .. } => {
-                if expr_mentions_ident(left, var_name) {
+            HirExprKind::Ident(id) if id == var_name => expected_ctx.cloned(),
+            HirExprKind::Binary { left, op, right } => {
+                if matches!(&left.kind, HirExprKind::Ident(id) if id == var_name) {
                     if let Ok(Some(IrTy::Scalar(s))) = self.infer_type(right) {
                         if s.is_integer() {
-                            return Some(s);
+                            return Some(PartialTy::Concrete(IrTy::Scalar(s)));
                         }
                     }
                 }
-                if expr_mentions_ident(right, var_name) {
+                if matches!(&right.kind, HirExprKind::Ident(id) if id == var_name) {
                     if let Ok(Some(IrTy::Scalar(s))) = self.infer_type(left) {
                         if s.is_integer() {
-                            return Some(s);
+                            return Some(PartialTy::Concrete(IrTy::Scalar(s)));
                         }
                     }
                 }
-                self.hint_from_expr(var_name, left)
-                    .or_else(|| self.hint_from_expr(var_name, right))
+                let sub_ctx = match op {
+                    BinaryOp::Add
+                    | BinaryOp::Sub
+                    | BinaryOp::Mul
+                    | BinaryOp::Div
+                    | BinaryOp::Mod => expected_ctx,
+                    _ => None,
+                };
+                self.hint_from_expr_with_ctx(var_name, left, sub_ctx, depth)
+                    .or_else(|| self.hint_from_expr_with_ctx(var_name, right, sub_ctx, depth))
             }
-            HirExprKind::Unary { expr: inner, .. } => self.hint_from_expr(var_name, inner),
+            HirExprKind::Unary { expr: inner, .. } => {
+                self.hint_from_expr_with_ctx(var_name, inner, expected_ctx, depth)
+            }
             HirExprKind::Index { object, index } => {
-                if expr_mentions_ident(index, var_name) {
-                    return Some(ScalarTy::I64);
+                if matches!(&index.kind, HirExprKind::Ident(id) if id == var_name) {
+                    return Some(PartialTy::Concrete(IrTy::Scalar(ScalarTy::I64)));
                 }
-                self.hint_from_expr(var_name, object)
-                    .or_else(|| self.hint_from_expr(var_name, index))
+                self.hint_from_expr_with_ctx(var_name, object, None, depth)
+                    .or_else(|| self.hint_from_expr_with_ctx(var_name, index, None, depth))
             }
             HirExprKind::Call { callee, args } => {
                 if let Some(target_id) = resolve_callee(self.hir, self.caller_mod, callee) {
                     if let Some(decl) = self.fns.get(&target_id) {
                         for (arg, param_ty) in args.iter().zip(&decl.sig.params) {
-                            if expr_mentions_ident(arg, var_name) {
-                                if let Some(s) = param_ty.as_scalar().filter(|s| s.is_integer()) {
-                                    return Some(s);
-                                }
+                            let p_ctx = PartialTy::from_ir(param_ty);
+                            if let Some(h) =
+                                self.hint_from_expr_with_ctx(var_name, arg, Some(&p_ctx), depth)
+                            {
+                                return Some(h);
                             }
                         }
                     }
+                    return None;
+                }
+                let is_short_opt_res = match &callee.kind {
+                    HirExprKind::Path(segs) => {
+                        let strs: Vec<&str> = segs.iter().map(String::as_str).collect();
+                        match strs.as_slice() {
+                            ["Option", "Some"] if args.len() == 1 => Some("Some"),
+                            ["Result", "Ok"] if args.len() == 1 => Some("Ok"),
+                            ["Result", "Err"] if args.len() == 1 => Some("Err"),
+                            _ => None,
+                        }
+                    }
+                    HirExprKind::Ident(name) if self.lookup_local(name).is_none() => {
+                        match name.as_str() {
+                            "Some" if args.len() == 1 => Some("Some"),
+                            "Ok" if args.len() == 1 => Some("Ok"),
+                            "Err" if args.len() == 1 => Some("Err"),
+                            _ => None,
+                        }
+                    }
+                    _ => None,
+                };
+                if let Some(ctor) = is_short_opt_res {
+                    let arg_ctx = match (ctor, expected_ctx) {
+                        ("Some", Some(PartialTy::Option(inner))) => Some(inner.as_ref()),
+                        ("Ok", Some(PartialTy::Result(ok, _))) => Some(ok.as_ref()),
+                        ("Err", Some(PartialTy::Result(_, err))) => Some(err.as_ref()),
+                        _ => None,
+                    };
+                    return self.hint_from_expr_with_ctx(var_name, &args[0], arg_ctx, depth);
                 }
                 if let HirExprKind::Ident(name) = &callee.kind {
                     if name == "arena_alloc_array"
                         && args.len() == 3
-                        && expr_mentions_ident(&args[1], var_name)
+                        && matches!(&args[1].kind, HirExprKind::Ident(id) if id == var_name)
                     {
-                        return Some(ScalarTy::I64);
+                        return Some(PartialTy::Concrete(IrTy::Scalar(ScalarTy::I64)));
+                    }
+                    if (name == "str_len" && args.len() == 1)
+                        || ((name == "str_eq" || name == "str_starts_with") && args.len() == 2)
+                    {
+                        for arg in args {
+                            if let Some(h) = self.hint_from_expr_with_ctx(
+                                var_name,
+                                arg,
+                                Some(&PartialTy::Concrete(IrTy::Str)),
+                                depth,
+                            ) {
+                                return Some(h);
+                            }
+                        }
+                        return None;
                     }
                 }
                 for arg in args {
-                    if let Some(h) = self.hint_from_expr(var_name, arg) {
+                    if let Some(h) = self.hint_from_expr_with_ctx(var_name, arg, None, depth) {
                         return Some(h);
                     }
                 }
                 None
             }
             HirExprKind::ArrayLit(elems) => {
+                let elem_ctx = match expected_ctx {
+                    Some(PartialTy::Slice(e)) => Some(e.as_ref()),
+                    _ => None,
+                };
                 for elem in elems {
-                    if let Some(h) = self.hint_from_expr(var_name, elem) {
+                    if let Some(h) = self.hint_from_expr_with_ctx(var_name, elem, elem_ctx, depth) {
                         return Some(h);
                     }
                 }
@@ -1685,37 +1960,93 @@ impl<'a, M: Module> FunctionLowerer<'a, M> {
                 if let Ok(struct_id) = resolve_struct_path(self.hir, self.caller_mod, path) {
                     if let Ok(layout) = self.layouts.struct_layout(&struct_id, self.hir) {
                         for f in fields {
-                            if expr_mentions_ident(&f.value, var_name) {
-                                if let Some(fl) = layout.fields.iter().find(|fl| fl.name == f.name)
-                                {
-                                    if let Some(s) = fl.ty.as_scalar().filter(|s| s.is_integer()) {
-                                        return Some(s);
-                                    }
+                            if let Some(fl) = layout.fields.iter().find(|fl| fl.name == f.name) {
+                                let f_ctx = PartialTy::from_ir(&fl.ty);
+                                if let Some(h) = self.hint_from_expr_with_ctx(
+                                    var_name,
+                                    &f.value,
+                                    Some(&f_ctx),
+                                    depth,
+                                ) {
+                                    return Some(h);
                                 }
                             }
                         }
+                        return None;
                     }
                 }
                 for f in fields {
-                    if let Some(h) = self.hint_from_expr(var_name, &f.value) {
+                    if let Some(h) = self.hint_from_expr_with_ctx(var_name, &f.value, None, depth) {
                         return Some(h);
                     }
                 }
                 None
             }
             HirExprKind::Match { scrutinee, arms } => {
-                if let Some(h) = self.hint_from_expr(var_name, scrutinee) {
+                if matches!(&scrutinee.kind, HirExprKind::Ident(id) if id == var_name) {
+                    let mut matched_hint: Option<PartialTy> = None;
+                    for arm in arms {
+                        if let PatternKind::Variant { path, bindings } = &arm.pattern.kind {
+                            if let (Some(vname), Some(PatternBindingKind::Ident(b_name))) = (
+                                path.last().map(String::as_str),
+                                bindings.first().map(|b| &b.kind),
+                            ) {
+                                let b_hint = match &arm.body {
+                                    HirMatchArmBody::Expr(e) => self.hint_from_expr_with_ctx(
+                                        b_name,
+                                        e,
+                                        expected_ctx,
+                                        depth + 1,
+                                    ),
+                                    HirMatchArmBody::Block(b) => {
+                                        self.infer_local_partial_hint(b_name, &b.stmts, depth + 1)
+                                    }
+                                };
+                                if let Some(bh) = b_hint {
+                                    let wrapped = match vname {
+                                        "Some" => Some(PartialTy::Option(Box::new(bh))),
+                                        "Ok" => Some(PartialTy::Result(
+                                            Box::new(bh),
+                                            Box::new(PartialTy::Unknown),
+                                        )),
+                                        "Err" => Some(PartialTy::Result(
+                                            Box::new(PartialTy::Unknown),
+                                            Box::new(bh),
+                                        )),
+                                        _ => None,
+                                    };
+                                    if let Some(w) = wrapped {
+                                        matched_hint = Some(match matched_hint {
+                                            Some(prev) => {
+                                                PartialTy::unify(&prev, &w).unwrap_or(prev)
+                                            }
+                                            None => w,
+                                        });
+                                    }
+                                }
+                            }
+                        }
+                    }
+                    if matched_hint.is_some() {
+                        return matched_hint;
+                    }
+                }
+                if let Some(h) = self.hint_from_expr_with_ctx(var_name, scrutinee, None, depth) {
                     return Some(h);
                 }
                 for arm in arms {
                     match &arm.body {
                         HirMatchArmBody::Expr(e) => {
-                            if let Some(h) = self.hint_from_expr(var_name, e) {
+                            if let Some(h) =
+                                self.hint_from_expr_with_ctx(var_name, e, expected_ctx, depth)
+                            {
                                 return Some(h);
                             }
                         }
                         HirMatchArmBody::Block(b) => {
-                            if let Some(h) = self.infer_local_hint(var_name, &b.stmts) {
+                            if let Some(h) =
+                                self.infer_local_partial_hint(var_name, &b.stmts, depth + 1)
+                            {
                                 return Some(h);
                             }
                         }
@@ -1723,22 +2054,40 @@ impl<'a, M: Module> FunctionLowerer<'a, M> {
                 }
                 None
             }
+            HirExprKind::Try { expr: inner } => {
+                let ok_part = expected_ctx.cloned().unwrap_or(PartialTy::Unknown);
+                let inner_ctx = match &self.ret {
+                    Some(IrTy::Option(_)) => Some(PartialTy::Option(Box::new(ok_part))),
+                    Some(IrTy::Result(_, err_ty)) => Some(PartialTy::Result(
+                        Box::new(ok_part),
+                        Box::new(PartialTy::from_ir(err_ty)),
+                    )),
+                    _ => None,
+                };
+                self.hint_from_expr_with_ctx(var_name, inner, inner_ctx.as_ref(), depth)
+            }
             _ => None,
         }
     }
 
-    fn infer_match_type(
+    fn infer_match_type_partial(
         &self,
         scrutinee: &HirExpr,
         arms: &[HirMatchArm],
-        env: &HashMap<String, IrTy>,
-    ) -> Result<Option<IrTy>, CraneliftError> {
-        let scrut_ty = self.infer_type_in_env(scrutinee, env).ok().flatten();
-        let enum_layout = match &scrut_ty {
-            Some(IrTy::Enum(enum_id)) => self.layouts.enum_layout(enum_id, self.hir).ok(),
+        env: &HashMap<String, PartialTy>,
+    ) -> Result<PartialTy, CraneliftError> {
+        let scrut_partial = self.infer_partial_type_in_env(scrutinee, env).ok();
+        let scrut_ir = scrut_partial
+            .as_ref()
+            .and_then(|p| p.to_ir_with_default_int());
+        let enum_layout = match &scrut_ir {
+            Some(ty @ (IrTy::Enum(_) | IrTy::Option(_) | IrTy::Result(_, _))) => {
+                self.layouts.enum_like_layout(ty, self.hir).ok()
+            }
             _ => None,
         };
 
+        let mut acc: Option<PartialTy> = None;
         for arm in arms {
             let mut arm_env = env.clone();
             if let (Some(layout), PatternKind::Variant { path, bindings }) =
@@ -1748,57 +2097,100 @@ impl<'a, M: Module> FunctionLowerer<'a, M> {
                     if let Some(vl) = layout.variants.iter().find(|v| v.name == *variant_name) {
                         for (binding, (_, fty)) in bindings.iter().zip(&vl.fields) {
                             if let PatternBindingKind::Ident(b_name) = &binding.kind {
-                                arm_env.insert(b_name.clone(), fty.clone());
+                                arm_env.insert(b_name.clone(), PartialTy::from_ir(fty));
                             }
                         }
                     }
+                }
+            } else if let (Some(scrut_p), PatternKind::Variant { path, bindings }) =
+                (&scrut_partial, &arm.pattern.kind)
+            {
+                match (scrut_p, path.last().map(String::as_str)) {
+                    (PartialTy::Option(inner), Some("Some")) => {
+                        if let Some(PatternBindingKind::Ident(b_name)) =
+                            bindings.first().map(|b| &b.kind)
+                        {
+                            arm_env.insert(b_name.clone(), (**inner).clone());
+                        }
+                    }
+                    (PartialTy::Result(ok, _), Some("Ok")) => {
+                        if let Some(PatternBindingKind::Ident(b_name)) =
+                            bindings.first().map(|b| &b.kind)
+                        {
+                            arm_env.insert(b_name.clone(), (**ok).clone());
+                        }
+                    }
+                    (PartialTy::Result(_, err), Some("Err")) => {
+                        if let Some(PatternBindingKind::Ident(b_name)) =
+                            bindings.first().map(|b| &b.kind)
+                        {
+                            arm_env.insert(b_name.clone(), (**err).clone());
+                        }
+                    }
+                    _ => {}
                 }
             }
 
             match &arm.body {
                 HirMatchArmBody::Expr(e) => {
-                    if let Some(ty) = self.infer_type_in_env(e, &arm_env)? {
-                        return Ok(Some(ty));
-                    }
+                    let arm_p = self.infer_partial_type_in_env(e, &arm_env)?;
+                    acc = Some(match acc {
+                        Some(prev) => PartialTy::unify(&prev, &arm_p).unwrap_or(prev),
+                        None => arm_p,
+                    });
                 }
                 HirMatchArmBody::Block(b) => {
                     if !block_definitely_diverges(b) {
-                        return Ok(None);
+                        return Ok(PartialTy::Unknown);
                     }
                 }
             }
         }
-        Ok(None)
+        Ok(acc.unwrap_or(PartialTy::Unknown))
+    }
+
+    fn infer_partial_type(&self, expr: &HirExpr) -> Result<PartialTy, CraneliftError> {
+        let empty = HashMap::new();
+        self.infer_partial_type_in_env(expr, &empty)
     }
 
     fn infer_type(&self, expr: &HirExpr) -> Result<Option<IrTy>, CraneliftError> {
-        let empty = HashMap::new();
-        self.infer_type_in_env(expr, &empty)
+        let p = self.infer_partial_type(expr)?;
+        Ok(p.to_ir())
     }
 
-    fn infer_type_in_env(
+    fn infer_partial_type_in_env(
         &self,
         expr: &HirExpr,
-        env: &HashMap<String, IrTy>,
-    ) -> Result<Option<IrTy>, CraneliftError> {
+        env: &HashMap<String, PartialTy>,
+    ) -> Result<PartialTy, CraneliftError> {
         match &expr.kind {
-            HirExprKind::IntLit(_) => Ok(None),
-            HirExprKind::BoolLit(_) => Ok(Some(IrTy::Scalar(ScalarTy::Bool))),
-            HirExprKind::StringLit(_) => Ok(Some(IrTy::Str)),
+            HirExprKind::IntLit(_) => Ok(PartialTy::IntLit),
+            HirExprKind::BoolLit(_) => Ok(PartialTy::Concrete(IrTy::Scalar(ScalarTy::Bool))),
+            HirExprKind::StringLit(_) => Ok(PartialTy::Concrete(IrTy::Str)),
             HirExprKind::Ident(name) => {
                 if let Some(ty) = env.get(name) {
-                    return Ok(Some(ty.clone()));
+                    return Ok(ty.clone());
                 }
-                let local = self.lookup_local(name).ok_or_else(|| {
-                    CraneliftError::Type(format!("variable no declarada '{name}'"))
-                })?;
-                Ok(Some(local.ty))
+                if let Some(local) = self.lookup_local(name) {
+                    return Ok(PartialTy::from_ir(&local.ty));
+                }
+                if name == "None" {
+                    return Ok(PartialTy::Option(Box::new(PartialTy::Unknown)));
+                }
+                Err(CraneliftError::Type(format!(
+                    "variable no declarada '{name}'"
+                )))
             }
             HirExprKind::Path(segs) => {
                 if segs.len() >= 2 {
                     let enum_path = &segs[..segs.len() - 1];
-                    let enum_id = resolve_enum_path(self.hir, self.caller_mod, enum_path)?;
-                    return Ok(Some(IrTy::Enum(enum_id)));
+                    if let Ok(enum_id) = resolve_enum_path(self.hir, self.caller_mod, enum_path) {
+                        return Ok(PartialTy::Concrete(IrTy::Enum(enum_id)));
+                    }
+                    if segs.as_slice() == ["Option", "None"] {
+                        return Ok(PartialTy::Option(Box::new(PartialTy::Unknown)));
+                    }
                 }
                 Err(CraneliftError::Unsupported(
                     "rutas simples como valor aún no soportadas en backend Cranelift".to_string(),
@@ -1807,15 +2199,15 @@ impl<'a, M: Module> FunctionLowerer<'a, M> {
             HirExprKind::Unary {
                 op: UnaryOp::Neg,
                 expr: inner,
-            } => self.infer_type_in_env(inner, env),
+            } => self.infer_partial_type_in_env(inner, env),
             HirExprKind::Unary {
                 op: UnaryOp::Not, ..
-            } => Ok(Some(IrTy::Scalar(ScalarTy::Bool))),
+            } => Ok(PartialTy::Concrete(IrTy::Scalar(ScalarTy::Bool))),
             HirExprKind::Binary { left, op, right } => match op {
                 BinaryOp::Add | BinaryOp::Sub | BinaryOp::Mul | BinaryOp::Div | BinaryOp::Mod => {
-                    Ok(self
-                        .infer_type_in_env(left, env)?
-                        .or(self.infer_type_in_env(right, env)?))
+                    let l = self.infer_partial_type_in_env(left, env)?;
+                    let r = self.infer_partial_type_in_env(right, env)?;
+                    Ok(PartialTy::unify(&l, &r).unwrap_or(l))
                 }
                 BinaryOp::Eq
                 | BinaryOp::Ne
@@ -1825,44 +2217,50 @@ impl<'a, M: Module> FunctionLowerer<'a, M> {
                 | BinaryOp::Ge
                 | BinaryOp::And
                 | BinaryOp::Or
-                | BinaryOp::Implies => Ok(Some(IrTy::Scalar(ScalarTy::Bool))),
+                | BinaryOp::Implies => Ok(PartialTy::Concrete(IrTy::Scalar(ScalarTy::Bool))),
             },
             HirExprKind::ArrayLit(elems) => {
                 if elems.is_empty() {
-                    return Ok(None);
+                    return Ok(PartialTy::Slice(Box::new(PartialTy::Unknown)));
                 }
+                let mut elem_p = PartialTy::Unknown;
                 for elem in elems {
-                    if let Some(ty) = self.infer_type_in_env(elem, env)? {
-                        return Ok(Some(IrTy::Slice(Box::new(ty))));
-                    }
+                    let p = self.infer_partial_type_in_env(elem, env)?;
+                    elem_p = PartialTy::unify(&elem_p, &p).unwrap_or(elem_p);
                 }
-                Ok(Some(IrTy::Slice(Box::new(IrTy::Scalar(ScalarTy::I64)))))
+                let final_elem = match elem_p {
+                    PartialTy::IntLit | PartialTy::Unknown => {
+                        PartialTy::Concrete(IrTy::Scalar(ScalarTy::I64))
+                    }
+                    other => other,
+                };
+                Ok(PartialTy::Slice(Box::new(final_elem)))
             }
             HirExprKind::Index { object, .. } => {
-                let obj_ty = self.infer_type_in_env(object, env)?.ok_or_else(|| {
-                    CraneliftError::Type(
-                        "no se pudo inferir el tipo del array indexado".to_string(),
-                    )
-                })?;
-                match obj_ty {
-                    IrTy::Slice(elem) => Ok(Some(*elem)),
+                let obj_p = self.infer_partial_type_in_env(object, env)?;
+                match obj_p {
+                    PartialTy::Slice(elem) => Ok(*elem),
+                    PartialTy::Concrete(IrTy::Slice(elem)) => Ok(PartialTy::from_ir(&elem)),
+                    PartialTy::Unknown => Ok(PartialTy::Unknown),
                     other => Err(CraneliftError::Type(format!(
-                        "la indexación requiere un slice [T], encontrado '{}'",
-                        other.name()
+                        "la indexación requiere un slice [T], encontrado '{other:?}'"
                     ))),
                 }
             }
             HirExprKind::StructLit { path, .. } => {
                 let struct_id = resolve_struct_path(self.hir, self.caller_mod, path)?;
-                Ok(Some(IrTy::Struct(struct_id)))
+                Ok(PartialTy::Concrete(IrTy::Struct(struct_id)))
             }
             HirExprKind::FieldAccess { object, field } => {
-                let obj_ty = self.infer_type_in_env(object, env)?.ok_or_else(|| {
-                    CraneliftError::Type(format!(
-                        "no se pudo inferir el tipo receptor para '.{field}'"
-                    ))
-                })?;
-                match obj_ty {
+                let obj_ir = self
+                    .infer_partial_type_in_env(object, env)?
+                    .to_ir_with_default_int()
+                    .ok_or_else(|| {
+                        CraneliftError::Type(format!(
+                            "no se pudo inferir el tipo receptor para '.{field}'"
+                        ))
+                    })?;
+                match obj_ir {
                     IrTy::Struct(struct_id) => {
                         let layout = self.layouts.struct_layout(&struct_id, self.hir)?;
                         let fl =
@@ -1875,7 +2273,7 @@ impl<'a, M: Module> FunctionLowerer<'a, M> {
                                         "campo desconocido '{field}' en struct '{struct_id}'"
                                     ))
                                 })?;
-                        Ok(Some(fl.ty.clone()))
+                        Ok(PartialTy::from_ir(&fl.ty))
                     }
                     other => Err(CraneliftError::Unsupported(format!(
                         "acceso al campo '.{field}' sobre '{}' no soportado en backend Cranelift",
@@ -1883,7 +2281,21 @@ impl<'a, M: Module> FunctionLowerer<'a, M> {
                     ))),
                 }
             }
-            HirExprKind::Match { scrutinee, arms } => self.infer_match_type(scrutinee, arms, env),
+            HirExprKind::Match { scrutinee, arms } => {
+                self.infer_match_type_partial(scrutinee, arms, env)
+            }
+            HirExprKind::Try { expr: inner } => {
+                let inner_p = self.infer_partial_type_in_env(inner, env)?;
+                match inner_p {
+                    PartialTy::Option(ok) | PartialTy::Result(ok, _) => Ok(*ok),
+                    PartialTy::Concrete(IrTy::Option(ok))
+                    | PartialTy::Concrete(IrTy::Result(ok, _)) => Ok(PartialTy::from_ir(&ok)),
+                    PartialTy::Unknown => Ok(PartialTy::Unknown),
+                    _ => Err(CraneliftError::Type(
+                        "el operador '?' requiere un operando 'Option' o 'Result'".to_string(),
+                    )),
+                }
+            }
             HirExprKind::Call { callee, args } => {
                 if let Some(target_id) = resolve_callee(self.hir, self.caller_mod, callee) {
                     let decl = self.fns.get(&target_id).ok_or_else(|| {
@@ -1891,49 +2303,112 @@ impl<'a, M: Module> FunctionLowerer<'a, M> {
                             "llamada a '{target_id}' no incluida en el plan de compilación"
                         ))
                     })?;
-                    return decl.sig.ret.clone().map(Some).ok_or_else(|| {
-                        CraneliftError::Type(format!(
-                            "la función '{target_id}' no devuelve un valor"
-                        ))
-                    });
+                    return decl
+                        .sig
+                        .ret
+                        .as_ref()
+                        .map(PartialTy::from_ir)
+                        .ok_or_else(|| {
+                            CraneliftError::Type(format!(
+                                "la función '{target_id}' no devuelve un valor"
+                            ))
+                        });
                 }
                 if let HirExprKind::Path(segs) = &callee.kind {
                     if segs.len() >= 2 {
                         let enum_path = &segs[..segs.len() - 1];
-                        let enum_id = resolve_enum_path(self.hir, self.caller_mod, enum_path)?;
-                        return Ok(Some(IrTy::Enum(enum_id)));
+                        if let Ok(enum_id) = resolve_enum_path(self.hir, self.caller_mod, enum_path)
+                        {
+                            return Ok(PartialTy::Concrete(IrTy::Enum(enum_id)));
+                        }
+                        let strs: Vec<&str> = segs.iter().map(String::as_str).collect();
+                        match strs.as_slice() {
+                            ["Option", "Some"] if args.len() == 1 => {
+                                let inner = self.infer_partial_type_in_env(&args[0], env)?;
+                                return Ok(PartialTy::Option(Box::new(inner)));
+                            }
+                            ["Result", "Ok"] if args.len() == 1 => {
+                                let ok = self.infer_partial_type_in_env(&args[0], env)?;
+                                return Ok(PartialTy::Result(
+                                    Box::new(ok),
+                                    Box::new(PartialTy::Unknown),
+                                ));
+                            }
+                            ["Result", "Err"] if args.len() == 1 => {
+                                let err = self.infer_partial_type_in_env(&args[0], env)?;
+                                return Ok(PartialTy::Result(
+                                    Box::new(PartialTy::Unknown),
+                                    Box::new(err),
+                                ));
+                            }
+                            ["Option", "None"] => {
+                                return Ok(PartialTy::Option(Box::new(PartialTy::Unknown)));
+                            }
+                            _ => {}
+                        }
                     }
                 }
                 if let HirExprKind::Ident(name) = &callee.kind {
-                    if name == "len" && args.len() == 1 {
-                        return Ok(Some(IrTy::Scalar(ScalarTy::I64)));
+                    if !env.contains_key(name) && self.lookup_local(name).is_none() {
+                        match name.as_str() {
+                            "Some" if args.len() == 1 => {
+                                let inner = self.infer_partial_type_in_env(&args[0], env)?;
+                                return Ok(PartialTy::Option(Box::new(inner)));
+                            }
+                            "Ok" if args.len() == 1 => {
+                                let ok = self.infer_partial_type_in_env(&args[0], env)?;
+                                return Ok(PartialTy::Result(
+                                    Box::new(ok),
+                                    Box::new(PartialTy::Unknown),
+                                ));
+                            }
+                            "Err" if args.len() == 1 => {
+                                let err = self.infer_partial_type_in_env(&args[0], env)?;
+                                return Ok(PartialTy::Result(
+                                    Box::new(PartialTy::Unknown),
+                                    Box::new(err),
+                                ));
+                            }
+                            "None" => {
+                                return Ok(PartialTy::Option(Box::new(PartialTy::Unknown)));
+                            }
+                            _ => {}
+                        }
+                    }
+                    if (name == "len" || name == "str_len") && args.len() == 1 {
+                        return Ok(PartialTy::Concrete(IrTy::Scalar(ScalarTy::I64)));
+                    }
+                    if (name == "str_eq" || name == "str_starts_with") && args.len() == 2 {
+                        return Ok(PartialTy::Concrete(IrTy::Scalar(ScalarTy::Bool)));
                     }
                     if (name == "max" || name == "min") && args.len() == 2 {
-                        return Ok(self
-                            .infer_type_in_env(&args[0], env)?
-                            .or(self.infer_type_in_env(&args[1], env)?));
+                        let a = self.infer_partial_type_in_env(&args[0], env)?;
+                        let b = self.infer_partial_type_in_env(&args[1], env)?;
+                        return Ok(PartialTy::unify(&a, &b).unwrap_or(a));
                     }
                     if name == "abs" && args.len() == 1 {
-                        return self.infer_type_in_env(&args[0], env);
+                        return self.infer_partial_type_in_env(&args[0], env);
                     }
                     if name == "arena_alloc_array" && args.len() == 3 {
-                        let elem_ty = self
-                            .infer_type_in_env(&args[2], env)?
-                            .unwrap_or(IrTy::Scalar(ScalarTy::I64));
-                        return Ok(Some(IrTy::Slice(Box::new(elem_ty))));
+                        let elem_p = self.infer_partial_type_in_env(&args[2], env)?;
+                        let elem_ty = elem_p.to_ir().unwrap_or(IrTy::Scalar(ScalarTy::I64));
+                        return Ok(PartialTy::Concrete(IrTy::Slice(Box::new(elem_ty))));
                     }
                     if (name == "arena_clone_str" && args.len() == 2)
                         || (name == "arena_concat_str" && args.len() == 3)
                     {
-                        return Ok(Some(IrTy::Str));
+                        return Ok(PartialTy::Concrete(IrTy::Str));
                     }
                     if !name.starts_with("blodus_arena_") {
                         if let Some(sym) = self.registry.get(name) {
-                            return sym.ret.map(|s| Some(IrTy::Scalar(s))).ok_or_else(|| {
-                                CraneliftError::Type(format!(
-                                    "la función de runtime '{name}' no devuelve un valor"
-                                ))
-                            });
+                            return sym
+                                .ret
+                                .map(|s| PartialTy::Concrete(IrTy::Scalar(s)))
+                                .ok_or_else(|| {
+                                    CraneliftError::Type(format!(
+                                        "la función de runtime '{name}' no devuelve un valor"
+                                    ))
+                                });
                         }
                     }
                     return Err(CraneliftError::Unsupported(format!(
@@ -1996,31 +2471,46 @@ impl<'a, M: Module> FunctionLowerer<'a, M> {
                 }
             }
             HirExprKind::Ident(name) => {
-                let local = self.lookup_local(name).ok_or_else(|| {
-                    CraneliftError::Type(format!("variable no declarada '{name}'"))
-                })?;
-                let ptr_ty = self.pointer_type();
-                let value = match local.storage {
-                    LocalStorage::Scalar(var) => IrValue::Scalar(self.builder.use_var(var)),
-                    LocalStorage::Fat { ptr, len } => IrValue::Fat {
-                        ptr: self.builder.use_var(ptr),
-                        len: self.builder.use_var(len),
-                    },
-                    LocalStorage::Slot { slot, size } => IrValue::Addr {
-                        ptr: self.builder.ins().stack_addr(ptr_ty, slot, 0),
-                        size,
-                    },
-                    LocalStorage::WritePtr { ptr, size } => IrValue::Addr {
-                        ptr: self.builder.use_var(ptr),
-                        size,
-                    },
-                };
-                TypedValue {
-                    value,
-                    ty: local.ty,
+                if let Some(local) = self.lookup_local(name) {
+                    let ptr_ty = self.pointer_type();
+                    let value = match local.storage {
+                        LocalStorage::Scalar(var) => IrValue::Scalar(self.builder.use_var(var)),
+                        LocalStorage::Fat { ptr, len } => IrValue::Fat {
+                            ptr: self.builder.use_var(ptr),
+                            len: self.builder.use_var(len),
+                        },
+                        LocalStorage::Slot { slot, size } => IrValue::Addr {
+                            ptr: self.builder.ins().stack_addr(ptr_ty, slot, 0),
+                            size,
+                        },
+                        LocalStorage::WritePtr { ptr, size } => IrValue::Addr {
+                            ptr: self.builder.use_var(ptr),
+                            size,
+                        },
+                    };
+                    TypedValue {
+                        value,
+                        ty: local.ty,
+                    }
+                } else if name == "None" {
+                    self.lower_option_none(expected.clone())?
+                } else {
+                    return Err(CraneliftError::Type(format!(
+                        "variable no declarada '{name}'"
+                    )));
                 }
             }
-            HirExprKind::Path(segs) => self.lower_enum_unit_path(segs)?,
+            HirExprKind::Path(segs) => {
+                if segs.len() >= 2
+                    && resolve_enum_path(self.hir, self.caller_mod, &segs[..segs.len() - 1]).is_ok()
+                {
+                    self.lower_enum_unit_path(segs)?
+                } else if segs.as_slice() == ["Option", "None"] {
+                    self.lower_option_none(expected.clone())?
+                } else {
+                    self.lower_enum_unit_path(segs)?
+                }
+            }
             HirExprKind::Unary {
                 op: UnaryOp::Neg,
                 expr: inner,
@@ -2117,6 +2607,7 @@ impl<'a, M: Module> FunctionLowerer<'a, M> {
                     "cuantificadores lógicos solo están permitidos en contratos".to_string(),
                 ));
             }
+            HirExprKind::Try { expr: inner } => self.lower_try(inner, expected.clone())?,
         };
 
         if let Some(exp) = expected {
@@ -2211,6 +2702,283 @@ impl<'a, M: Module> FunctionLowerer<'a, M> {
                 ))
             })?;
         self.emit_load_from_slot(base_ptr, fl.offset, &fl.ty)
+    }
+
+    fn lower_option_none(&mut self, expected: Option<IrTy>) -> Result<TypedValue, CraneliftError> {
+        let inner_ty = match expected {
+            Some(IrTy::Option(inner)) => *inner,
+            Some(other) => {
+                return Err(CraneliftError::Type(format!(
+                    "'Option::None' incompatible con tipo esperado '{}'",
+                    other.name()
+                )));
+            }
+            None => {
+                return Err(CraneliftError::Type(
+                    "no se puede inferir el tipo interno de 'None' sin anotación o contexto"
+                        .to_string(),
+                ));
+            }
+        };
+        let layout = compute_option_layout(&inner_ty, self.hir)?;
+        let ptr_ty = self.pointer_type();
+        let slot = self.alloc_aggregate_slot(layout.size);
+        let base_ptr = self.builder.ins().stack_addr(ptr_ty, slot, 0);
+        let tag_val = self.builder.ins().iconst(clif_types::I64, 0);
+        self.builder
+            .ins()
+            .store(MemFlagsData::trusted(), tag_val, base_ptr, 0);
+        Ok(TypedValue {
+            value: IrValue::Addr {
+                ptr: base_ptr,
+                size: layout.size,
+            },
+            ty: IrTy::Option(Box::new(inner_ty)),
+        })
+    }
+
+    fn lower_option_some(
+        &mut self,
+        args: &[HirExpr],
+        expected: Option<IrTy>,
+    ) -> Result<TypedValue, CraneliftError> {
+        if args.len() != 1 {
+            return Err(CraneliftError::Type(format!(
+                "'Option::Some' espera exactamente 1 argumento, recibidos {}",
+                args.len()
+            )));
+        }
+        let inner_expected = match expected {
+            Some(IrTy::Option(inner)) => Some(*inner),
+            Some(other) => {
+                return Err(CraneliftError::Type(format!(
+                    "'Option::Some' incompatible con tipo esperado '{}'",
+                    other.name()
+                )));
+            }
+            None => None,
+        };
+        let val_tv = self.lower_expr(&args[0], inner_expected)?;
+        let layout = compute_option_layout(&val_tv.ty, self.hir)?;
+        let ptr_ty = self.pointer_type();
+        let slot = self.alloc_aggregate_slot(layout.size);
+        let base_ptr = self.builder.ins().stack_addr(ptr_ty, slot, 0);
+        let tag_val = self.builder.ins().iconst(clif_types::I64, 1);
+        self.builder
+            .ins()
+            .store(MemFlagsData::trusted(), tag_val, base_ptr, 0);
+        self.emit_store_to_slot(base_ptr, 8, &val_tv.ty, val_tv.value)?;
+        Ok(TypedValue {
+            value: IrValue::Addr {
+                ptr: base_ptr,
+                size: layout.size,
+            },
+            ty: IrTy::Option(Box::new(val_tv.ty)),
+        })
+    }
+
+    fn lower_result_ok(
+        &mut self,
+        args: &[HirExpr],
+        expected: Option<IrTy>,
+    ) -> Result<TypedValue, CraneliftError> {
+        if args.len() != 1 {
+            return Err(CraneliftError::Type(format!(
+                "'Result::Ok' espera exactamente 1 argumento, recibidos {}",
+                args.len()
+            )));
+        }
+        let (ok_expected, err_ty) = match expected {
+            Some(IrTy::Result(ok, err)) => (Some(*ok), *err),
+            Some(other) => {
+                return Err(CraneliftError::Type(format!(
+                    "'Result::Ok' incompatible con tipo esperado '{}'",
+                    other.name()
+                )));
+            }
+            None => {
+                return Err(CraneliftError::Type(
+                    "no se puede inferir el tipo de error de 'Ok' sin anotación o contexto"
+                        .to_string(),
+                ));
+            }
+        };
+        let ok_tv = self.lower_expr(&args[0], ok_expected)?;
+        let layout = compute_result_layout(&ok_tv.ty, &err_ty, self.hir)?;
+        let ptr_ty = self.pointer_type();
+        let slot = self.alloc_aggregate_slot(layout.size);
+        let base_ptr = self.builder.ins().stack_addr(ptr_ty, slot, 0);
+        let tag_val = self.builder.ins().iconst(clif_types::I64, 0);
+        self.builder
+            .ins()
+            .store(MemFlagsData::trusted(), tag_val, base_ptr, 0);
+        self.emit_store_to_slot(base_ptr, 8, &ok_tv.ty, ok_tv.value)?;
+        Ok(TypedValue {
+            value: IrValue::Addr {
+                ptr: base_ptr,
+                size: layout.size,
+            },
+            ty: IrTy::Result(Box::new(ok_tv.ty), Box::new(err_ty)),
+        })
+    }
+
+    fn lower_result_err(
+        &mut self,
+        args: &[HirExpr],
+        expected: Option<IrTy>,
+    ) -> Result<TypedValue, CraneliftError> {
+        if args.len() != 1 {
+            return Err(CraneliftError::Type(format!(
+                "'Result::Err' espera exactamente 1 argumento, recibidos {}",
+                args.len()
+            )));
+        }
+        let (ok_ty, err_expected) = match expected {
+            Some(IrTy::Result(ok, err)) => (*ok, Some(*err)),
+            Some(other) => {
+                return Err(CraneliftError::Type(format!(
+                    "'Result::Err' incompatible con tipo esperado '{}'",
+                    other.name()
+                )));
+            }
+            None => {
+                return Err(CraneliftError::Type(
+                    "no se puede inferir el tipo 'Ok' de 'Err' sin anotación o contexto"
+                        .to_string(),
+                ));
+            }
+        };
+        let err_tv = self.lower_expr(&args[0], err_expected)?;
+        let layout = compute_result_layout(&ok_ty, &err_tv.ty, self.hir)?;
+        let ptr_ty = self.pointer_type();
+        let slot = self.alloc_aggregate_slot(layout.size);
+        let base_ptr = self.builder.ins().stack_addr(ptr_ty, slot, 0);
+        let tag_val = self.builder.ins().iconst(clif_types::I64, 1);
+        self.builder
+            .ins()
+            .store(MemFlagsData::trusted(), tag_val, base_ptr, 0);
+        self.emit_store_to_slot(base_ptr, 8, &err_tv.ty, err_tv.value)?;
+        Ok(TypedValue {
+            value: IrValue::Addr {
+                ptr: base_ptr,
+                size: layout.size,
+            },
+            ty: IrTy::Result(Box::new(ok_ty), Box::new(err_tv.ty)),
+        })
+    }
+
+    fn lower_try(
+        &mut self,
+        inner: &HirExpr,
+        expected: Option<IrTy>,
+    ) -> Result<TypedValue, CraneliftError> {
+        let ret_ty = self.ret.clone().ok_or_else(|| {
+            CraneliftError::Type(
+                "el operador '?' requiere una función con tipo de retorno 'Option' o 'Result'"
+                    .to_string(),
+            )
+        })?;
+        let inner_expected = match (&ret_ty, &expected) {
+            (IrTy::Option(_), Some(exp_ok)) => Some(IrTy::Option(Box::new(exp_ok.clone()))),
+            (IrTy::Option(_), None) => {
+                let inferred = self.infer_partial_type(inner)?;
+                match inferred {
+                    PartialTy::Option(ok_p) => Some(IrTy::Option(Box::new(
+                        ok_p.to_ir_with_default_int()
+                            .unwrap_or(IrTy::Scalar(ScalarTy::I32)),
+                    ))),
+                    PartialTy::Concrete(t @ IrTy::Option(_)) => Some(t),
+                    _ => None,
+                }
+            }
+            (IrTy::Result(_, ret_err), Some(exp_ok)) => {
+                Some(IrTy::Result(Box::new(exp_ok.clone()), ret_err.clone()))
+            }
+            (IrTy::Result(_, ret_err), None) => {
+                let inferred = self.infer_partial_type(inner)?;
+                match inferred {
+                    PartialTy::Result(ok_p, _) => Some(IrTy::Result(
+                        Box::new(
+                            ok_p.to_ir_with_default_int()
+                                .unwrap_or(IrTy::Scalar(ScalarTy::I32)),
+                        ),
+                        ret_err.clone(),
+                    )),
+                    PartialTy::Concrete(t @ IrTy::Result(_, _)) => Some(t),
+                    _ => None,
+                }
+            }
+            (other, _) => {
+                return Err(CraneliftError::Type(format!(
+                    "el operador '?' no es compatible con el tipo de retorno '{}'",
+                    other.name()
+                )));
+            }
+        };
+
+        let scrut_tv = self.lower_expr(inner, inner_expected)?;
+        let (ok_ty, ok_tag, err_ty_opt) = match (&scrut_tv.ty, &ret_ty) {
+            (IrTy::Option(ok), IrTy::Option(_)) => ((**ok).clone(), 1i64, None),
+            (IrTy::Result(ok, err), IrTy::Result(_, ret_err)) => {
+                if err != ret_err {
+                    return Err(CraneliftError::Type(format!(
+                        "tipo de error incompatible en '?': '{}', la función retorna '{}'",
+                        err.name(),
+                        ret_err.name()
+                    )));
+                }
+                ((**ok).clone(), 0i64, Some((**err).clone()))
+            }
+            (scrut, ret) => {
+                return Err(CraneliftError::Type(format!(
+                    "el operador '?' sobre '{}' es incompatible con el tipo de retorno '{}'",
+                    scrut.name(),
+                    ret.name()
+                )));
+            }
+        };
+
+        let (scrut_ptr, _) = scrut_tv.value.expect_addr("operador '?'")?;
+        let trusted = MemFlagsData::trusted();
+        let tag = self
+            .builder
+            .ins()
+            .load(clif_types::I64, trusted, scrut_ptr, 0);
+        let is_ok = self.builder.ins().icmp_imm_u(IntCC::Equal, tag, ok_tag);
+
+        let ok_blk = self.builder.create_block();
+        let err_blk = self.builder.create_block();
+        self.builder.ins().brif(is_ok, ok_blk, &[], err_blk, &[]);
+
+        // Camino de propagación temprana (`None` / `Err(e)`): escribe en `sret_ptr`,
+        // libera todas las arenas activas determinísticamente y retorna.
+        self.builder.switch_to_block(err_blk);
+        self.terminated = false;
+        let sret_ptr = self.sret_ptr.ok_or_else(|| {
+            CraneliftError::Codegen("sret_ptr ausente en retorno temprano con '?'".to_string())
+        })?;
+        match &err_ty_opt {
+            None => {
+                let none_tag = self.builder.ins().iconst(clif_types::I64, 0);
+                self.builder.ins().store(trusted, none_tag, sret_ptr, 0);
+            }
+            Some(err_ty) => {
+                let err_tag = self.builder.ins().iconst(clif_types::I64, 1);
+                self.builder.ins().store(trusted, err_tag, sret_ptr, 0);
+                let err_size = compute_type_layout(err_ty, self.hir)?.size();
+                let src_err = self.emit_offset_ptr(scrut_ptr, 8);
+                let dst_err = self.emit_offset_ptr(sret_ptr, 8);
+                self.emit_copy_words(src_err, dst_err, err_size);
+            }
+        }
+        self.emit_free_active_arenas()?;
+        self.builder.ins().return_(&[]);
+
+        // Camino feliz (`Some(v)` / `Ok(v)`): carga el payload `T` desde `scrut_ptr + 8`
+        // manteniendo intacto `self.arena_stack`.
+        self.builder.switch_to_block(ok_blk);
+        self.terminated = false;
+        self.emit_load_from_slot(scrut_ptr, 8, &ok_ty)
     }
 
     fn lower_enum_unit_path(&mut self, segs: &[String]) -> Result<TypedValue, CraneliftError> {
@@ -2324,9 +3092,9 @@ impl<'a, M: Module> FunctionLowerer<'a, M> {
             Some(
                 expected
                     .or_else(|| {
-                        self.infer_match_type(scrutinee, arms, &empty)
+                        self.infer_match_type_partial(scrutinee, arms, &empty)
                             .ok()
-                            .flatten()
+                            .and_then(|p| p.to_ir_with_default_int())
                     })
                     .unwrap_or(IrTy::Scalar(ScalarTy::I32)),
             )
@@ -2371,7 +3139,7 @@ impl<'a, M: Module> FunctionLowerer<'a, M> {
                     self.builder.append_block_param(merge_blk, ptr_ty);
                     self.builder.append_block_param(merge_blk, clif_types::I64);
                 }
-                IrTy::Struct(_) | IrTy::Enum(_) => {}
+                IrTy::Struct(_) | IrTy::Enum(_) | IrTy::Option(_) | IrTy::Result(_, _) => {}
             }
         }
 
@@ -2380,9 +3148,9 @@ impl<'a, M: Module> FunctionLowerer<'a, M> {
         let mut hit_wildcard = false;
 
         match &scrut_tv.ty {
-            IrTy::Enum(enum_id) => {
-                let layout = self.layouts.enum_layout(enum_id, self.hir)?;
-                let (scrut_ptr, _) = scrut_tv.value.expect_addr("match enum")?;
+            IrTy::Enum(_) | IrTy::Option(_) | IrTy::Result(_, _) => {
+                let layout = self.layouts.enum_like_layout(&scrut_tv.ty, self.hir)?;
+                let (scrut_ptr, _) = scrut_tv.value.expect_addr("match")?;
                 let tag =
                     self.builder
                         .ins()
@@ -2396,30 +3164,62 @@ impl<'a, M: Module> FunctionLowerer<'a, M> {
                             break;
                         }
                         PatternKind::Variant { path, .. } => {
-                            if path.len() < 2 {
-                                return Err(CraneliftError::Type(
-                                    "patrón de variante inválido en match".to_string(),
-                                ));
-                            }
-                            let pat_enum = resolve_enum_path(
-                                self.hir,
-                                self.caller_mod,
-                                &path[..path.len() - 1],
-                            )?;
-                            if pat_enum != *enum_id {
-                                return Err(CraneliftError::Type(format!(
-                                    "variante '{}' no pertenece al enum '{enum_id}'",
-                                    path.join("::")
-                                )));
-                            }
-                            let variant_name = path.last().unwrap();
+                            let variant_name = match &scrut_tv.ty {
+                                IrTy::Enum(enum_id) => {
+                                    if path.len() < 2 {
+                                        return Err(CraneliftError::Type(
+                                            "patrón de variante inválido en match".to_string(),
+                                        ));
+                                    }
+                                    let pat_enum = resolve_enum_path(
+                                        self.hir,
+                                        self.caller_mod,
+                                        &path[..path.len() - 1],
+                                    )?;
+                                    if pat_enum != *enum_id {
+                                        return Err(CraneliftError::Type(format!(
+                                            "variante '{}' no pertenece al enum '{enum_id}'",
+                                            path.join("::")
+                                        )));
+                                    }
+                                    path.last().unwrap().as_str()
+                                }
+                                IrTy::Option(_) => {
+                                    let strs: Vec<&str> = path.iter().map(String::as_str).collect();
+                                    match strs.as_slice() {
+                                        ["Some"] | ["Option", "Some"] => "Some",
+                                        ["None"] | ["Option", "None"] => "None",
+                                        _ => {
+                                            return Err(CraneliftError::Type(format!(
+                                                "variante '{}' no pertenece a 'Option'",
+                                                path.join("::")
+                                            )));
+                                        }
+                                    }
+                                }
+                                IrTy::Result(_, _) => {
+                                    let strs: Vec<&str> = path.iter().map(String::as_str).collect();
+                                    match strs.as_slice() {
+                                        ["Ok"] | ["Result", "Ok"] => "Ok",
+                                        ["Err"] | ["Result", "Err"] => "Err",
+                                        _ => {
+                                            return Err(CraneliftError::Type(format!(
+                                                "variante '{}' no pertenece a 'Result'",
+                                                path.join("::")
+                                            )));
+                                        }
+                                    }
+                                }
+                                _ => unreachable!(),
+                            };
                             let vl = layout
                                 .variants
                                 .iter()
-                                .find(|v| v.name == *variant_name)
+                                .find(|v| v.name == variant_name)
                                 .ok_or_else(|| {
                                     CraneliftError::Type(format!(
-                                        "variante desconocida '{enum_id}::{variant_name}'"
+                                        "variante desconocida '{}::{variant_name}'",
+                                        scrut_tv.ty.name()
                                     ))
                                 })?;
                             let is_match = self.builder.ins().icmp_imm_u(IntCC::Equal, tag, vl.tag);
@@ -2431,7 +3231,8 @@ impl<'a, M: Module> FunctionLowerer<'a, M> {
                         }
                         _ => {
                             return Err(CraneliftError::Type(format!(
-                                "patrón incompatible con escrutador enum '{enum_id}'"
+                                "patrón incompatible con escrutador '{}'",
+                                scrut_tv.ty.name()
                             )));
                         }
                     }
@@ -2642,7 +3443,7 @@ impl<'a, M: Module> FunctionLowerer<'a, M> {
                             len: params[1],
                         }
                     }
-                    IrTy::Struct(_) | IrTy::Enum(_) => {
+                    IrTy::Struct(_) | IrTy::Enum(_) | IrTy::Option(_) | IrTy::Result(_, _) => {
                         let (merge_ptr, size) =
                             merge_slot_info.expect("merge_slot for aggregate match");
                         IrValue::Addr {
@@ -2677,7 +3478,7 @@ impl<'a, M: Module> FunctionLowerer<'a, M> {
                 ptr: self.builder.ins().iconst(ptr_ty, 0),
                 len: self.builder.ins().iconst(clif_types::I64, 0),
             },
-            IrTy::Struct(_) | IrTy::Enum(_) => {
+            IrTy::Struct(_) | IrTy::Enum(_) | IrTy::Option(_) | IrTy::Result(_, _) => {
                 let size = self.layouts.aggregate_size(&ty, self.hir)?;
                 let slot = self.alloc_aggregate_slot(size);
                 IrValue::Addr {
@@ -2736,14 +3537,17 @@ impl<'a, M: Module> FunctionLowerer<'a, M> {
                             .to_string(),
                     ));
                 }
-                let mut inferred = None;
+                let mut elem_p = PartialTy::Unknown;
                 for elem in elems {
-                    if let Some(ty) = self.infer_type(elem)? {
-                        inferred = Some(ty);
-                        break;
-                    }
+                    let p = self.infer_partial_type(elem)?;
+                    elem_p = PartialTy::unify(&elem_p, &p).unwrap_or(elem_p);
                 }
-                inferred.unwrap_or(IrTy::Scalar(ScalarTy::I64))
+                match elem_p {
+                    PartialTy::IntLit | PartialTy::Unknown => IrTy::Scalar(ScalarTy::I64),
+                    other => other
+                        .to_ir_with_default_int()
+                        .unwrap_or(IrTy::Scalar(ScalarTy::I64)),
+                }
             }
         };
 
@@ -2752,7 +3556,12 @@ impl<'a, M: Module> FunctionLowerer<'a, M> {
         let align_shift = match &elem_ty {
             IrTy::Scalar(s) => s.clif_type(ptr_ty).bytes().trailing_zeros() as u8,
             IrTy::Arena => ptr_ty.bytes().trailing_zeros() as u8,
-            IrTy::Str | IrTy::Slice(_) | IrTy::Struct(_) | IrTy::Enum(_) => 3,
+            IrTy::Str
+            | IrTy::Slice(_)
+            | IrTy::Struct(_)
+            | IrTy::Enum(_)
+            | IrTy::Option(_)
+            | IrTy::Result(_, _) => 3,
         };
 
         if elems.is_empty() {
@@ -2953,6 +3762,13 @@ impl<'a, M: Module> FunctionLowerer<'a, M> {
                     });
                 }
 
+                if let Some(IrTy::Option(_) | IrTy::Result(_, _)) = inferred {
+                    return Err(CraneliftError::Type(
+                        "no se puede comparar igualdad directamente sobre 'Option' o 'Result'"
+                            .to_string(),
+                    ));
+                }
+
                 let operand_ty = inferred
                     .and_then(|t| t.as_scalar())
                     .unwrap_or(ScalarTy::I32);
@@ -3136,15 +3952,103 @@ impl<'a, M: Module> FunctionLowerer<'a, M> {
             }));
         }
 
-        // 2. Constructores de variantes de enum `Enum::Variant(args...)`.
+        // 2. Constructores de variantes de enum `Enum::Variant(args...)` y `Option::*`/`Result::*`.
         if let HirExprKind::Path(segs) = &callee.kind {
             if segs.len() >= 2 {
-                return Ok(Some(self.lower_enum_constructor(segs, args)?));
+                let enum_path = &segs[..segs.len() - 1];
+                if resolve_enum_path(self.hir, self.caller_mod, enum_path).is_ok() {
+                    return Ok(Some(self.lower_enum_constructor(segs, args)?));
+                }
+                let strs: Vec<&str> = segs.iter().map(String::as_str).collect();
+                match strs.as_slice() {
+                    ["Option", "Some"] => {
+                        return Ok(Some(self.lower_option_some(args, expected)?));
+                    }
+                    ["Result", "Ok"] => {
+                        return Ok(Some(self.lower_result_ok(args, expected)?));
+                    }
+                    ["Result", "Err"] => {
+                        return Ok(Some(self.lower_result_err(args, expected)?));
+                    }
+                    ["Option", "None"] => {
+                        return Err(CraneliftError::Type(
+                            "'Option::None' no acepta argumentos".to_string(),
+                        ));
+                    }
+                    _ => {
+                        return Ok(Some(self.lower_enum_constructor(segs, args)?));
+                    }
+                }
             }
         }
 
-        // 3. Builtins de Blodus (`max`, `min`, `abs`, `len`, y E/S).
+        // 3. Constructores cortos `Some`/`Ok`/`Err`/`None` (con chequeo de shadowing) y builtins de Blodus.
         if let HirExprKind::Ident(name) = &callee.kind {
+            if self.lookup_local(name).is_none() {
+                match name.as_str() {
+                    "Some" => return Ok(Some(self.lower_option_some(args, expected)?)),
+                    "Ok" => return Ok(Some(self.lower_result_ok(args, expected)?)),
+                    "Err" => return Ok(Some(self.lower_result_err(args, expected)?)),
+                    "None" => {
+                        return Err(CraneliftError::Type(
+                            "'None' no acepta argumentos".to_string(),
+                        ));
+                    }
+                    _ => {}
+                }
+            }
+
+            if name == "str_len" {
+                if args.len() != 1 {
+                    return Err(CraneliftError::Type(format!(
+                        "'str_len' espera 1 argumento, recibidos {}",
+                        args.len()
+                    )));
+                }
+                let tv = self.lower_expr(&args[0], Some(IrTy::Str))?;
+                let (_, len) = tv.value.expect_fat("str_len")?;
+                return Ok(Some(TypedValue {
+                    value: IrValue::Scalar(len),
+                    ty: IrTy::Scalar(ScalarTy::I64),
+                }));
+            }
+
+            if name == "str_eq" {
+                if args.len() != 2 {
+                    return Err(CraneliftError::Type(format!(
+                        "'str_eq' espera 2 argumentos, recibidos {}",
+                        args.len()
+                    )));
+                }
+                let a = self.lower_expr(&args[0], Some(IrTy::Str))?;
+                let b = self.lower_expr(&args[1], Some(IrTy::Str))?;
+                let (ptr_a, len_a) = a.value.expect_fat("str_eq a")?;
+                let (ptr_b, len_b) = b.value.expect_fat("str_eq b")?;
+                let eq_val = self.emit_str_eq(ptr_a, len_a, ptr_b, len_b);
+                return Ok(Some(TypedValue {
+                    value: IrValue::Scalar(eq_val),
+                    ty: IrTy::Scalar(ScalarTy::Bool),
+                }));
+            }
+
+            if name == "str_starts_with" {
+                if args.len() != 2 {
+                    return Err(CraneliftError::Type(format!(
+                        "'str_starts_with' espera 2 argumentos, recibidos {}",
+                        args.len()
+                    )));
+                }
+                let s = self.lower_expr(&args[0], Some(IrTy::Str))?;
+                let prefix = self.lower_expr(&args[1], Some(IrTy::Str))?;
+                let (ptr_s, len_s) = s.value.expect_fat("str_starts_with s")?;
+                let (ptr_p, len_p) = prefix.value.expect_fat("str_starts_with prefix")?;
+                let sw_val = self.emit_str_starts_with(ptr_s, len_s, ptr_p, len_p);
+                return Ok(Some(TypedValue {
+                    value: IrValue::Scalar(sw_val),
+                    ty: IrTy::Scalar(ScalarTy::Bool),
+                }));
+            }
+
             if name == "len" && args.len() == 1 {
                 let tv = self.lower_expr(&args[0], None)?;
                 if !tv.ty.is_fat() {
@@ -3548,6 +4452,89 @@ impl<'a, M: Module> FunctionLowerer<'a, M> {
         self.builder.switch_to_block(done);
     }
 
+    fn emit_str_eq(&mut self, ptr_a: Value, len_a: Value, ptr_b: Value, len_b: Value) -> Value {
+        let len_eq = self.builder.ins().icmp(IntCC::Equal, len_a, len_b);
+        self.emit_str_prefix_cmp(ptr_a, ptr_b, len_a, len_eq)
+    }
+
+    fn emit_str_starts_with(
+        &mut self,
+        ptr_s: Value,
+        len_s: Value,
+        ptr_p: Value,
+        len_p: Value,
+    ) -> Value {
+        let len_ok = self
+            .builder
+            .ins()
+            .icmp(IntCC::SignedLessThanOrEqual, len_p, len_s);
+        self.emit_str_prefix_cmp(ptr_s, ptr_p, len_p, len_ok)
+    }
+
+    fn emit_str_prefix_cmp(
+        &mut self,
+        ptr_a: Value,
+        ptr_b: Value,
+        cmp_len: Value,
+        len_precondition: Value,
+    ) -> Value {
+        let ptr_ty = self.pointer_type();
+        let bool_ty = ScalarTy::Bool.clif_type(ptr_ty);
+        let trusted = MemFlagsData::trusted();
+        let idx_var = self.builder.declare_var(clif_types::I64);
+        let zero = self.builder.ins().iconst(clif_types::I64, 0);
+        self.builder.def_var(idx_var, zero);
+
+        let loop_hdr = self.builder.create_block();
+        let loop_body = self.builder.create_block();
+        let next_step = self.builder.create_block();
+        let ret_false = self.builder.create_block();
+        let ret_true = self.builder.create_block();
+        let done = self.builder.create_block();
+        self.builder.append_block_param(done, bool_ty);
+
+        self.builder
+            .ins()
+            .brif(len_precondition, loop_hdr, &[], ret_false, &[]);
+
+        self.builder.switch_to_block(loop_hdr);
+        let cur = self.builder.use_var(idx_var);
+        let more = self.builder.ins().icmp(IntCC::SignedLessThan, cur, cmp_len);
+        self.builder.ins().brif(more, loop_body, &[], ret_true, &[]);
+
+        self.builder.switch_to_block(loop_body);
+        let cur_b = self.builder.use_var(idx_var);
+        let off_ptr = if ptr_ty == clif_types::I64 {
+            cur_b
+        } else {
+            self.builder.ins().ireduce(ptr_ty, cur_b)
+        };
+        let addr_a = self.builder.ins().iadd(ptr_a, off_ptr);
+        let addr_b = self.builder.ins().iadd(ptr_b, off_ptr);
+        let byte_a = self.builder.ins().load(clif_types::I8, trusted, addr_a, 0);
+        let byte_b = self.builder.ins().load(clif_types::I8, trusted, addr_b, 0);
+        let eq_byte = self.builder.ins().icmp(IntCC::Equal, byte_a, byte_b);
+        self.builder
+            .ins()
+            .brif(eq_byte, next_step, &[], ret_false, &[]);
+
+        self.builder.switch_to_block(next_step);
+        let next = self.builder.ins().iadd_imm_s(cur_b, 1);
+        self.builder.def_var(idx_var, next);
+        self.builder.ins().jump(loop_hdr, &[]);
+
+        self.builder.switch_to_block(ret_false);
+        let f = self.builder.ins().iconst(bool_ty, 0);
+        self.builder.ins().jump(done, &[BlockArg::Value(f)]);
+
+        self.builder.switch_to_block(ret_true);
+        let t = self.builder.ins().iconst(bool_ty, 1);
+        self.builder.ins().jump(done, &[BlockArg::Value(t)]);
+
+        self.builder.switch_to_block(done);
+        self.builder.block_params(done)[0]
+    }
+
     fn declare_runtime_symbol(
         &mut self,
         sym: &crate::runtime::RuntimeSymbol,
@@ -3688,6 +4675,7 @@ fn expr_mentions_ident(expr: &HirExpr, name: &str) -> bool {
                     HirMatchArmBody::Block(b) => block_mentions_ident(b, name),
                 })
         }
+        HirExprKind::Try { expr } => expr_mentions_ident(expr, name),
         HirExprKind::IntLit(_)
         | HirExprKind::FloatLit(_)
         | HirExprKind::BoolLit(_)

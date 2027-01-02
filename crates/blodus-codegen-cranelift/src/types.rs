@@ -114,6 +114,10 @@ pub enum IrTy {
     Struct(NodeId),
     /// Unión etiquetada nominal (`enum`).
     Enum(NodeId),
+    /// Tipo opcional integrado (`Option<T>`).
+    Option(Box<IrTy>),
+    /// Tipo de resultado integrado (`Result<T, E>`).
+    Result(Box<IrTy>, Box<IrTy>),
     /// Manejador opaco de asignador bump `Arena` (`pointer_type`).
     Arena,
 }
@@ -128,7 +132,13 @@ impl IrTy {
     pub fn as_scalar(&self) -> Option<ScalarTy> {
         match self {
             Self::Scalar(s) => Some(*s),
-            Self::Str | Self::Slice(_) | Self::Struct(_) | Self::Enum(_) | Self::Arena => None,
+            Self::Str
+            | Self::Slice(_)
+            | Self::Struct(_)
+            | Self::Enum(_)
+            | Self::Option(_)
+            | Self::Result(_, _)
+            | Self::Arena => None,
         }
     }
 
@@ -137,16 +147,24 @@ impl IrTy {
         matches!(self, Self::Str | Self::Slice(_))
     }
 
-    /// Devuelve `true` para tipos agregados pasados por puntero/stack-slot (`struct` o `enum`).
+    /// Devuelve `true` para tipos agregados pasados por puntero/stack-slot (`struct`, `enum`, `Option`, `Result`).
     pub fn is_aggregate(&self) -> bool {
-        matches!(self, Self::Struct(_) | Self::Enum(_))
+        matches!(
+            self,
+            Self::Struct(_) | Self::Enum(_) | Self::Option(_) | Self::Result(_, _)
+        )
     }
 
-    /// Devuelve `true` para tipos devueltos mediante parámetro oculto `sret` (`str`, `[T]`, `struct`, `enum`).
+    /// Devuelve `true` para tipos devueltos mediante parámetro oculto `sret` (`str`, `[T]`, `struct`, `enum`, `Option`, `Result`).
     pub fn is_sret_return(&self) -> bool {
         matches!(
             self,
-            Self::Str | Self::Slice(_) | Self::Struct(_) | Self::Enum(_)
+            Self::Str
+                | Self::Slice(_)
+                | Self::Struct(_)
+                | Self::Enum(_)
+                | Self::Option(_)
+                | Self::Result(_, _)
         )
     }
 
@@ -157,6 +175,8 @@ impl IrTy {
             Self::Str => "str".to_string(),
             Self::Slice(elem) => format!("[{}]", elem.name()),
             Self::Struct(id) | Self::Enum(id) => id.as_str().to_string(),
+            Self::Option(inner) => format!("Option<{}>", inner.name()),
+            Self::Result(ok, err) => format!("Result<{}, {}>", ok.name(), err.name()),
             Self::Arena => "Arena".to_string(),
         }
     }
@@ -169,7 +189,11 @@ impl IrTy {
                 out.push(AbiParam::new(pointer_type));
                 out.push(AbiParam::new(clif_types::I64));
             }
-            Self::Struct(_) | Self::Enum(_) | Self::Arena => {
+            Self::Struct(_)
+            | Self::Enum(_)
+            | Self::Option(_)
+            | Self::Result(_, _)
+            | Self::Arena => {
                 out.push(AbiParam::new(pointer_type));
             }
         }
@@ -264,6 +288,25 @@ pub fn compute_enum_layout(
     compute_enum_layout_inner(enum_id, hir, &mut visiting)
 }
 
+/// Calcula el `EnumLayout` de `Option<T>`.
+pub(crate) fn compute_option_layout(
+    inner: &IrTy,
+    hir: &HirModule,
+) -> Result<EnumLayout, CraneliftError> {
+    let mut visiting = BTreeSet::new();
+    compute_option_layout_inner(inner, hir, &mut visiting)
+}
+
+/// Calcula el `EnumLayout` de `Result<T, E>`.
+pub(crate) fn compute_result_layout(
+    ok: &IrTy,
+    err: &IrTy,
+    hir: &HirModule,
+) -> Result<EnumLayout, CraneliftError> {
+    let mut visiting = BTreeSet::new();
+    compute_result_layout_inner(ok, err, hir, &mut visiting)
+}
+
 /// Stride de elemento en bytes dentro de un slice `[elem_ty]`.
 pub fn slice_elem_stride(
     elem_ty: &IrTy,
@@ -274,7 +317,7 @@ pub fn slice_elem_stride(
         IrTy::Scalar(s) => Ok(s.clif_type(pointer_type).bytes()),
         IrTy::Arena => Ok(pointer_type.bytes()),
         IrTy::Str | IrTy::Slice(_) => Ok(16),
-        IrTy::Struct(_) | IrTy::Enum(_) => {
+        IrTy::Struct(_) | IrTy::Enum(_) | IrTy::Option(_) | IrTy::Result(_, _) => {
             let layout = compute_type_layout(elem_ty, hir)?;
             Ok(layout.size().max(8))
         }
@@ -295,7 +338,71 @@ fn compute_type_layout_inner(
         IrTy::Enum(id) => Ok(TypeLayout::Enum(compute_enum_layout_inner(
             id, hir, visiting,
         )?)),
+        IrTy::Option(inner) => Ok(TypeLayout::Enum(compute_option_layout_inner(
+            inner, hir, visiting,
+        )?)),
+        IrTy::Result(ok, err) => Ok(TypeLayout::Enum(compute_result_layout_inner(
+            ok, err, hir, visiting,
+        )?)),
     }
+}
+
+fn compute_option_layout_inner(
+    inner: &IrTy,
+    hir: &HirModule,
+    visiting: &mut BTreeSet<NodeId>,
+) -> Result<EnumLayout, CraneliftError> {
+    let inner_size = compute_type_layout_inner(inner, hir, visiting)?.size();
+    let payload_size = align_up_8(inner_size)?;
+    let total_size = 8u32.checked_add(payload_size).ok_or_else(|| {
+        CraneliftError::Codegen("desbordamiento de tamaño en Option<T>".to_string())
+    })?;
+    Ok(EnumLayout {
+        size: total_size,
+        align: 8,
+        variants: vec![
+            VariantLayout {
+                name: "None".to_string(),
+                tag: 0,
+                fields: Vec::new(),
+            },
+            VariantLayout {
+                name: "Some".to_string(),
+                tag: 1,
+                fields: vec![(0, inner.clone())],
+            },
+        ],
+    })
+}
+
+fn compute_result_layout_inner(
+    ok: &IrTy,
+    err: &IrTy,
+    hir: &HirModule,
+    visiting: &mut BTreeSet<NodeId>,
+) -> Result<EnumLayout, CraneliftError> {
+    let ok_size = align_up_8(compute_type_layout_inner(ok, hir, visiting)?.size())?;
+    let err_size = align_up_8(compute_type_layout_inner(err, hir, visiting)?.size())?;
+    let max_payload = ok_size.max(err_size);
+    let total_size = 8u32.checked_add(max_payload).ok_or_else(|| {
+        CraneliftError::Codegen("desbordamiento de tamaño en Result<T, E>".to_string())
+    })?;
+    Ok(EnumLayout {
+        size: total_size,
+        align: 8,
+        variants: vec![
+            VariantLayout {
+                name: "Ok".to_string(),
+                tag: 0,
+                fields: vec![(0, ok.clone())],
+            },
+            VariantLayout {
+                name: "Err".to_string(),
+                tag: 1,
+                fields: vec![(0, err.clone())],
+            },
+        ],
+    })
 }
 
 fn align_up_8(n: u32) -> Result<u32, CraneliftError> {
@@ -489,12 +596,47 @@ pub fn resolve_type_expr(
     }
 
     if ty.name == "str" {
+        if !ty.type_args.is_empty() {
+            return Err(CraneliftError::Type(
+                "el tipo 'str' no acepta argumentos de tipo genéricos".to_string(),
+            ));
+        }
         if ty.access == Some(AccessMode::Write) {
             return Err(CraneliftError::Type(
                 "el tipo 'str' es inmutable y no admite acceso 'write'".to_string(),
             ));
         }
         return Ok(IrTy::Str);
+    }
+
+    if ty.name == "Option" {
+        if ty.type_args.len() != 1 {
+            return Err(CraneliftError::Type(format!(
+                "'Option' requiere exactamente 1 argumento de tipo, encontrados {}",
+                ty.type_args.len()
+            )));
+        }
+        let inner = resolve_type_expr(&ty.type_args[0], hir, caller_mod)?;
+        return Ok(IrTy::Option(Box::new(inner)));
+    }
+
+    if ty.name == "Result" {
+        if ty.type_args.len() != 2 {
+            return Err(CraneliftError::Type(format!(
+                "'Result' requiere exactamente 2 argumentos de tipo, encontrados {}",
+                ty.type_args.len()
+            )));
+        }
+        let ok = resolve_type_expr(&ty.type_args[0], hir, caller_mod)?;
+        let err = resolve_type_expr(&ty.type_args[1], hir, caller_mod)?;
+        return Ok(IrTy::Result(Box::new(ok), Box::new(err)));
+    }
+
+    if !ty.type_args.is_empty() {
+        return Err(CraneliftError::Type(format!(
+            "el tipo '{}' no acepta argumentos de tipo genéricos",
+            ty.name
+        )));
     }
 
     let resolved = resolve_type_name(&ty.name, hir, caller_mod, 0)?;

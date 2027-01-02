@@ -224,4 +224,47 @@ mod tests {
             ]
         );
     }
+
+    #[test]
+    fn scans_question_mark_and_option_result_idents_without_breaking_none_keyword() {
+        let res = tokenize(
+            "opt_res.bld",
+            "uses(none) Option<Result<i64, str>> Some(x)? None Ok(1) Err(e)",
+        );
+        assert!(res.is_ok(), "diagnósticos: {:?}", res.diagnostics);
+        let kinds: Vec<_> = res.tokens.iter().map(|t| &t.kind).collect();
+        assert_eq!(
+            kinds,
+            vec![
+                &TokenKind::Uses,
+                &TokenKind::LParen,
+                &TokenKind::None,
+                &TokenKind::RParen,
+                &TokenKind::Ident("Option".to_string()),
+                &TokenKind::Lt,
+                &TokenKind::Ident("Result".to_string()),
+                &TokenKind::Lt,
+                &TokenKind::Ident("i64".to_string()),
+                &TokenKind::Comma,
+                &TokenKind::Ident("str".to_string()),
+                &TokenKind::Gt,
+                &TokenKind::Gt,
+                &TokenKind::Ident("Some".to_string()),
+                &TokenKind::LParen,
+                &TokenKind::Ident("x".to_string()),
+                &TokenKind::RParen,
+                &TokenKind::Question,
+                &TokenKind::Ident("None".to_string()),
+                &TokenKind::Ident("Ok".to_string()),
+                &TokenKind::LParen,
+                &TokenKind::IntLit(1),
+                &TokenKind::RParen,
+                &TokenKind::Ident("Err".to_string()),
+                &TokenKind::LParen,
+                &TokenKind::Ident("e".to_string()),
+                &TokenKind::RParen,
+                &TokenKind::Eof,
+            ]
+        );
+    }
 }

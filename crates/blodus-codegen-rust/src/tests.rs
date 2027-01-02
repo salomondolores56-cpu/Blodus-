@@ -1527,3 +1527,269 @@ fn index_into_lifetime_bearing_slices_ties_lifetimes_to_return() {
         vec!["head_str", "box_ok", "head_str", "head_str", "42"]
     );
 }
+
+#[test]
+fn option_result_try_and_lifetimes_compile_zero_warnings_and_execute() {
+    let src = r#"
+        struct SliceBox {
+            label: str,
+            items: [i64],
+        }
+
+        struct OptHolder {
+            maybe_tag: Option<str>,
+            maybe_box: Option<SliceBox>,
+        }
+
+        fn find_box(flag: bool, a: Arena, xs: read [i64]) -> Option<SliceBox>
+            uses(alloc)
+        {
+            if !flag {
+                return Option::None;
+            }
+            let lbl = arena_clone_str(a, "boxed");
+            return Option::Some(SliceBox { label: lbl, items: xs });
+        }
+
+        fn try_option_chain(flag: bool, a: Arena, xs: read [i64]) -> Option<i64>
+            uses(alloc)
+        {
+            let b = find_box(flag, a, xs)?;
+            let second: i64 = find_box(flag, a, xs)?.items[0];
+            return Some(len(b.label) + second);
+        }
+
+        fn parse_positive(n: i64, a: Arena) -> Result<i64, str>
+            uses(alloc)
+        {
+            if n <= 0 {
+                return Result::Err(arena_clone_str(a, "non_positive"));
+            }
+            return Result::Ok(n * 10);
+        }
+
+        fn double_positive(n: i64, a: Arena) -> Result<i64, str>
+            uses(alloc)
+        {
+            let v = parse_positive(n, a)?;
+            return Ok(v + 5);
+        }
+
+        fn try_with_local_arena(flag: bool) -> Result<i64, str>
+            uses(alloc)
+        {
+            arena scratch {
+                let s = arena_clone_str(scratch, "ignored");
+                let r: Result<i64, str> = match flag {
+                    true => Ok(7 + str_len(s)),
+                    false => Err("static_err"),
+                };
+                let val = r?;
+                return Ok(val * 2);
+            }
+        }
+
+        fn inspect_holder(h: read OptHolder) -> i64
+            uses(none)
+        {
+            let tag_score = match h.maybe_tag {
+                Option::Some(t) => str_len(t),
+                Option::None => 0,
+            };
+            let box_score = match h.maybe_box {
+                Some(b) => str_len(b.label) + b.items[0],
+                None => 0,
+            };
+            return tag_score + box_score;
+        }
+
+        fn inspect_opt_ref(opt: read Option<str>) -> str
+            uses(none)
+        {
+            return match opt {
+                Some(s) => s,
+                None => "empty",
+            };
+        }
+
+        fn main()
+            uses(io, alloc)
+        {
+            arena a {
+                let xs = arena_alloc_array(a, 2, 4);
+                let o1 = try_option_chain(true, a, xs);
+                let o2 = try_option_chain(false, a, xs);
+                let s1 = match o1 { Some(v) => v, None => -1 };
+                let s2 = match o2 { Some(v) => v, None => -1 };
+
+                let r1 = double_positive(3, a);
+                let r2 = double_positive(0, a);
+                let v1 = match r1 { Result::Ok(v) => v, Result::Err(_) => -99 };
+                let v2 = match r2 {
+                    Ok(_) => "bad",
+                    Err(e) => e,
+                };
+
+                let r3 = try_with_local_arena(true);
+                let r4 = try_with_local_arena(false);
+                let v3 = match r3 { Ok(v) => v, Err(_) => -1 };
+                let v4 = match r4 { Ok(_) => "bad", Err(e) => e };
+
+                let h = OptHolder {
+                    maybe_tag: Some("ok"),
+                    maybe_box: Some(SliceBox { label: "box", items: [9] }),
+                };
+                let hs = inspect_holder(h);
+                let rref = inspect_opt_ref(Some(arena_clone_str(a, "ref_ok")));
+
+                println_int(s1);
+                println_int(s2);
+                println_int(v1);
+                println(v2);
+                println_int(v3);
+                println(v4);
+                println_int(hs);
+                println(rref);
+            }
+        }
+    "#;
+    let hir = build_hir("option_result_try.bld", src);
+    let rust_src = generate_rust(&hir).expect("generación option_result_try");
+
+    assert!(
+        !rust_src.contains("pub enum Option") && !rust_src.contains("pub enum Result"),
+        "Option/Result no deben emitirse como enums implícitos:\n{rust_src}"
+    );
+    assert!(
+        rust_src.contains(
+            "pub fn double_positive<'a>(n: i64, a: &'a BlodusArena) -> Result<i64, &'a str>"
+        ),
+        "double_positive debe propagar 'a desde Result::Err vía '?':\n{rust_src}"
+    );
+    assert!(
+        rust_src.contains("pub struct OptHolder<'a>"),
+        "OptHolder debe propagar <'a> desde Option<str> / Option<SliceBox>:\n{rust_src}"
+    );
+    assert!(
+        !rust_src.contains("(find_box(") && !rust_src.contains("(parse_positive("),
+        "no debe emitir paréntesis redundantes alrededor de '?':\n{rust_src}"
+    );
+
+    assert_rustc_zero_warnings_lib(&rust_src, "option_result_try_lib");
+    let stdout = assert_rustc_zero_warnings_and_run(&rust_src, "option_result_try_bin");
+    let lines: Vec<&str> = stdout.lines().collect();
+    // s1 = len("boxed") + 4 = 9, s2 = -1
+    // v1 = 3*10 + 5 = 35, v2 = "non_positive"
+    // v3 = (7 + len("ignored")) * 2 = 28, v4 = "static_err"
+    // hs = 2 + (3 + 9) = 14, rref = "ref_ok"
+    assert_eq!(
+        lines,
+        vec![
+            "9",
+            "-1",
+            "35",
+            "non_positive",
+            "28",
+            "static_err",
+            "14",
+            "ref_ok"
+        ]
+    );
+}
+
+#[test]
+fn string_builtins_and_std_v2_modules_compile_zero_warnings_and_execute() {
+    let std_str = include_str!("../../../std/string.bld");
+    let std_arena = include_str!("../../../std/arena.bld");
+    let driver = r#"
+        fn standalone_len(s: str) -> i64 uses(none) {
+            return str_len(s);
+        }
+
+        fn standalone_eq(a: str, b: str) -> bool uses(none) {
+            return str_eq(a, b);
+        }
+
+        fn standalone_starts(s: str, p: str) -> bool uses(none) {
+            return str_starts_with(s, p);
+        }
+
+        fn main() uses(io, alloc) {
+            arena a {
+                let s1 = arena::clone_str(a, "blodus");
+                let s2 = arena::join_two(a, s1, "-", "v2");
+                let s3 = string::concat_in_arena(a, s2, "!");
+                let zs = arena::alloc_zeroed(a, 4);
+
+                println(s3);
+                println_int(standalone_len(s3));
+                if standalone_eq(s1, "blodus") && !string::is_empty(s1) && standalone_starts(s3, "blodus-") && string::eq(s1, "blodus") && string::starts_with(s3, "blodus") {
+                    println_int(len(zs) + zs[0] + zs[3]);
+                } else {
+                    println_int(-1);
+                }
+            }
+        }
+    "#;
+    let combined = format!("{std_str}\n{std_arena}\n{driver}");
+    let hir = build_hir("std_v2_combined.bld", &combined);
+    let rust_src = generate_rust(&hir).expect("generación std v2");
+
+    assert!(rust_src.contains("pub mod string {"));
+    assert!(rust_src.contains("pub mod arena {"));
+    assert!(rust_src.contains("s.len() as i64"));
+    assert!(rust_src.contains("a == b"));
+    assert!(rust_src.contains("s.starts_with(prefix)"));
+
+    assert_rustc_zero_warnings_lib(&rust_src, "std_v2_lib");
+    let stdout = assert_rustc_zero_warnings_and_run(&rust_src, "std_v2_bin");
+    let lines: Vec<&str> = stdout.lines().collect();
+    assert_eq!(lines, vec!["blodus-v2!", "10", "4"]);
+}
+
+#[test]
+fn shadowing_option_result_prelude_names_compiles_zero_warnings_and_executes() {
+    let src = r#"
+        fn shadow_local() -> i64 uses(none) {
+            let Some: i64 = 7;
+            let Ok: i64 = 8;
+            let Err: i64 = 9;
+            let None: i64 = 10;
+            return Some + Ok + Err + None;
+        }
+
+        fn shadow_param_and_pattern(Some: i64, opt: Option<i64>, res: Result<i64, i64>) -> i64
+            uses(none)
+        {
+            let a = match opt {
+                Option::Some(None) => None + Some,
+                Option::None => 0,
+            };
+            let b = match res {
+                Result::Ok(Ok) => Ok,
+                Result::Err(Err) => Err,
+            };
+            let mut c: i64 = 0;
+            for Some in 0..3 {
+                c += Some;
+            }
+            return a + b + c;
+        }
+
+        fn main() uses(io) {
+            println_int(shadow_local());
+            println_int(shadow_param_and_pattern(5, Option::Some(10), Result::Ok(4)));
+            println_int(shadow_param_and_pattern(5, Option::None, Result::Err(6)));
+        }
+    "#;
+    let hir = build_hir("shadow_prelude.bld", src);
+    let rust_src = generate_rust(&hir).expect("generación shadow_prelude");
+
+    assert_rustc_zero_warnings_lib(&rust_src, "shadow_prelude_lib");
+    let stdout = assert_rustc_zero_warnings_and_run(&rust_src, "shadow_prelude_bin");
+    let lines: Vec<&str> = stdout.lines().collect();
+    // shadow_local: 7 + 8 + 9 + 10 = 34
+    // shadow_param_and_pattern(5, Some(10), Ok(4)): (10+5) + 4 + (0+1+2) = 22
+    // shadow_param_and_pattern(5, None, Err(6)): 0 + 6 + 3 = 9
+    assert_eq!(lines, vec!["34", "22", "9"]);
+}

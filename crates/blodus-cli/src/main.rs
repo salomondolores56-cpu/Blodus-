@@ -122,6 +122,8 @@ fn embedded_std_source(std_rel: &str) -> Option<&'static str> {
         "std/math.bld" => Some(include_str!("../../../std/math.bld")),
         "std/array.bld" => Some(include_str!("../../../std/array.bld")),
         "std/io.bld" => Some(include_str!("../../../std/io.bld")),
+        "std/string.bld" => Some(include_str!("../../../std/string.bld")),
+        "std/arena.bld" => Some(include_str!("../../../std/arena.bld")),
         _ => None,
     }
 }
@@ -2160,5 +2162,98 @@ fn main() uses(io) {
             json.contains("\"stdout\":\"num=42\\ndone\\n\""),
             "json: {json}"
         );
+    }
+
+    #[test]
+    fn check_emits_e3005_e3008_and_e3009_in_text_and_json() {
+        let e3005_bld = temp_path("diag_e3005", "bld");
+        let e3008_bld = temp_path("diag_e3008", "bld");
+        let e3009_bld = temp_path("diag_e3009", "bld");
+        let _cleanup = TempCleanup(vec![
+            e3005_bld.clone(),
+            e3008_bld.clone(),
+            e3009_bld.clone(),
+        ]);
+
+        // E3005: match no exhaustivo sobre Option
+        fs::write(
+            &e3005_bld,
+            r#"
+fn unwrap_missing(opt: Option<i64>) -> i64 uses(none) {
+    return match opt {
+        Some(v) => v,
+    };
+}
+"#,
+        )
+        .unwrap();
+
+        // E3008: escape de referencia de arena local dentro de Some(...) / ?
+        fs::write(
+            &e3008_bld,
+            r#"
+fn escape_in_some() -> Option<str> uses(alloc) {
+    arena a {
+        let s = arena_clone_str(a, "local");
+        return Some(s);
+    }
+}
+"#,
+        )
+        .unwrap();
+
+        // E3009: operador '?' con tipo de error incompatible
+        fs::write(
+            &e3009_bld,
+            r#"
+fn bad_try(res: Result<i64, str>) -> Result<i64, i64> uses(none) {
+    let v = res?;
+    return Ok(v);
+}
+"#,
+        )
+        .unwrap();
+
+        for (path, expected_code) in [
+            (&e3005_bld, "E3005"),
+            (&e3008_bld, "E3008"),
+            (&e3009_bld, "E3009"),
+        ] {
+            let mut out_text = Vec::new();
+            let mut err_text = Vec::new();
+            let code_text = run(
+                &[
+                    "check".to_string(),
+                    path.to_string_lossy().into_owned(),
+                    "--format=text".to_string(),
+                ],
+                &mut out_text,
+                &mut err_text,
+            );
+            assert_eq!(code_text, 1);
+            let text_err = String::from_utf8(err_text).unwrap();
+            assert!(
+                text_err.contains(&format!("{expected_code}: ")),
+                "expected text {expected_code}, got: {text_err}"
+            );
+
+            let mut out_json = Vec::new();
+            let mut err_json = Vec::new();
+            let code_json = run(
+                &[
+                    "check".to_string(),
+                    path.to_string_lossy().into_owned(),
+                    "--format=json".to_string(),
+                ],
+                &mut out_json,
+                &mut err_json,
+            );
+            assert_eq!(code_json, 1);
+            let json_err = String::from_utf8(err_json).unwrap();
+            assert!(
+                json_err.contains(&format!("\"code\":\"{expected_code}\"")),
+                "expected json {expected_code}, got: {json_err}"
+            );
+        }
     }
 }

@@ -7,7 +7,7 @@ use crate::span::Span;
 pub enum ImportTarget {
     /// Ruta de archivo entre comillas, p. ej. `import "std/math.bld";`.
     Path(String),
-    /// Ruta modular separada por `::`, p. ej. `import std::math;`.
+    /// Ruta modular separada por `::` o `/`, p. ej. `import std::math;` o `import std/string;`.
     Module(Vec<String>),
 }
 
@@ -109,12 +109,13 @@ pub enum AccessMode {
     Write,
 }
 
-/// Expresión de tipo con modo de acceso y predicado de refinamiento opcionales.
+/// Expresión de tipo con modo de acceso, argumentos de tipo y predicado de refinamiento opcionales.
 #[derive(Debug, Clone, PartialEq)]
 pub struct TypeExpr {
     pub access: Option<AccessMode>,
     pub name: String,
     pub elem: Option<Box<TypeExpr>>,
+    pub type_args: Vec<TypeExpr>,
     pub refinement: Option<Box<Expr>>,
     pub span: Span,
 }
@@ -379,6 +380,9 @@ pub enum ExprKind {
     Match {
         scrutinee: Box<Expr>,
         arms: Vec<MatchArm>,
+    },
+    Try {
+        expr: Box<Expr>,
     },
 }
 

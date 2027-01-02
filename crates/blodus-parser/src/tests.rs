@@ -916,3 +916,117 @@ fn parses_arena_blocks_with_optional_capacity_and_builtins() {
         } if inner_name == "b"
     ));
 }
+
+#[test]
+fn parses_option_result_type_args_nested_try_short_patterns_and_slash_imports() {
+    let src = r#"
+        import std/string;
+        import std/arena;
+        import std::array;
+        import "std/math.bld";
+
+        struct Wrap { field: i64 }
+
+        fn process(opt: Option<Result<i64, str>>, w: Option<Wrap>) -> Result<i64, str> uses(none) {
+            if w?.field > 0 {
+                let x = match opt {
+                    Some(r) => r?,
+                    None => 0,
+                };
+                return Ok(x);
+            }
+            let r2 = opt?;
+            return match r2 {
+                Ok(v) => Result::Ok(v),
+                Err(e) => Result::Err(e),
+            };
+        }
+    "#;
+    let res = parse("opt_res.bld", src);
+    assert!(res.is_ok(), "diagnósticos: {:?}", res.diagnostics);
+
+    assert_eq!(res.program.imports.len(), 4);
+    assert_eq!(
+        res.program.imports[0].target,
+        ImportTarget::Module(vec!["std".to_string(), "string".to_string()])
+    );
+    assert_eq!(res.program.imports[0].to_file_path(), "std/string.bld");
+    assert_eq!(
+        res.program.imports[1].target,
+        ImportTarget::Module(vec!["std".to_string(), "arena".to_string()])
+    );
+    assert_eq!(
+        res.program.imports[2].target,
+        ImportTarget::Module(vec!["std".to_string(), "array".to_string()])
+    );
+    assert_eq!(
+        res.program.imports[3].target,
+        ImportTarget::Path("std/math.bld".to_string())
+    );
+
+    let Item::Fn(f) = &res.program.items[1] else {
+        panic!("se esperaba Fn");
+    };
+    assert_eq!(f.params[0].ty.name, "Option");
+    assert_eq!(f.params[0].ty.type_args.len(), 1);
+    assert_eq!(f.params[0].ty.type_args[0].name, "Result");
+    assert_eq!(f.params[0].ty.type_args[0].type_args.len(), 2);
+    assert_eq!(f.params[0].ty.type_args[0].type_args[0].name, "i64");
+    assert_eq!(f.params[0].ty.type_args[0].type_args[1].name, "str");
+
+    assert_eq!(f.return_type.as_ref().unwrap().name, "Result");
+    assert_eq!(f.return_type.as_ref().unwrap().type_args.len(), 2);
+
+    // `if w?.field > 0`
+    let StmtKind::If {
+        condition: Expr {
+            kind: ExprKind::Binary { left, .. },
+            ..
+        },
+        then_branch,
+        ..
+    } = &f.body.stmts[0].kind
+    else {
+        panic!("se esperaba If");
+    };
+    assert!(matches!(
+        &left.kind,
+        ExprKind::FieldAccess {
+            object,
+            field
+        } if field == "field" && matches!(&object.kind, ExprKind::Try { .. })
+    ));
+
+    // Short patterns `Some(r)` / `None`
+    let StmtKind::Let {
+        value: Expr {
+            kind: ExprKind::Match { arms, .. },
+            ..
+        },
+        ..
+    } = &then_branch.stmts[0].kind
+    else {
+        panic!("se esperaba Let match");
+    };
+    assert!(matches!(
+        &arms[0].pattern.kind,
+        PatternKind::Variant { path, bindings } if path == &vec!["Some".to_string()] && bindings.len() == 1
+    ));
+    assert!(matches!(
+        &arms[1].pattern.kind,
+        PatternKind::Variant { path, bindings } if path == &vec!["None".to_string()] && bindings.is_empty()
+    ));
+
+    let hm_arena_src = r#"
+        hot_module arena {
+            fn clone_it(a: Arena, s: str) -> str uses(alloc) {
+                return arena_clone_str(a, s);
+            }
+        }
+        fn use_it(a: Arena) -> str uses(alloc) {
+            return arena::clone_it(a, "ok");
+        }
+    "#;
+    let hm_res = parse("hm_arena.bld", hm_arena_src);
+    assert!(hm_res.is_ok(), "diagnósticos: {:?}", hm_res.diagnostics);
+}

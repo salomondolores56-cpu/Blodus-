@@ -771,3 +771,96 @@ fn contract_type_refs_included_in_deps_and_slice() {
     assert!(deps_text.contains("enum Status"), "{deps_text}");
     assert!(deps_text.contains("struct Cfg"), "{deps_text}");
 }
+
+#[test]
+fn option_result_type_args_and_try_operator_update_deps_hashes_and_slice() {
+    let v1 = r#"
+        struct Payload { val: i64 }
+        enum ParseErr { Empty, Bad }
+
+        fn parse_item(flag: bool) -> Result<Option<Payload>, ParseErr> uses(none) {
+            if flag {
+                return Ok(Some(Payload { val: 42 }));
+            }
+            return Err(ParseErr::Empty);
+        }
+
+        fn run(flag: bool) -> Result<i64, ParseErr> uses(none) {
+            let opt = parse_item(flag)?;
+            return match opt {
+                Some(p) => Ok(p.val),
+                None => Ok(0),
+            };
+        }
+    "#;
+    let v2_type_arg_changed = r#"
+        struct Payload { val: i32 }
+        enum ParseErr { Empty, Bad }
+
+        fn parse_item(flag: bool) -> Result<Option<Payload>, ParseErr> uses(none) {
+            if flag {
+                return Ok(Some(Payload { val: 42 }));
+            }
+            return Err(ParseErr::Empty);
+        }
+
+        fn run(flag: bool) -> Result<i32, ParseErr> uses(none) {
+            let opt = parse_item(flag)?;
+            return match opt {
+                Some(p) => Ok(p.val),
+                None => Ok(0),
+            };
+        }
+    "#;
+
+    let mut smg = SemanticGraph::in_memory();
+    smg.register_source("opt_smg.bld", v1);
+    let hir1 = build_hir("opt_smg.bld", v1);
+    let _ = smg.compute_diff(&hir1);
+
+    let parse_id = NodeId::from("parse_item");
+    let run_id = NodeId::from("run");
+    let parse_deps = smg.semantic_deps().deps_of(&parse_id);
+    assert!(
+        parse_deps.contains(&NodeId::from("Payload")),
+        "deps de parse_item deben incluir Payload dentro de Result<Option<Payload>, ParseErr>: {parse_deps:?}"
+    );
+    assert!(
+        parse_deps.contains(&NodeId::from("ParseErr")),
+        "deps de parse_item deben incluir ParseErr: {parse_deps:?}"
+    );
+
+    let slice = smg.export_slice(&parse_id).unwrap();
+    let deps_text = slice.dependency_contracts.join("\n");
+    assert!(deps_text.contains("struct Payload"), "{deps_text}");
+    assert!(deps_text.contains("enum ParseErr"), "{deps_text}");
+
+    let h_run_1 = smg.current_hash(&run_id).unwrap();
+    let rep2 = smg.compute_diff_report(&build_hir("opt_smg.bld", v2_type_arg_changed));
+    assert!(rep2.interface_changed.contains(&NodeId::from("Payload")));
+    assert!(rep2.interface_changed.contains(&run_id));
+    assert_ne!(smg.current_hash(&run_id).unwrap(), h_run_1);
+}
+
+#[test]
+fn option_type_arg_change_and_try_change_invalidate_hashes() {
+    let v1 = "fn f(x: Option<i64>) -> Option<i64> uses(none) { return Some(x?); }";
+    let v2_type = "fn f(x: Option<i32>) -> Option<i32> uses(none) { return Some(x?); }";
+    let v3_no_try = "fn f(x: Option<i64>) -> Option<i64> uses(none) { return x; }";
+
+    let mut smg = SemanticGraph::in_memory();
+    let id = NodeId::from("f");
+    let _ = smg.compute_diff(&build_hir("h.bld", v1));
+    let h1 = smg.current_hash(&id).unwrap();
+
+    let rep2 = smg.compute_diff_report(&build_hir("h.bld", v2_type));
+    assert_eq!(rep2.interface_changed, vec![id.clone()]);
+    let h2 = smg.current_hash(&id).unwrap();
+    assert_ne!(h1, h2);
+
+    let mut smg2 = SemanticGraph::in_memory();
+    let _ = smg2.compute_diff(&build_hir("h.bld", v1));
+    let rep3 = smg2.compute_diff_report(&build_hir("h.bld", v3_no_try));
+    assert_eq!(rep3.body_changed, vec![id.clone()]);
+    assert_ne!(smg2.current_hash(&id).unwrap(), h1);
+}

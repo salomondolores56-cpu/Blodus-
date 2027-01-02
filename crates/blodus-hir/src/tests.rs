@@ -1015,3 +1015,323 @@ fn escape_analysis_catches_write_helper_escapes_and_multi_step_loops() {
         res_ok.diagnostics
     );
 }
+
+#[test]
+fn typechecks_option_result_short_and_qualified_try_and_str_builtins() {
+    let ok_src = r#"
+        struct Pair { a: i64, b: str }
+        enum Mode { Fast, Safe }
+
+        fn helper_opt(flag: bool) -> Option<Pair> uses(none) {
+            if flag {
+                return Some(Pair { a: 7, b: "ok" });
+            }
+            return Option::None;
+        }
+
+        fn helper_res(flag: bool) -> Result<i64, Mode> uses(none) {
+            let p = match helper_opt(flag) {
+                Some(pair) => pair,
+                None => {
+                    return Err(Mode::Safe);
+                }
+            };
+            if str_eq(p.b, "ok") && str_starts_with(p.b, "o") {
+                return Result::Ok(p.a + str_len(p.b));
+            }
+            return Result::Err(Mode::Fast);
+        }
+
+        fn propagate_chain(flag: bool) -> Result<i64, Mode> uses(none) {
+            let x = helper_res(flag)?;
+            return Ok(x + 1);
+        }
+
+        fn opt_field_chain(flag: bool) -> Option<i64> uses(none) {
+            let a = helper_opt(flag)?.a;
+            return Option::Some(a);
+        }
+
+        fn nested_opt_res(x: Option<Result<i64, str>>) -> Result<i64, str> uses(none) {
+            return match x {
+                Option::Some(r) => Ok(r?),
+                Option::None => Err("missing"),
+            };
+        }
+
+        hot_module shadow {
+            fn Some(x: i64) -> i64 uses(none) {
+                return x + 1;
+            }
+
+            fn shadowing_test() -> i64 uses(none) {
+                let None = 10;
+                return Some(None);
+            }
+        }
+    "#;
+    let res = parse_and_check("opt_res_ok.bld", ok_src);
+    assert!(
+        res.is_ok(),
+        "diagnósticos inesperados: {:?}",
+        res.diagnostics
+    );
+
+    // Verificar serialización canónica en HIR para SMG
+    let n_opt = res.module.get(&NodeId::from("helper_opt")).unwrap();
+    assert!(
+        n_opt.normalized_signature().contains("->Option<Pair>;"),
+        "sig: {}",
+        n_opt.normalized_signature()
+    );
+    let n_prop = res.module.get(&NodeId::from("propagate_chain")).unwrap();
+    assert!(
+        n_prop
+            .normalized_signature()
+            .contains("->Result<i64,Mode>;"),
+        "sig: {}",
+        n_prop.normalized_signature()
+    );
+    assert!(
+        n_prop.normalized_body().contains("try(helper_res(flag))"),
+        "body: {}",
+        n_prop.normalized_body()
+    );
+}
+
+#[test]
+fn reports_e3005_non_exhaustive_option_and_result_matches() {
+    let bad_src = r#"
+        fn miss_none(o: Option<i64>) -> i64 uses(none) {
+            return match o {
+                Some(x) => x,
+            };
+        }
+        fn miss_some(o: Option<i64>) -> i64 uses(none) {
+            return match o {
+                Option::None => 0,
+            };
+        }
+        fn miss_err(r: Result<i64, str>) -> i64 uses(none) {
+            return match r {
+                Ok(x) => x,
+            };
+        }
+        fn miss_ok(r: Result<i64, str>) -> i64 uses(none) {
+            return match r {
+                Result::Err(_) => -1,
+            };
+        }
+        fn wildcard_ok(o: Option<i64>, r: Result<i64, str>) -> i64 uses(none) {
+            let a = match o {
+                Some(x) => x,
+                _ => 0,
+            };
+            let b = match r {
+                Err(_) => 0,
+                _ => 1,
+            };
+            return a + b;
+        }
+    "#;
+    let res = parse_and_check("e3005_opt_res.bld", bad_src);
+    assert!(!res.is_ok());
+    assert_eq!(res.diagnostics.len(), 4, "diags: {:?}", res.diagnostics);
+    assert!(res
+        .diagnostics
+        .iter()
+        .all(|d| d.code == "E3005" && d.kind.as_deref() == Some("non_exhaustive_match")));
+}
+
+#[test]
+fn detects_e3006_cycle_through_option_and_allows_slice_indirection() {
+    let bad_cycle = r#"
+        struct Bad { next: Option<Bad> }
+    "#;
+    let res_bad = parse_and_check("cycle_opt.bld", bad_cycle);
+    assert!(!res_bad.is_ok());
+    assert!(res_bad
+        .diagnostics
+        .iter()
+        .any(|d| d.code == "E3006" && d.kind.as_deref() == Some("recursive_type_cycle")));
+
+    let ok_indirection = r#"
+        struct Node { val: i64, next: Option<[Node]> }
+    "#;
+    let res_ok = parse_and_check("indirection_opt.bld", ok_indirection);
+    assert!(res_ok.is_ok(), "diags: {:?}", res_ok.diagnostics);
+}
+
+#[test]
+fn reports_e3007_for_option_result_arity_equality_and_str_builtins() {
+    let bad_src = r#"
+        fn bad_types(
+            a: Option<i64, str>,
+            b: Result<i64>,
+            c: i64<str>,
+            o1: Option<i64>,
+            o2: Option<i64>,
+            r1: Result<i64, str>,
+            r2: Result<i64, str>
+        ) -> i64 uses(none) {
+            let _eq1 = o1 == o2;
+            let _eq2 = r1 != r2;
+            let _c1: Option<i64> = Some("wrong");
+            let _c2 = Some();
+            let _c3 = Ok(1, 2);
+            let _c4 = None(1);
+            let _s1 = str_len(123);
+            let _s2 = str_eq("a", 2);
+            let _s3 = str_starts_with("abc");
+            return 0;
+        }
+    "#;
+    let res = parse_and_check("e3007_opt_res.bld", bad_src);
+    assert!(!res.is_ok());
+    assert!(
+        res.diagnostics.iter().all(|d| d.code == "E3007"),
+        "diags: {:?}",
+        res.diagnostics
+    );
+    assert!(
+        res.diagnostics.len() >= 12,
+        "esperados >= 12 E3007, obtenidos {}: {:?}",
+        res.diagnostics.len(),
+        res.diagnostics
+    );
+}
+
+#[test]
+fn reports_e3009_invalid_try_operator_in_text_and_json() {
+    let bad_src = r#"
+        component Pos { x: i64 }
+
+        fn in_contract(o: Option<i64>) -> i64
+            uses(none)
+            requires o? > 0
+        {
+            return 1;
+        }
+
+        fn in_void_fn(o: Option<i64>) uses(none) {
+            let _x = o?;
+        }
+
+        system in_sys(o: Option<i64>, query: [read Pos]) uses(none) {
+            let _x = o?;
+        }
+
+        fn non_opt_res(x: i64) -> Option<i64> uses(none) {
+            let _y = x?;
+            return None;
+        }
+
+        fn opt_in_res_fn(o: Option<i64>) -> Result<i64, str> uses(none) {
+            let x = o?;
+            return Ok(x);
+        }
+
+        fn res_in_opt_fn(r: Result<i64, str>) -> Option<i64> uses(none) {
+            let x = r?;
+            return Some(x);
+        }
+
+        fn mismatched_err_type(r: Result<i64, u8>) -> Result<i64, i64> uses(none) {
+            let x = r?;
+            return Ok(x);
+        }
+    "#;
+    let res = parse_and_check("e3009.bld", bad_src);
+    assert!(!res.is_ok());
+    assert_eq!(res.diagnostics.len(), 7, "diags: {:?}", res.diagnostics);
+    for d in &res.diagnostics {
+        assert_eq!(d.code, "E3009", "diag: {d:?}");
+        assert_eq!(d.kind.as_deref(), Some("invalid_try_operator"));
+        let json = d.to_json();
+        assert!(json.contains("\"code\":\"E3009\""), "json: {json}");
+        assert!(
+            json.contains("\"kind\":\"invalid_try_operator\""),
+            "json: {json}"
+        );
+    }
+}
+
+#[test]
+fn escape_analysis_checks_option_result_returns_try_and_match_bindings() {
+    let bad_src = r#"
+        fn ret_some_local_arena() -> Option<str> uses(alloc) {
+            arena a {
+                let s = arena_clone_str(a, "local");
+                return Some(s);
+            }
+        }
+
+        fn ret_ok_local_stack() -> Result<[i64], str> uses(none) {
+            return Ok([1, 2, 3]);
+        }
+
+        fn ret_err_local_arena() -> Result<i64, str> uses(alloc) {
+            arena a {
+                let e = arena_clone_str(a, "err_local");
+                return Err(e);
+            }
+        }
+
+        fn try_early_err_local_arena(out_a: write Arena, flag: bool) -> Result<str, str> uses(alloc) {
+            arena scratch {
+                let r: Result<str, str> = match flag {
+                    true => Ok(arena_clone_str(out_a, "ok")),
+                    false => Err(arena_clone_str(scratch, "bad_err")),
+                };
+                let ok_s = r?;
+                return Ok(ok_s);
+            }
+        }
+
+        fn match_binding_escape() -> str uses(alloc) {
+            arena a {
+                let opt = Some(arena_clone_str(a, "bound"));
+                return match opt {
+                    Some(s) => s,
+                    None => "fallback",
+                };
+            }
+        }
+    "#;
+    let res_bad = parse_and_check("escape_opt_res_bad.bld", bad_src);
+    assert!(!res_bad.is_ok());
+    assert_eq!(res_bad.diagnostics.len(), 5, "{:?}", res_bad.diagnostics);
+    assert!(
+        res_bad
+            .diagnostics
+            .iter()
+            .all(|d| d.code == "E3008" && d.kind.as_deref() == Some("dangling_escape")),
+        "diags: {:?}",
+        res_bad.diagnostics
+    );
+
+    let ok_src = r#"
+        fn try_ok_local_with_static_err(out_a: write Arena, flag: bool) -> Result<str, str> uses(alloc) {
+            arena scratch {
+                let r: Result<str, str> = match flag {
+                    true => Ok(arena_clone_str(scratch, "tmp_ok")),
+                    false => Err("static_err"),
+                };
+                let tmp = r?;
+                return Ok(arena_clone_str(out_a, tmp));
+            }
+        }
+
+        fn match_scalar_from_local_arena_option() -> Option<i64> uses(alloc) {
+            arena scratch {
+                let opt = Some(arena_clone_str(scratch, "hello"));
+                return match opt {
+                    Some(s) => Some(str_len(s)),
+                    None => None,
+                };
+            }
+        }
+    "#;
+    let res_ok = parse_and_check("escape_opt_res_ok.bld", ok_src);
+    assert!(res_ok.is_ok(), "diags: {:?}", res_ok.diagnostics);
+}

@@ -100,6 +100,7 @@ pub enum TokenKind {
     Slash,    // /
     Percent,  // %
     Bang,     // !
+    Question, // ?
 
     Eof,
 }

@@ -1,0 +1,27 @@
+// Módulo estándar de operaciones sobre cadenas (`std/string.bld`).
+
+hot_module string {
+    fn is_empty(s: str) -> bool
+        uses(none)
+    {
+        return str_len(s) == 0;
+    }
+
+    fn eq(a: str, b: str) -> bool
+        uses(none)
+    {
+        return str_eq(a, b);
+    }
+
+    fn starts_with(s: str, prefix: str) -> bool
+        uses(none)
+    {
+        return str_starts_with(s, prefix);
+    }
+
+    fn concat_in_arena(a: Arena, s1: str, s2: str) -> str
+        uses(alloc)
+    {
+        return arena_concat_str(a, s1, s2);
+    }
+}

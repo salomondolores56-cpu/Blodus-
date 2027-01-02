@@ -1374,3 +1374,584 @@ fn main() -> i64 uses(alloc) {
         "expected negative arena_alloc_array length to trap abnormally"
     );
 }
+
+#[test]
+fn option_and_result_layouts_follow_uniform_8byte_enum_abi() {
+    let hir = build_hir(
+        "opt_res_layout.bld",
+        r#"
+struct Pair {
+    a: i64,
+    b: str,
+}
+
+enum Kind {
+    Zero,
+    One(i64),
+}
+
+fn main() -> i64 uses(none) { return 0; }
+"#,
+    );
+
+    let pair_ty = IrTy::Struct(blodus_hir::NodeId::from("Pair"));
+    let kind_ty = IrTy::Enum(blodus_hir::NodeId::from("Kind"));
+
+    let opt_i64 = IrTy::Option(Box::new(IrTy::Scalar(ScalarTy::I64)));
+    assert!(opt_i64.is_aggregate());
+    assert!(opt_i64.is_sret_return());
+    match compute_type_layout(&opt_i64, &hir).unwrap() {
+        TypeLayout::Enum(e) => {
+            assert_eq!(e.align, 8);
+            assert_eq!(e.size, 16);
+            assert_eq!(e.variants[0].tag, 0);
+            assert!(e.variants[0].fields.is_empty());
+            assert_eq!(e.variants[1].tag, 1);
+            assert_eq!(e.variants[1].fields[0].0, 0);
+        }
+        other => panic!("expected Enum layout for Option<i64>, got {other:?}"),
+    }
+
+    let opt_bool = IrTy::Option(Box::new(IrTy::Scalar(ScalarTy::Bool)));
+    assert_eq!(compute_type_layout(&opt_bool, &hir).unwrap().size(), 16);
+
+    let opt_str = IrTy::Option(Box::new(IrTy::Str));
+    assert_eq!(compute_type_layout(&opt_str, &hir).unwrap().size(), 24);
+
+    // Pair = i64(8) + str(16) = 24 -> Option<Pair> = 8 + 24 = 32
+    let opt_pair = IrTy::Option(Box::new(pair_ty.clone()));
+    assert_eq!(compute_type_layout(&opt_pair, &hir).unwrap().size(), 32);
+
+    // Kind = tag(8) + i64(8) = 16 -> Option<Kind> = 8 + 16 = 24
+    let opt_kind = IrTy::Option(Box::new(kind_ty.clone()));
+    assert_eq!(compute_type_layout(&opt_kind, &hir).unwrap().size(), 24);
+
+    // Result<i32, str> = tag(8) + max(8, 16) = 24
+    let res_i32_str = IrTy::Result(Box::new(IrTy::Scalar(ScalarTy::I32)), Box::new(IrTy::Str));
+    assert!(res_i32_str.is_aggregate());
+    assert!(res_i32_str.is_sret_return());
+    match compute_type_layout(&res_i32_str, &hir).unwrap() {
+        TypeLayout::Enum(e) => {
+            assert_eq!(e.align, 8);
+            assert_eq!(e.size, 24);
+            assert_eq!(e.variants[0].name, "Ok");
+            assert_eq!(e.variants[0].tag, 0);
+            assert_eq!(e.variants[1].name, "Err");
+            assert_eq!(e.variants[1].tag, 1);
+        }
+        other => panic!("expected Enum layout for Result<i32, str>, got {other:?}"),
+    }
+
+    // Result<[i64], i64> = tag(8) + max(16, 8) = 24
+    let res_slice_i64 = IrTy::Result(
+        Box::new(IrTy::Slice(Box::new(IrTy::Scalar(ScalarTy::I64)))),
+        Box::new(IrTy::Scalar(ScalarTy::I64)),
+    );
+    assert_eq!(
+        compute_type_layout(&res_slice_i64, &hir).unwrap().size(),
+        24
+    );
+
+    // Result<Pair, Kind> = tag(8) + max(24, 16) = 32
+    let res_pair_kind = IrTy::Result(Box::new(pair_ty), Box::new(kind_ty));
+    assert_eq!(
+        compute_type_layout(&res_pair_kind, &hir).unwrap().size(),
+        32
+    );
+
+    let ptr_ty = cranelift_codegen::ir::types::I64;
+    assert_eq!(
+        crate::types::slice_elem_stride(&opt_i64, &hir, ptr_ty).unwrap(),
+        16
+    );
+    assert_eq!(
+        crate::types::slice_elem_stride(&res_i32_str, &hir, ptr_ty).unwrap(),
+        24
+    );
+}
+
+#[test]
+fn option_and_result_payloads_short_qualified_match_and_inference_jit_and_aot() {
+    let hir = build_hir(
+        "opt_res_all.bld",
+        r#"
+struct Item {
+    id: i64,
+    label: str,
+}
+
+enum Status {
+    Idle,
+    Active(i64),
+}
+
+fn opt_bool(flag: bool) -> Option<bool> uses(none) {
+    if flag {
+        return Option::Some(true);
+    }
+    return Option::None;
+}
+
+fn opt_str(give: bool) -> Option<str> uses(none) {
+    if give {
+        return Some("hola");
+    }
+    return None;
+}
+
+fn opt_slice(give: bool, xs: read [i64]) -> Option<[i64]> uses(none) {
+    if give {
+        return Some(xs);
+    }
+    return None;
+}
+
+fn opt_struct(give: bool) -> Option<Item> uses(none) {
+    if give {
+        return Some(Item { id: 77, label: "item" });
+    }
+    return None;
+}
+
+fn opt_enum(give: bool) -> Option<Status> uses(none) {
+    if give {
+        return Some(Status::Active(15));
+    }
+    return Some(Status::Idle);
+}
+
+fn res_struct_enum(ok: bool) -> Result<Item, Status> uses(none) {
+    if ok {
+        return Result::Ok(Item { id: 9, label: "ok" });
+    }
+    return Result::Err(Status::Active(404));
+}
+
+fn shadowing_check() -> i64 uses(none) {
+    let None = 100;
+    return None + 5;
+}
+
+fn main() -> i64 uses(io) {
+    let mut score: i64 = 0;
+
+    // Unannotated partial local inference across assignments & match arms.
+    let mut partial_opt = None;
+    partial_opt = Some(12);
+    match partial_opt {
+        Some(v) => { score += v; }
+        None => {}
+    }
+
+    let mut partial_res = Ok(8);
+    partial_res = Err("err");
+    match partial_res {
+        Ok(v) => { score += v; }
+        Err(msg) => {
+            println(msg);
+            score += str_len(msg);
+        }
+    }
+
+    let match_opt = match true {
+        true => Some(4),
+        false => None,
+    };
+    score += match match_opt {
+        Option::Some(v) => v,
+        Option::None => 0,
+    };
+
+    let match_res = match false {
+        true => Ok(10),
+        false => Err("no"),
+    };
+    score += match match_res {
+        Result::Ok(v) => v,
+        Result::Err(e) => str_len(e),
+    };
+
+    // Slice of Option<i64> with write update.
+    let mut opts: [Option<i64>] = [None, Some(30)];
+    opts[0] = Some(10);
+    for i in 0..len(opts) {
+        score += match opts[i] {
+            Some(x) => x,
+            None => 0,
+        };
+    }
+
+    match opt_bool(true) {
+        Some(b) => {
+            if b { score += 1; }
+        }
+        None => {}
+    }
+    match opt_str(true) {
+        Option::Some(s) => {
+            println(s);
+            score += str_len(s);
+        }
+        Option::None => {}
+    }
+    let nums = [5, 6, 7];
+    score += match opt_slice(true, nums) {
+        Some(xs) => xs[0] + xs[2],
+        None => 0,
+    };
+    score += match opt_struct(true) {
+        Some(it) => it.id,
+        None => 0,
+    };
+    score += match opt_enum(true) {
+        Some(st) => match st {
+            Status::Idle => 1,
+            Status::Active(n) => n,
+        },
+        None => 0,
+    };
+    score += match res_struct_enum(false) {
+        Ok(it) => it.id,
+        Err(st) => match st {
+            Status::Idle => 0,
+            Status::Active(code) => code,
+        },
+    };
+    score += shadowing_check();
+    return score;
+}
+"#,
+    );
+
+    // 12 + 3 + 4 + 2 + (10 + 30) + 1 + 4 + 12 + 77 + 15 + 404 + 105 = 679
+    let expected_stdout = "err\nhola\n";
+    let (val, stdout) = run_main_jit_with_stdout(&hir).expect("jit opt_res_all");
+    assert_eq!(val, Some(JitValue::Int(679)));
+    assert_eq!(stdout, expected_stdout);
+
+    let aot_out = run_with_cranelift_aot(&hir, "opt_res_all_aot");
+    assert!(
+        aot_out.status.success(),
+        "AOT opt_res_all failed: stderr={}",
+        String::from_utf8_lossy(&aot_out.stderr)
+    );
+    assert_eq!(
+        normalize_newlines(&String::from_utf8_lossy(&aot_out.stdout)),
+        format!("{expected_stdout}679\n")
+    );
+}
+
+#[test]
+fn try_operator_happy_path_early_return_and_differing_payload_sizes_jit_and_aot() {
+    let hir = build_hir(
+        "try_ops.bld",
+        r#"
+struct BigPayload {
+    a: i64,
+    b: i64,
+    c: i64,
+}
+
+struct RichErr {
+    code: i64,
+    msg: str,
+}
+
+fn find_val(ok: bool) -> Option<i64> uses(none) {
+    if ok {
+        return Some(25);
+    }
+    return None;
+}
+
+fn add_opts(a_ok: bool, b_ok: bool) -> Option<i64> uses(none) {
+    let x = find_val(a_ok)?;
+    let y = find_val(b_ok)?;
+    return Some(x + y);
+}
+
+fn make_slice_res(ok: bool, xs: read [i64]) -> Result<[i64], i64> uses(none) {
+    if ok {
+        return Ok(xs);
+    }
+    return Err(-77);
+}
+
+fn make_big_res(ok: bool) -> Result<BigPayload, i64> uses(none) {
+    if ok {
+        return Ok(BigPayload { a: 10, b: 20, c: 30 });
+    }
+    return Err(-88);
+}
+
+// Inner Result<[i64], i64> (24 bytes) & Result<BigPayload, i64> (32 bytes)
+// propagated inside Result<i32, i64> (16 bytes) where payload sizes differ!
+fn sum_with_smaller_return(use_slice_ok: bool, use_big_ok: bool, xs: read [i64]) -> Result<i32, i64> uses(none) {
+    let guard_before: i64 = 123456;
+    let s = make_slice_res(use_slice_ok, xs)?;
+    let b = make_big_res(use_big_ok)?;
+    let guard_after: i64 = 654321;
+    if guard_before != 123456 || guard_after != 654321 {
+        return Err(-999);
+    }
+    let total: i64 = s[0] + s[1] + b.a + b.b + b.c;
+    let out: i32 = 100 + 5;
+    if total == 70 {
+        return Ok(out);
+    }
+    return Ok(1);
+}
+
+fn inner_rich(ok: bool) -> Result<i32, RichErr> uses(none) {
+    if ok {
+        return Ok(40);
+    }
+    return Err(RichErr { code: 500, msg: "boom" });
+}
+
+fn outer_rich(ok: bool) -> Result<i64, RichErr> uses(none) {
+    let v = inner_rich(ok)?;
+    if v == 40 {
+        return Ok(80);
+    }
+    return Ok(0);
+}
+
+fn main() -> i64 uses(io) {
+    let mut acc: i64 = 0;
+    acc += match add_opts(true, true) {
+        Some(v) => v,
+        None => 0,
+    };
+    acc += match add_opts(true, false) {
+        Some(v) => v,
+        None => 9,
+    };
+
+    let xs = [4, 6];
+    acc += match sum_with_smaller_return(true, true, xs) {
+        Ok(v) => 1000 + 5,
+        Err(e) => e,
+    };
+    acc += match sum_with_smaller_return(false, true, xs) {
+        Ok(_) => 0,
+        Err(e) => e,
+    };
+    acc += match sum_with_smaller_return(true, false, xs) {
+        Ok(_) => 0,
+        Err(e) => e,
+    };
+
+    acc += match outer_rich(true) {
+        Ok(v) => v,
+        Err(r) => r.code,
+    };
+    let r_err = outer_rich(false);
+    match r_err {
+        Ok(v) => { acc += v; }
+        Err(r) => {
+            println(r.msg);
+            acc += r.code;
+        }
+    }
+
+    return acc;
+}
+"#,
+    );
+
+    // 50 + 9 + 1005 + (-77) + (-88) + 80 + 500 = 1479
+    let expected_stdout = "boom\n";
+    let (val, stdout) = run_main_jit_with_stdout(&hir).expect("jit try_ops");
+    assert_eq!(val, Some(JitValue::Int(1479)));
+    assert_eq!(stdout, expected_stdout);
+
+    let aot_out = run_with_cranelift_aot(&hir, "try_ops_aot");
+    assert!(
+        aot_out.status.success(),
+        "AOT try_ops failed: stderr={}",
+        String::from_utf8_lossy(&aot_out.stderr)
+    );
+    assert_eq!(
+        normalize_newlines(&String::from_utf8_lossy(&aot_out.stdout)),
+        format!("{expected_stdout}1479\n")
+    );
+}
+
+#[test]
+fn try_operator_early_return_frees_active_arenas_deterministically() {
+    use std::sync::atomic::{AtomicIsize, Ordering as AtomicOrdering};
+
+    static LIVE_ARENAS: AtomicIsize = AtomicIsize::new(0);
+    static TOTAL_CREATED: AtomicIsize = AtomicIsize::new(0);
+
+    extern "C" fn tracked_arena_new(cap: i64) -> *mut u8 {
+        let ptr = crate::jit::blodus_rt_arena_new(cap);
+        if !ptr.is_null() {
+            LIVE_ARENAS.fetch_add(1, AtomicOrdering::SeqCst);
+            TOTAL_CREATED.fetch_add(1, AtomicOrdering::SeqCst);
+        }
+        ptr
+    }
+
+    extern "C" fn tracked_arena_free(ptr: *mut u8) {
+        if !ptr.is_null() {
+            LIVE_ARENAS.fetch_sub(1, AtomicOrdering::SeqCst);
+        }
+        crate::jit::blodus_rt_arena_free(ptr);
+    }
+
+    let hir = build_hir(
+        "try_arena_cleanup.bld",
+        r#"
+fn maybe_num(ok: bool) -> Option<i64> uses(none) {
+    if ok { return Some(10); }
+    return None;
+}
+
+fn res_num(ok: bool) -> Result<i64, i64> uses(none) {
+    if ok { return Ok(20); }
+    return Err(-42);
+}
+
+fn run_opt_in_nested_arenas(first_ok: bool, second_ok: bool) -> Option<i64> uses(alloc) {
+    arena outer(64) {
+        let _s = arena_concat_str(outer, "a", "b");
+        arena inner(64) {
+            let x = maybe_num(first_ok)?;
+            // `inner` and `outer` must stay alive after happy `?`:
+            let arr = arena_alloc_array(inner, 3, x);
+            let y = maybe_num(second_ok)?;
+            return Some(arr[0] + arr[2] + y);
+        }
+    }
+    return None;
+}
+
+fn run_res_in_nested_arenas(ok: bool) -> Result<i64, i64> uses(alloc) {
+    arena a(64) {
+        let _cloned = arena_clone_str(a, "keep");
+        arena b(64) {
+            let v = res_num(ok)?;
+            let buf = arena_alloc_array(b, 4, v);
+            return Ok(buf[0] + buf[3]);
+        }
+    }
+    return Err(-1);
+}
+
+fn main() -> i64 uses(alloc) {
+    let mut sum: i64 = 0;
+    sum += match run_opt_in_nested_arenas(false, true) {
+        Some(v) => v,
+        None => 1,
+    };
+    sum += match run_opt_in_nested_arenas(true, false) {
+        Some(v) => v,
+        None => 2,
+    };
+    sum += match run_opt_in_nested_arenas(true, true) {
+        Some(v) => v,
+        None => 0,
+    };
+    sum += match run_res_in_nested_arenas(false) {
+        Ok(v) => v,
+        Err(e) => e,
+    };
+    sum += match run_res_in_nested_arenas(true) {
+        Ok(v) => v,
+        Err(e) => e,
+    };
+    return sum;
+}
+"#,
+    );
+
+    LIVE_ARENAS.store(0, AtomicOrdering::SeqCst);
+    TOTAL_CREATED.store(0, AtomicOrdering::SeqCst);
+
+    let mut reg = crate::RuntimeRegistry::with_default_symbols();
+    reg.register(crate::RuntimeSymbol {
+        name: "blodus_arena_new",
+        symbol: "blodus_rt_arena_new",
+        params: vec![IrTy::Scalar(ScalarTy::I64)],
+        ret: Some(ScalarTy::Usize),
+        jit_address: Some(tracked_arena_new as *const u8),
+    });
+    reg.register(crate::RuntimeSymbol {
+        name: "blodus_arena_free",
+        symbol: "blodus_rt_arena_free",
+        params: vec![IrTy::Arena],
+        ret: None,
+        jit_address: Some(tracked_arena_free as *const u8),
+    });
+
+    let jit = JitProgram::compile_with_runtime(&hir, CompileMode::Program, &reg)
+        .expect("compile tracked arena jit");
+    let ret = jit.run_main().expect("run tracked arena jit");
+    // 1 + 2 + 30 + (-42) + 40 = 31
+    assert_eq!(ret, Some(JitValue::Int(31)));
+    assert_eq!(
+        TOTAL_CREATED.load(AtomicOrdering::SeqCst),
+        10,
+        "expected 5 calls x 2 nested arenas = 10 arenas created"
+    );
+    assert_eq!(
+        LIVE_ARENAS.load(AtomicOrdering::SeqCst),
+        0,
+        "all arenas must be freed deterministically on early `?` returns"
+    );
+
+    let aot_out = run_with_cranelift_aot(&hir, "try_arena_cleanup_aot");
+    assert!(aot_out.status.success());
+    assert_eq!(
+        normalize_newlines(&String::from_utf8_lossy(&aot_out.stdout)).trim(),
+        "31"
+    );
+}
+
+#[test]
+fn string_builtins_len_eq_starts_with_jit_and_aot() {
+    let hir = build_hir(
+        "str_builtins.bld",
+        r#"
+fn main() -> i64 uses(alloc) {
+    let mut score: i64 = 0;
+
+    if str_len("") == 0 { score += 1; }
+    if str_len("blodus") == 6 { score += 2; }
+    if str_len("ñ") == 2 { score += 4; }
+
+    if str_eq("", "") { score += 8; }
+    if str_eq("abc", "abc") { score += 16; }
+    if !str_eq("abc", "abd") { score += 32; }
+    if !str_eq("ab", "abc") { score += 64; }
+
+    if str_starts_with("blodus-v0.3", "") { score += 128; }
+    if str_starts_with("blodus-v0.3", "blodus") { score += 256; }
+    if !str_starts_with("hi", "hello") { score += 512; }
+    if !str_starts_with("blodus", "blodux") { score += 1024; }
+
+    arena a {
+        let joined = arena_concat_str(a, "std/", "string");
+        let cloned = arena_clone_str(a, "std/string");
+        if str_len(joined) == 10 && str_eq(joined, cloned) && str_starts_with(joined, "std/") {
+            score += 2048;
+        }
+    }
+
+    return score;
+}
+"#,
+    );
+
+    // 1 + 2 + 4 + 8 + 16 + 32 + 64 + 128 + 256 + 512 + 1024 + 2048 = 4095
+    assert_eq!(run_main_jit(&hir).unwrap(), Some(JitValue::Int(4095)));
+
+    let aot_out = run_with_cranelift_aot(&hir, "str_builtins_aot");
+    assert!(aot_out.status.success());
+    assert_eq!(
+        normalize_newlines(&String::from_utf8_lossy(&aot_out.stdout)).trim(),
+        "4095"
+    );
+}

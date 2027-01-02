@@ -399,7 +399,11 @@ fn define_trampoline(
                     call_args.push(coerced_ptr);
                     call_args.push(loaded_len);
                 }
-                IrTy::Struct(_) | IrTy::Enum(_) | IrTy::Arena => {
+                IrTy::Struct(_)
+                | IrTy::Enum(_)
+                | IrTy::Option(_)
+                | IrTy::Result(_, _)
+                | IrTy::Arena => {
                     unreachable!("los parámetros agregados o Arena omiten el trampolín directo")
                 }
             }
